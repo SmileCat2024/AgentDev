@@ -11,6 +11,9 @@ export { DEFAULT_MAX_RETRIES, getRetryDelay, parseRetryAfter, shouldRetry, sleep
 export { ClassifiedAPIError, classifyAPIError, classifyAndWrapError, extractConnectionErrorDetails, getUserFriendlyMessage } from '@agentdevjs/core';
 export type { APIErrorType, ConnectionErrorDetails } from '@agentdevjs/core';
 export { initHttpClient, getGlobalDispatcher } from './http-client.js';
+export { normalizeApiBaseUrl, resolveAnthropicMessagesUrl } from './api-url.js';
+export { resolveCustomHeaders } from './custom-headers.js';
+export { buildCodexRoutingHint } from './openai-responses.js';
 
 export function createLLM(config: AgentConfigFile): LLMClient;
 export function createLLM(modelConfig: ModelConfig): LLMClient;

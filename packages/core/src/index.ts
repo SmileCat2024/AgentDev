@@ -60,6 +60,17 @@ export type {
   IncrementalCallRollbackSnapshot,
   LegacyCallRollbackSnapshot,
 } from './core/session-store.js';
+// 会话快照格式 2.2 编解码（落盘形状与内存形状互转）+ 旧回退条目转换规则
+// （加载期与迁移脚本共用）。版本常量的唯一盖戳点在编码器
+// encodeSessionSnapshotDetailed——凡经它写出的文件必然是 2.2 形状。
+export {
+  SESSION_SNAPSHOT_FORMAT_VERSION,
+  encodeSessionSnapshot,
+  encodeSessionSnapshotDetailed,
+  decodeSessionSnapshot,
+  convertLegacyRollbackEntry,
+} from './core/session-format.js';
+export type { EncodeContextStats, RollbackConversionAnchor } from './core/session-format.js';
 
 // 通知版实时运行时状态快照（notification API 的 runtime 字段类型）
 export type { AgentRuntimeStateSnapshot, RuntimeStage } from './core/types.js';

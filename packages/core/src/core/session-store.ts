@@ -5,6 +5,7 @@ import type { ContextSnapshot, ContextBoundaryV2 } from './context.js';
 import type { FeatureCheckpoint } from './checkpoint.js';
 import type { UsageStatsSnapshot } from './usage.js';
 import type { CallOutcome } from './lifecycle.js';
+import { decodeSessionSnapshot, encodeSessionSnapshot } from './session-format.js';
 
 export interface AgentRuntimeSnapshot {
   initialized: boolean;
@@ -133,7 +134,9 @@ export class FileSessionStore implements SessionStore {
     // 前次错误仍由其调用方接收；后续保存必须能够继续，不继承前次失败。
     const write = previous.catch(() => {}).then(async () => {
       await mkdir(this.baseDir, { recursive: true });
-      await this.atomicWriteJson(filePath, snapshot);
+      // 2.2 编码：落盘前移除快照内冗余（enrichedMessages 差量化、思考文本去重），
+      // 语义见 session-format.ts；内存形态不变，仅影响落盘形状。
+      await this.atomicWriteJson(filePath, encodeSessionSnapshot(snapshot));
       return filePath;
     });
     pendingSessionWrites.set(key, write);
@@ -177,7 +180,9 @@ export class FileSessionStore implements SessionStore {
   async load(sessionId: string): Promise<AgentSessionSnapshot> {
     const filePath = this.resolvePath(sessionId);
     const content = await readFile(filePath, 'utf-8');
-    return JSON.parse(content) as AgentSessionSnapshot;
+    // 2.2 解码：展开 enrichedMessagesDelta、重建思考文本；1 / 2 / 2.1 文件
+    // 没有该键，原样返回，加载行为不变。
+    return decodeSessionSnapshot(JSON.parse(content)) as AgentSessionSnapshot;
   }
 
   async list(): Promise<string[]> {

@@ -38,6 +38,8 @@ import {
   type CallRollbackSnapshotV2,
   type NamedCheckpoint,
 } from './session-store.js';
+import { convertLegacyRollbackEntry, SESSION_SNAPSHOT_FORMAT_VERSION } from './session-format.js';
+import type { RollbackConversionAnchor } from './session-format.js';
 import type { ContextBoundaryV2 } from './context.js';
 import { UsageStats } from './usage.js';
 import type {
@@ -653,6 +655,26 @@ class AgentBase {
         // no model/tool step may start until this write and the ack both succeed.
         await this.saveSession(sessionId, store);
         await options.acknowledgeInputReceipt(options.inputReceipt);
+      } else if (this._stepAutoSave) {
+        // Persist the plain user turn before the model/tool loop may execute.
+        // The step auto-save boundary fires only when a step COMPLETES (one
+        // model call + all of its tool executions); until the first step of
+        // the turn finishes, a fresh session's on-disk snapshot stays at its
+        // startup state, so record readers (session references, crash
+        // recovery) see an empty session while the turn is already running.
+        // Mirrors the durable-receipt boundary above (message + rollback
+        // checkpoint saved together) minus the acknowledgement; a failure
+        // here does not block the turn — step saves and the call-finish
+        // save still back it up.
+        const { sessionId, store } = this._stepAutoSave;
+        try {
+          await this.saveSession(sessionId, store);
+        } catch (error) {
+          this.logger.warn('Failed to persist user turn before execution', {
+            sessionId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
       }
 
       // ========== 初始化执行器（延迟初始化）==========
@@ -1036,8 +1058,9 @@ class AgentBase {
     const runtime = await this.captureRuntimeSnapshot(this.persistentContext, this._callIndex);
 
     return {
-      // 2.1 = v2 schema + 紧凑序列化（无缩进空白）。读取端对 1/2/2.1 均兼容。
-      version: 2.1,
+      // 2.2 = v2 schema + 紧凑序列化 + 快照内冗余编码（enrichedMessages 差量化、
+      // 思考文本去重）。读取端对 1/2/2.1 均兼容；编解码实现在 core/session-format.ts。
+      version: SESSION_SNAPSHOT_FORMAT_VERSION,
       sessionId,
       savedAt: Date.now(),
       agentType: this.constructor.name,
@@ -2838,69 +2861,19 @@ class AgentBase {
   /**
    * 将反序列化的 checkpoint entry 归一化为 v2 union 格式。
    *
+   * 转换规则收敛在导出纯函数 convertLegacyRollbackEntry（迁移脚本共用同一条
+   * 规则）；本方法只负责提供活跃 Context 的转换锚（消息长度 + generation）。
+   *
    * - 有 `kind` 字段 → 已是 v2 格式，直接断言返回
    * - 无 `kind` 但有 `runtime` → v1 格式，尝试 lazy migration 转 boundary；
    *   无法安全转换的保留为 legacy-full-snapshot
    */
   private normalizeCheckpointEntry(entry: Record<string, unknown>): CallRollbackCheckpoint {
-    if (entry.kind === 'context-boundary' || entry.kind === 'legacy-full-snapshot') {
-      return entry as unknown as CallRollbackCheckpoint;
-    }
-
-    // v1 格式：{ callIndex, draftInput, runtime }
-    const callIndex = typeof entry.callIndex === 'number' ? entry.callIndex : -1;
-    const draftInput = typeof entry.draftInput === 'string' ? entry.draftInput : '';
-    const runtime = entry.runtime as AgentRuntimeSnapshot | undefined;
-
-    if (!runtime) {
-      return {
-        kind: 'legacy-full-snapshot',
-        callIndex,
-        draftInput,
-        runtime: { initialized: false, callIndex, context: undefined, featureStates: [] },
-        legacyReason: 'v1 entry missing runtime',
-      };
-    }
-
-    // 尝试 lazy migration：如果 runtime.context.messages 是当前 Context 的前缀，
-    // 转为 boundary；否则保留 legacy
     const context = this.persistentContext;
-    const cpContext = runtime.context;
-    const cpMessages = cpContext?.messages;
-    if (context && cpContext && Array.isArray(cpMessages)) {
-      const currentMessages = context.getAll();
-      if (cpMessages.length <= currentMessages.length) {
-        const currentGen = context.captureBoundary().generation;
-        const enrichedLen = Array.isArray(cpContext.enrichedMessages)
-          ? cpContext.enrichedMessages.length
-          : cpMessages.length;
-        return {
-          kind: 'context-boundary',
-          callIndex,
-          draftInput,
-          contextBoundary: {
-            messagesLength: cpMessages.length,
-            enrichedMessagesLength: enrichedLen,
-            sequence: cpContext.sequence ?? enrichedLen,
-            generation: currentGen,
-          },
-          runtimeState: {
-            initialized: runtime.initialized,
-            callIndex: runtime.callIndex,
-            featureStates: runtime.featureStates ?? [],
-            usageStats: runtime.usageStats,
-          },
-        };
-      }
-    }
-
-    return {
-      kind: 'legacy-full-snapshot',
-      callIndex,
-      draftInput,
-      runtime,
-      legacyReason: 'v1 checkpoint not a prefix of current context',
-    };
+    const anchor: RollbackConversionAnchor | null = context
+      ? { messagesLength: context.length, generation: context.captureBoundary().generation }
+      : null;
+    return convertLegacyRollbackEntry(entry, anchor);
   }
 
   /**

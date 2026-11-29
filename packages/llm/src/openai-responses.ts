@@ -36,7 +36,7 @@ function ensureHttpClientInitialized() {
   return httpClientInitPromise;
 }
 
-function buildCodexRoutingHint(model: unknown, serviceTier: unknown): string {
+export function buildCodexRoutingHint(model: unknown, serviceTier: unknown): string {
   const tier = serviceTier === 'fast' ? 'priority' : serviceTier;
   return `model=${String(model || '')}${tier ? `;tier=${String(tier)}` : ''}`;
 }

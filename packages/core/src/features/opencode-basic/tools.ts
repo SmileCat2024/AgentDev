@@ -6,7 +6,7 @@
 import { createTool } from '../../core/tool.js';
 import { withDisplay } from '../../core/tool-result-display.js';
 import { withRewrite } from '../../core/tool-call-rewrite.js';
-import type { ToolCall } from '../../core/types.js';
+import type { ToolCall, ToolExecutionContext } from '../../core/types.js';
 import { access, open, readFile, writeFile, opendir, stat, mkdir } from 'fs/promises';
 import { globIterate } from 'glob';
 import { spawn } from 'child_process';
@@ -22,6 +22,8 @@ const DEFAULT_READ_LIMIT = 2000;
 const MAX_LINE_LENGTH = 2000;
 const MAX_BYTES = 50 * 1024;
 const SEARCH_LIMIT = 100;
+/** grep 单次搜索的运行上限：默认值与硬上限同值，模型无法放宽。 */
+const GREP_TIMEOUT_MS = 30_000;
 // eslint-disable-next-line no-restricted-syntax -- 仅作工具函数默认参数的兜底；OpencodeBasicFeature 总是显式传入 workspaceDir
 const DEFAULT_WORKSPACE_DIR = process.cwd();
 
@@ -1994,6 +1996,22 @@ async function getRipgrepPath(): Promise<string> {
 }
 
 /**
+ * 构造搜索被终止时的错误。
+ * 框架超时（termination() === 'timeout'）报明确的超时错误并提示收窄范围；
+ * 用户中断或无终止原因时保持 Search was aborted。
+ */
+function createSearchTerminatedError(context: ToolExecutionContext | undefined, cause?: unknown): Error {
+  if (context?.termination?.() === 'timeout') {
+    return new Error(
+      `Search timed out after ${context.timeoutMs ?? GREP_TIMEOUT_MS}ms. ` +
+        'Narrow the search (a more specific pattern, an include filter, or a smaller searchPath) and retry.',
+      { cause }
+    );
+  }
+  return new Error('Search was aborted', { cause });
+}
+
+/**
  * Grep 内容搜索工具
  */
 export function createGrepTool(workspaceDir: string = DEFAULT_WORKSPACE_DIR) {
@@ -2002,6 +2020,8 @@ export function createGrepTool(workspaceDir: string = DEFAULT_WORKSPACE_DIR) {
   description: 'A powerful search tool built on ripgrep. Supports full regex syntax, file type filtering, and context control. Use this tool for content searches; NEVER invoke grep or rg as Bash commands.',
   render: 'grep',
   parallelizable: true,
+  // 单次搜索至多运行 30 秒，由框架执行器统一计时；不开放 fromArg，上限不可放宽。
+  timeout: { defaultMs: GREP_TIMEOUT_MS, maxMs: GREP_TIMEOUT_MS },
   parameters: {
     type: 'object',
     properties: {
@@ -2028,6 +2048,11 @@ export function createGrepTool(workspaceDir: string = DEFAULT_WORKSPACE_DIR) {
     const resolvedSearchPath = resolveWorkspaceSearchPath(searchPath, workspaceDir);
 
     const rgPath = await getRipgrepPath();
+    // 探测阶段没有挂 abort 监听：若超时已在期间触发，不能再启动搜索——
+    // 对已 aborted 的信号 addEventListener 不会触发，rg 将无人终止。
+    if (context?.signal?.aborted) {
+      throw createSearchTerminatedError(context);
+    }
     const rgArgs = ['-nH', '--hidden', '--no-messages', '--field-match-separator=|', '--regexp', pattern];
 
     if (include) {
@@ -2129,7 +2154,7 @@ export function createGrepTool(workspaceDir: string = DEFAULT_WORKSPACE_DIR) {
       };
     } catch (error: any) {
       if (error.message?.includes('Search was aborted') || context?.signal?.aborted) {
-        throw new Error('Search was aborted', { cause: error });
+        throw createSearchTerminatedError(context, error);
       }
       throw error;
     }

@@ -22,7 +22,8 @@
  */
 
 import type { AgentSessionSnapshot } from '../session-store.js';
-import type { JsonValue, LLMClient } from '../types.js';
+import type { LLMClient } from '../types.js';
+import type { ReplayableMessage } from '../message.js';
 
 /**
  * 变换输入 — 源会话快照 + 变换自定义策略面。
@@ -144,47 +145,9 @@ export interface SuccessorSeed {
   meta?: Record<string, unknown>;
 }
 
-/**
- * 种子消息 — 变换产出的、供下一个 Session 回放的最小消息形态。
- *
- * 以框架 `Message` 为蓝本裁剪出的中性子集：只保留注入所需字段，不携带
- * `Message` 上与回放无关的执行/用量元数据，避免把框架运行时消息内部结构
- * 直接作为长期契约面。
- */
-export interface SessionSeedMessage {
+/** 种子消息共享框架的历史重放契约；变换负责选择或改写消息，而非定义消息载荷。 */
+export interface SessionSeedMessage extends ReplayableMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
-  content: string;
-  /** 来源轮次（用于对齐延续后的轮次计数）。 */
-  turn?: number | null;
-  /** 会话内工具调用重放所需：调用 id 与该调用参数。 */
-  toolCallId?: string;
-  toolCalls?: Array<{
-    name: string;
-    /** 序列化后的工具参数（与历史回放保持一致的字符串形态）。 */
-    arguments: string;
-    id: string;
-  }>;
-  /** 推理/思考内容（供保留连续思维时回放）。 */
-  reasoning?: string;
-  thinkingBlocks?: Array<{ thinking: string; signature: string }>;
-  /** 图片附件（user / tool 消息的多模态输入）。 */
-  images?: Array<{
-    path?: string;
-    base64?: string;
-    mediaType?: string;
-    source?: string;
-  }>;
-  /** 来源 Feature；接续回放保留原始来源，而非回放器身份。 */
-  source?: string;
-  /** 注入方定义的自由 JSON 语义标签。 */
-  tag?: JsonValue;
-  /**
-   * 源会话原始消息时刻（毫秒，enriched 侧投影）。
-   *
-   * trim 类变换从源快照 enrichedMessages 透传；缺省（含 summary 等无骨架
-   * 产物）时消费方按注入时刻盖戳。
-   */
-  timestamp?: number;
 }
 
 /**

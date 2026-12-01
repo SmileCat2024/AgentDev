@@ -2,13 +2,17 @@
  * HandoffSeedFeature smoke test。
  *
  * 自 Claw `local-features/context-handoff-seed/test/smoke.test.ts` 移植，
- * 断言与 Claw 一致：验证 seed 注入、typed Context API 的双视图同步、
- * serialized tool message 重放与 _callIndex 推进。
+ * 用真实 Context 验证 seed 重放、双视图同步与 _callIndex 推进。
  */
 
 import { describe, it } from 'vitest';
 import assert from 'node:assert/strict';
 import { HandoffSeedFeature } from '../index.js';
+import { Context, withMessageSource } from '../../../core/context.js';
+import type { AgentSessionSnapshot } from '../../../core/session-store.js';
+import { subscribeSessionEvents } from '../../../core/session-events.js';
+import { TrimTranscriptTransformation } from '../../../core/continuity/transforms/trim-transcript.js';
+import { TrimTranscriptWithSummaryTransformation } from '../../../core/continuity/transforms/summary.js';
 
 function createFeature() {
   return new HandoffSeedFeature({
@@ -25,59 +29,20 @@ function createFeature() {
   });
 }
 
-/**
- * 镜像 Context 的消息记录器：
- * - typed add* 双数组同步（messages[] / enrichedMessages[]）
- * - legacy add() 只写 messages[]（既有行为，测试对照用）
- * - enriched 条目按 push 顺序分配递增 sequence（镜像 Context.enrich）
- * - getAllEnriched() 返回浅拷贝（镜像 Context.getAllEnriched）
- */
-function createContextRecorder(options: { startSequence?: number; prefill?: number } = {}) {
-  const messages: Array<{ role: string; content: string; turn?: number; toolCallId?: string; images?: any[] }> = [];
-  const enrichedMessages: Array<{ role: string; content: string; turn?: number; toolCallId?: string; images?: any[]; sequence: number }> = [];
-  let sequence = options.startSequence ?? 0;
+function createContextRecorder(options: { prefill?: number } = {}) {
+  const context = new Context();
   for (let i = 0; i < (options.prefill ?? 0); i++) {
-    messages.push({ role: 'system', content: `prefill-${i}` });
-    enrichedMessages.push({ role: 'system', content: `prefill-${i}`, sequence: sequence++ });
+    context.addSystemMessage(`prefill-${i}`, 0);
   }
-  const context = {
-    add(msg: any): void {
-      messages.push({ role: msg.role, content: msg.content, turn: msg.turn });
-      // add() intentionally does NOT sync enrichedMessages — this is the
-      // behavior we are testing against.
-    },
-    addSystemMessage(content: string, turn: number, source?: string, tag?: any): void {
-      const msg: any = { role: 'system', content, turn };
-      if (source !== undefined) msg.source = source;
-      if (tag !== undefined) msg.tag = tag;
-      messages.push(msg);
-      enrichedMessages.push({ ...msg, sequence: sequence++ });
-    },
-    addUserMessage(content: string, turn: number): void {
-      messages.push({ role: 'user', content, turn });
-      enrichedMessages.push({ role: 'user', content, turn, sequence: sequence++ });
-    },
-    addAssistantMessage(response: { content: string }, turn: number): void {
-      messages.push({ role: 'assistant', content: response.content, turn });
-      enrichedMessages.push({ role: 'assistant', content: response.content, turn, sequence: sequence++ });
-    },
-    addSerializedToolMessage(toolCallId: string, content: string, turn: number, images?: any[]): void {
-      const message = { role: 'tool', content, turn, toolCallId, images };
-      messages.push(message);
-      enrichedMessages.push({ ...message, sequence: sequence++ });
-    },
-    getAllEnriched(): typeof enrichedMessages {
-      return enrichedMessages.map(m => ({ ...m }));
-    },
-  };
-  return { messages, enrichedMessages, context };
+  return { context, get messages() { return context.getAll(); }, get enrichedMessages() { return context.getAllEnriched(); } };
 }
 
 describe('HandoffSeedFeature', () => {
 
   it('should inject seed messages on first call', async () => {
     const feature = createFeature();
-    const { messages, context } = createContextRecorder();
+    const recorder = createContextRecorder();
+    const { context } = recorder;
     const agent = { _callIndex: 0 };
 
     await feature.injectHandoffSummary({
@@ -87,7 +52,7 @@ describe('HandoffSeedFeature', () => {
       agent,
     } as any);
 
-    assert.equal(messages.length, 3);
+    assert.equal(recorder.messages.length, 3);
   });
 
   it('should advance _callIndex past seed turns', async () => {
@@ -108,7 +73,8 @@ describe('HandoffSeedFeature', () => {
 
   it('should inject only once (skip on subsequent calls)', async () => {
     const feature = createFeature();
-    const { messages, context } = createContextRecorder();
+    const recorder = createContextRecorder();
+    const { context } = recorder;
 
     await feature.injectHandoffSummary({
       input: 'hello',
@@ -124,12 +90,13 @@ describe('HandoffSeedFeature', () => {
       agent: { _callIndex: 1 },
     } as any);
 
-    assert.equal(messages.length, 3);
+    assert.equal(recorder.messages.length, 3);
   });
 
   it('should sync enrichedMessages for system/user/assistant seed messages', async () => {
     const feature = createFeature();
-    const { messages, enrichedMessages, context } = createContextRecorder();
+    const recorder = createContextRecorder();
+    const { context } = recorder;
 
     await feature.injectHandoffSummary({
       input: 'hello',
@@ -140,12 +107,12 @@ describe('HandoffSeedFeature', () => {
 
     // All 3 seed messages are system/user/assistant — they must appear in
     // BOTH arrays, not just messages[].
-    assert.equal(messages.length, 3);
-    assert.equal(enrichedMessages.length, 3,
+    assert.equal(recorder.messages.length, 3);
+    assert.equal(recorder.enrichedMessages.length, 3,
       'enrichedMessages must be in sync with messages after seed injection');
   });
 
-  it('should route system seed messages through addSystemMessage', async () => {
+  it('should replay the system summary into both context views', async () => {
     const feature = new HandoffSeedFeature({
       handoff: {
         packageId: 'pkg-sys',
@@ -156,7 +123,8 @@ describe('HandoffSeedFeature', () => {
         ],
       },
     });
-    const { messages, enrichedMessages, context } = createContextRecorder();
+    const recorder = createContextRecorder();
+    const { context } = recorder;
 
     await feature.injectHandoffSummary({
       input: 'continue',
@@ -165,14 +133,13 @@ describe('HandoffSeedFeature', () => {
       agent: { _callIndex: 0 },
     } as any);
 
-    assert.equal(messages.length, 1);
-    assert.equal(messages[0].role, 'system');
-    assert.equal(messages[0].turn, 0);
-    assert.equal(enrichedMessages.length, 1,
-      'system seed must reach enrichedMessages via addSystemMessage');
+    assert.equal(recorder.messages.length, 1);
+    assert.equal(recorder.messages[0].role, 'system');
+    assert.equal(recorder.messages[0].turn, 0);
+    assert.equal(recorder.enrichedMessages[0]?.content, 'Compact summary text');
   });
 
-  it('should route user seed messages through addUserMessage with images', async () => {
+  it('should replay a user message with its image', async () => {
     const feature = new HandoffSeedFeature({
       handoff: {
         packageId: 'pkg-user',
@@ -183,7 +150,8 @@ describe('HandoffSeedFeature', () => {
         ],
       },
     });
-    const { messages, enrichedMessages, context } = createContextRecorder();
+    const recorder = createContextRecorder();
+    const { context } = recorder;
 
     await feature.injectHandoffSummary({
       input: 'ok',
@@ -192,13 +160,12 @@ describe('HandoffSeedFeature', () => {
       agent: { _callIndex: 0 },
     } as any);
 
-    assert.equal(messages.length, 1);
-    assert.equal(messages[0].role, 'user');
-    assert.equal(enrichedMessages.length, 1,
-      'user seed must reach enrichedMessages via addUserMessage');
+    assert.equal(recorder.messages.length, 1);
+    assert.equal(recorder.messages[0].role, 'user');
+    assert.deepEqual(recorder.enrichedMessages[0]?.images, [{ source: 'img.png' }]);
   });
 
-  it('should route assistant seed messages through addAssistantMessage', async () => {
+  it('should replay an assistant message with its reasoning', async () => {
     const feature = new HandoffSeedFeature({
       handoff: {
         packageId: 'pkg-asst',
@@ -209,7 +176,8 @@ describe('HandoffSeedFeature', () => {
         ],
       },
     });
-    const { messages, enrichedMessages, context } = createContextRecorder();
+    const recorder = createContextRecorder();
+    const { context } = recorder;
 
     await feature.injectHandoffSummary({
       input: 'thanks',
@@ -218,10 +186,9 @@ describe('HandoffSeedFeature', () => {
       agent: { _callIndex: 0 },
     } as any);
 
-    assert.equal(messages.length, 1);
-    assert.equal(messages[0].role, 'assistant');
-    assert.equal(enrichedMessages.length, 1,
-      'assistant seed must reach enrichedMessages via addAssistantMessage');
+    assert.equal(recorder.messages.length, 1);
+    assert.equal(recorder.messages[0].role, 'assistant');
+    assert.equal(recorder.enrichedMessages[0]?.reasoning, 'thinking...');
   });
 
   it('should replay tool seed messages with images into both context views', async () => {
@@ -237,7 +204,8 @@ describe('HandoffSeedFeature', () => {
         ],
       },
     });
-    const { messages, enrichedMessages, context } = createContextRecorder();
+    const recorder = createContextRecorder();
+    const { context } = recorder;
 
     await feature.injectHandoffSummary({
       input: 'ok',
@@ -246,14 +214,14 @@ describe('HandoffSeedFeature', () => {
       agent: { _callIndex: 0 },
     } as any);
 
-    assert.equal(messages.length, 1);
-    assert.equal(enrichedMessages.length, 1);
-    assert.deepEqual(messages[0], {
+    assert.equal(recorder.messages.length, 1);
+    assert.equal(recorder.enrichedMessages.length, 1);
+    assert.deepEqual(recorder.messages[0], {
       role: 'tool', content, turn: 1, toolCallId: 'tc-1', images,
     });
-    // enriched 条目携带 sequence 元数据，正文字段与 messages 侧逐字段一致
-    const { sequence: _seq, ...enrichedBody } = enrichedMessages[0];
-    assert.deepEqual(enrichedBody, messages[0]);
+    assert.equal(recorder.enrichedMessages[0].toolCallId, 'tc-1');
+    assert.equal(recorder.enrichedMessages[0].content, content);
+    assert.deepEqual(recorder.enrichedMessages[0].images, images);
   });
 
   it('should handle mixed-role seed messages with correct enriched sync', async () => {
@@ -271,7 +239,8 @@ describe('HandoffSeedFeature', () => {
         ],
       },
     });
-    const { messages, enrichedMessages, context } = createContextRecorder();
+    const recorder = createContextRecorder();
+    const { context } = recorder;
 
     await feature.injectHandoffSummary({
       input: 'continue',
@@ -281,9 +250,63 @@ describe('HandoffSeedFeature', () => {
     } as any);
 
     // 5 messages total
-    assert.equal(messages.length, 5);
-    assert.equal(enrichedMessages.length, 5,
+    assert.equal(recorder.messages.length, 5);
+    assert.equal(recorder.enrichedMessages.length, 5,
       'all replayed messages, including tool results, should reach enrichedMessages');
+  });
+});
+
+describe('Trim history replay', () => {
+  it.each(['plain trim', 'trim with summary', 'explicit preserve range'] as const)('retains the original tool result and its display data (%s)', async (mode) => {
+    const source = new Context();
+    source.addUserMessage('Edit sample', 2, undefined, 100, undefined, undefined, {
+      commandId: 'cmd-1', threadId: 'thread-1', headGeneration: 1,
+      leaseId: 'old-lease', sessionId: 'old-session', runtimeInstanceId: 'old-runtime',
+    });
+    const call = { id: 'edit-1', name: 'edit', arguments: { filePath: 'sample.txt' } };
+    source.addAssistantMessage({ content: '', toolCalls: [call] }, 2, 101);
+    const display = { diff: '--- a/sample.txt\n+++ b/sample.txt\n@@ -1 +1 @@\n-before\n+after', stats: { additions: 1 } };
+    const images = [{ path: 'sample.png' }];
+    const content = '{"success":true,"result":"Edit applied successfully"}';
+    source.addSerializedToolMessage(call.id, content, 2, images, display, 102, 'file-tools');
+
+    const input = {
+      sourceSnapshot: { runtime: { context: source.toJSON() } } as AgentSessionSnapshot,
+      policy: mode === 'explicit preserve range'
+        ? { preservedMsgRanges: [[0, 2]] }
+        : { keepRecentToolCalls: 1 },
+    };
+    const transformation = mode === 'plain trim'
+      ? new TrimTranscriptTransformation()
+      : new TrimTranscriptWithSummaryTransformation();
+    const seed = await transformation.transform(input, { llm: { chat: async () => ({ content: 'Summary' }) } });
+    assert.equal(seed.seedMessages.find(m => m.role === 'user')?.content, 'Edit sample');
+    assert.ok(seed.seedMessages.every(m => !('inputReceipt' in m)));
+    const feature = new HandoffSeedFeature({ handoff: JSON.parse(JSON.stringify(seed)) });
+    const successor = new Context();
+    successor.addSystemMessage('Successor preamble', 0);
+    const events: string[] = [];
+    const unsubscribe = subscribeSessionEvents(event => events.push(event.type));
+    try {
+      await feature.injectHandoffSummary({
+        isFirstCall: true, context: withMessageSource(successor, 'handoff-seed'), agent: { _callIndex: 0 },
+      } as any);
+    } finally {
+      unsubscribe();
+    }
+
+    const [assistant, result] = successor.getAll().filter(m => m.role === 'assistant' || m.role === 'tool');
+    assert.deepEqual(assistant.toolCalls, [call]);
+    assert.equal(result.toolCallId, call.id);
+    assert.equal(result.content, content);
+    assert.deepEqual(result.display, display);
+    assert.deepEqual(result.images, images);
+    const projected = successor.getAllEnriched().find(m => m.toolCallId === call.id)!;
+    assert.deepEqual(projected.display, display);
+    assert.equal(projected.timestamp, 102);
+    assert.equal(projected.turn, 2);
+    assert.equal(projected.source, 'handoff-seed');
+    assert.deepEqual(events, [], 'historical replay must not announce a new tool call');
   });
 });
 

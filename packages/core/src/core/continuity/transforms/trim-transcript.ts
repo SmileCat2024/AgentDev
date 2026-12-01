@@ -13,6 +13,7 @@
 import type { AgentSessionSnapshot } from '../../session-store.js';
 import { isSkillActivationMessage } from '../../../skills/activation.js';
 import type { JsonValue } from '../../types.js';
+import { toReplayableMessage } from '../../message.js';
 import type {
   SessionTransformation,
   TransformInput,
@@ -560,6 +561,10 @@ export function buildTrimmedSeedMessages(rawMessages: any[], policy: TrimExportP
   }
   const hasPreserveBoundary = preservedMsgIndices || preservedTurnSet || Number.isFinite(fullPreserveFrom as number);
   const seedMessages: SessionSeedMessage[] = [];
+  const keepForReplay = (message: SessionSeedMessage, index: number): void => {
+    const timestamp = msgTimestamp(index);
+    seedMessages.push({ ...toReplayableMessage(message), role: message.role, ...(timestamp !== undefined ? { timestamp } : {}) });
+  };
   const stats: Omit<TrimStats, 'retainedTurnCount' | 'foldedToolTurnCount'> = {
     originalMessageCount: rawMessages.length,
     keptSeedMessageCount: 0,
@@ -636,13 +641,11 @@ export function buildTrimmedSeedMessages(rawMessages: any[], policy: TrimExportP
     // so subsequent trims/summaries can recognize the same document.
     if (role === 'system' && skillProtectedIndices?.has(index)) {
       flushIfNeeded();
-      const ts = msgTimestamp(index);
-      seedMessages.push({
+      keepForReplay({
         ...message,
         turn: activationTurns.get(index) ?? turn,
         tag: message.tag ?? { kind: 'skill-activation' },
-        ...(ts !== undefined ? { timestamp: ts } : {}),
-      } as SessionSeedMessage);
+      }, index);
       stats.keptSeedMessageCount += 1;
       stats.keptDialogueMessageCount += 1;
       return;
@@ -651,8 +654,7 @@ export function buildTrimmedSeedMessages(rawMessages: any[], policy: TrimExportP
     if (inPreserveZone) {
       flushIfNeeded();
       if (role === 'tool' || shouldKeepDialogueMessage(message, policy)) {
-        const ts = msgTimestamp(index);
-        seedMessages.push({ ...message, turn, ...(ts !== undefined ? { timestamp: ts } : {}) } as SessionSeedMessage);
+        keepForReplay({ ...message, turn }, index);
         stats.keptSeedMessageCount += 1;
         if (role !== 'tool') {
           stats.keptDialogueMessageCount += 1;
@@ -670,8 +672,7 @@ export function buildTrimmedSeedMessages(rawMessages: any[], policy: TrimExportP
       : [];
     if (protectedCalls.length > 0 && shouldKeepDialogueMessage(message, policy)) {
       flushIfNeeded();
-      const tsProtected = msgTimestamp(index);
-      seedMessages.push({ ...message, toolCalls: protectedCalls, turn, ...(tsProtected !== undefined ? { timestamp: tsProtected } : {}) } as SessionSeedMessage);
+      keepForReplay({ ...message, toolCalls: protectedCalls, turn }, index);
       stats.keptSeedMessageCount += 1;
       stats.keptDialogueMessageCount += 1;
       stats.keptProtectedToolCallCount += protectedCalls.length;
@@ -684,8 +685,7 @@ export function buildTrimmedSeedMessages(rawMessages: any[], policy: TrimExportP
     }
 
     if (role === 'tool' && protectedToolCallIds.has(cleanInlineText(message?.toolCallId))) {
-      const tsTool = msgTimestamp(index);
-      seedMessages.push({ ...message, turn, ...(tsTool !== undefined ? { timestamp: tsTool } : {}) } as SessionSeedMessage);
+      keepForReplay({ ...message, turn }, index);
       stats.keptSeedMessageCount += 1;
       stats.keptProtectedToolMessageCount += 1;
       return;

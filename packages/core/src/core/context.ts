@@ -22,7 +22,7 @@ import type {
   InputReceiptIdentity,
   ToolTerminationReason,
 } from './types.js';
-import { cloneMessages } from './message.js';
+import { cloneMessages, toReplayableMessage, type ReplayableMessage } from './message.js';
 import { ContextQuery } from './context-query.js';
 import { emitAssistantResponseEvents, emitToolResultEvents } from './session-events.js';
 
@@ -145,6 +145,7 @@ export function withMessageSource(context: Context, source: string): Context {
     get(target, property) {
       if (property === 'add') return (message: Message) => { target.add({ ...message, source: owner }); return view; };
       if (property === 'addAll') return (messages: Message[]) => { for (const message of messages) target.add({ ...message, source: owner }); return view; };
+      if (property === 'replayMessage') return (message: ReplayableMessage, turn: number) => target.replayMessage({ ...message, source: owner }, turn);
       if (property === 'addAssistantMessage') return (response: LLMResponse, turn: number, timestamp?: number) => target.addAssistantMessage({ ...response, source: owner }, turn, timestamp);
       if (property === 'addSystemMessage') return (content: string, turn: number, _source?: string, tag?: JsonValue, timestamp?: number) => target.addSystemMessage(content, turn, owner, tag, timestamp);
       if (property === 'addUserMessage') return (content: string, turn: number, images?: ImageInput[], timestamp?: number, _source?: string, tag?: JsonValue, inputReceipt?: InputReceiptIdentity) => target.addUserMessage(content, turn, images, timestamp, owner, tag, inputReceipt);
@@ -198,6 +199,21 @@ export class Context {
     });
     this.messages.push({ ...message });
     return this;
+  }
+
+  /**
+   * 重放一条已经存在的历史消息。消息内容与展示数据原样保留；只在新
+   * Context 中重新分配消息 ID、序号和索引，不产生新的执行事件。
+   */
+  replayMessage(history: ReplayableMessage, turn: number): void {
+    const { timestamp, ...payload } = toReplayableMessage(history);
+    const message = {
+      ...payload,
+      content: typeof payload.content === 'string' ? payload.content : '',
+      turn,
+    } as Message; // 兼容旧交接包中已序列化的工具参数，不在重放时改写。
+    this.addMessage(message, { turn, timestamp, source: message.source, tag: message.tag });
+    this.messages.push(message);
   }
 
   /**
@@ -579,16 +595,8 @@ export class Context {
       : Date.now();
 
     return {
-      // 原始字段
-      role: message.role,
-      content: message.content,
-      toolCallId: message.toolCallId,
-      toolCalls: message.toolCalls,
-      reasoning: message.reasoning,
-      thinkingBlocks: message.thinkingBlocks,
-      images: message.images,
-      display: message.display,
-      inputReceipt: message.inputReceipt,
+      // 消息载荷与原始视图同源；下方只追加或重建本 Context 的元数据。
+      ...message,
 
       // 元数据字段
       id,

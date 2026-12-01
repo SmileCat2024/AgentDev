@@ -2,22 +2,9 @@
  * Handoff-Seed Feature 类型定义（ticket 006 自 Claw context-handoff-seed 下沉）。
  */
 
-import type { JsonValue } from '../../core/types.js';
+import type { ReplayableMessage } from '../../core/message.js';
 
-export interface HandoffSeedMessage {
-  role: string;
-  content: string;
-  turn?: number | null;
-  toolCalls?: Array<{ name: string; arguments: string; id: string }>;
-  toolCallId?: string;
-  reasoning?: string;
-  thinkingBlocks?: Array<{ thinking: string; signature: string }>;
-  images?: Array<{ path?: string; base64?: string; mediaType?: string; source?: string }>;
-  source?: string;
-  tag?: JsonValue;
-  /** 源会话原始消息时刻（毫秒）；缺省按注入时刻盖戳。 */
-  timestamp?: number;
-}
+export type HandoffSeedMessage = ReplayableMessage;
 
 export interface HandoffSeedPayload {
   packageId?: string;

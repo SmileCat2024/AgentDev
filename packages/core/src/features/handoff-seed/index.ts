@@ -84,51 +84,6 @@ function buildSummarySeedMessage(handoff: HandoffSeedPayload): string {
   return lines.join('\n');
 }
 
-/**
- * Inject a single seed message into Context via the typed API that keeps
- * both messages[] and enrichedMessages[] in sync.
- *
- * tool messages use addSerializedToolMessage() because their content is already
- * serialized in the handoff package and must be replayed without lossy parsing.
- */
-function injectSeedMessage(
-  context: CallStartContext['context'],
-  message: HandoffSeedMessage,
-  turn: number,
-): void {
-  const content = typeof message.content === 'string' ? message.content : '';
-  const role = message.role;
-  const tag = message.tag;
-  // 源会话原始时刻：seed 携带时透传盖戳（保留历史时间线）；缺省（旧 handoff
-  // 包 / summary 等无时间产物）按注入时刻。
-  const timestamp = typeof message.timestamp === 'number' && Number.isFinite(message.timestamp)
-    ? message.timestamp
-    : undefined;
-
-  if (role === 'system') {
-    context.addSystemMessage(content, turn, message.source || 'handoff-seed', tag, timestamp);
-  } else if (role === 'user') {
-    context.addUserMessage(content, turn, message.images as any, timestamp, message.source, tag);
-  } else if (role === 'assistant') {
-    context.addAssistantMessage(
-      {
-        content,
-        toolCalls: message.toolCalls as any,
-        reasoning: message.reasoning as any,
-        thinkingBlocks: message.thinkingBlocks as any,
-        source: message.source,
-        tag: message.tag,
-      },
-      turn,
-      timestamp,
-    );
-  } else if (role === 'tool' && message.toolCallId) {
-    context.addSerializedToolMessage(message.toolCallId, content, turn, message.images as any, undefined, timestamp, message.source);
-  } else {
-    context.add({ role, content, turn, toolCallId: message.toolCallId, images: message.images, ...(message.source ? { source: message.source } : {}), ...(tag !== undefined ? { tag } : {}) } as any);
-  }
-}
-
 export class HandoffSeedFeature implements AgentFeature {
 
   static hooks: HookDeclarations = {
@@ -160,7 +115,7 @@ export class HandoffSeedFeature implements AgentFeature {
       sourceSessionId: cleanValue(config?.handoff?.sourceSessionId),
       sourceSummary: cleanValue(config?.handoff?.sourceSummary),
       mode: cleanValue(config?.handoff?.mode),
-      seedMessages: rawSeedMessages as any,
+      seedMessages: rawSeedMessages,
       importantFiles: Array.isArray(config?.handoff?.importantFiles)
         ? config.handoff.importantFiles.filter(f => typeof f === 'string')
         : [],
@@ -242,7 +197,9 @@ export class HandoffSeedFeature implements AgentFeature {
           ? Number(message.turn)
           : (fallbackTurn + index);
         injectionTurn = Math.max(injectionTurn, turn + 1);
-        injectSeedMessage(ctx.context, message, turn);
+        ctx.context.replayMessage(message.role === 'system' && !message.source
+          ? { ...message, source: this.name }
+          : message, turn);
       });
 
       const agentRef = ctx.agent as any;

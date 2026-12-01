@@ -7,7 +7,10 @@ vi.mock('net', () => ({
   connect: vi.fn(() => {
     const socket = new EventEmitter() as any;
     socket.setEncoding = () => {};
-    queueMicrotask(() => socket.emit('error', new Error('mock connect failure')));
+    queueMicrotask(() => {
+      socket.emit('error', new Error('mock connect failure'));
+      socket.emit('close', true);
+    });
     return socket;
   }),
 }));

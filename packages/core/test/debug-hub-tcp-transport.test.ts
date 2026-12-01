@@ -56,6 +56,31 @@ describe('DebugHub TCP control transport', () => {
 
     await hub.start(0, false);
     expect(hub.isConnected()).toBe(true);
+
+    const messages: string[] = [];
+    client!.on('data', (chunk: string) => messages.push(chunk));
+    const closed = once(client!, 'close');
+    hub.disconnect();
+    await closed;
+    expect(hub.isConnected()).toBe(false);
+    expect(messages.join('')).not.toContain('"type":"stop"');
+  });
+
+  it('rejects startup if the peer closes before completing TCP authentication', async () => {
+    server = createServer(socket => {
+      client = socket;
+      socket.once('data', () => socket.end());
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('Expected TCP address');
+
+    process.env.AGENTDEV_VIEWER_ADDR = `127.0.0.1:${address.port}`;
+    process.env.PROTOCLAW_INTERNAL_TOKEN = 'integration-token';
+    hub = DebugHub.getInstance();
+    await expect(hub.start(0, false)).rejects.toThrow('closed before it was ready');
+    expect(hub.isConnected()).toBe(false);
   });
 
   it('dispatches stop-agent to the registered stop handler', async () => {

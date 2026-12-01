@@ -212,6 +212,7 @@ export class DebugHub {
       this.workerPort = port;
       try {
         await this.clawClient?.ping();
+        if (this.stopped) throw new Error('DebugHub disconnected while connecting');
         this.clientReady = true;
         console.log(`[DebugHub] 已连接到 Claw runtime: ${getClawRuntimeUrl()}`);
       } catch (err) {
@@ -235,7 +236,7 @@ export class DebugHub {
       // 拉起只会起一个注定端口冲突的 worker——它在退出前还会 unlink 并抢占
       // 宿主的 sock 路径，把宿主与全部 runtime 的 IPC 通道一起拖死。直接把
       // 连接错误上抛，让宿主感知失败。
-      if (process.env.AGENTDEV_UDS_PATH || process.env.AGENTDEV_VIEWER_ADDR) {
+      if (this.stopped || process.env.AGENTDEV_UDS_PATH || process.env.AGENTDEV_VIEWER_ADDR) {
         throw connectErr;
       }
 
@@ -358,24 +359,24 @@ export class DebugHub {
    * 停止调试服务器
    */
   stop(): void {
-    this.stopped = true;
-    if (this.transportMode === 'claw') {
-      this.clientReady = false;
-      return;
+    if (this.transportMode === 'viewer-worker' && this.workerClient) {
+      this.sendToWorker({ type: 'stop' });
     }
+    this.disconnect();
+  }
 
-    // 停止重连定时器
+  /** Close this client's connection without stopping the shared ViewerWorker. */
+  disconnect(): void {
+    this.stopped = true;
+    this.clientReady = false;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = undefined;
     }
-
-    if (this.workerClient) {
-      this.sendToWorker({ type: 'stop' });
-      this.workerClient.end();
-      this.workerClient = undefined;
-      this.clientReady = false;
-    }
+    const socket = this.workerClient;
+    this.workerClient = undefined;
+    // Flush queued frames (e.g. unregister-agent), without waiting for a peer FIN.
+    socket?.destroySoon();
   }
 
   /**
@@ -1005,6 +1006,7 @@ export class DebugHub {
       this.workerClient = socket;
 
       socket.on('connect', () => {
+        if (this.workerClient !== socket) return;
         this.workerReadBuffer = '';
         if (this.viewerAddress) {
           socket.write(JSON.stringify({ type: 'auth', token: this.internalToken }) + '\n');
@@ -1016,6 +1018,7 @@ export class DebugHub {
 
       socket.setEncoding('utf8');
       socket.on('data', (data: string) => {
+        if (this.workerClient !== socket) return;
         this.workerReadBuffer += data;
         const lines = this.workerReadBuffer.split('\n');
         this.workerReadBuffer = lines.pop() ?? '';
@@ -1038,24 +1041,20 @@ export class DebugHub {
       });
 
       socket.on('error', (err: Error) => {
-        if (this.workerClient === socket) {
-          this.workerClient = undefined;
-          this.clientReady = false;
-        }
+        if (this.workerClient === socket) this.clientReady = false;
         reject(new Error(`连接 ViewerWorker 失败 (${this.viewerAddress ? `${this.viewerAddress.host}:${this.viewerAddress.port}` : this.udsPath}): ${err.message}\n请先启动 ViewerWorker 服务器`));
       });
 
       socket.on('close', () => {
+        // EOF before TCP authentication (or an explicit disconnect during
+        // startup) may close cleanly, without an 'error' event.
+        reject(new Error('ViewerWorker connection closed before it was ready'));
+        if (this.workerClient !== socket) return;
         this.workerReadBuffer = '';
         this.clientReady = false;
-        if (this.workerClient === socket) {
-          this.workerClient = undefined;
-        }
+        this.workerClient = undefined;
         console.warn('[DebugHub] 与 ViewerWorker 的连接已断开');
-
-        if (!this.stopped) {
-          this.scheduleReconnect();
-        }
+        this.scheduleReconnect();
       });
     });
   }

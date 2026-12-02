@@ -73,7 +73,7 @@ export {
 export type { EncodeContextStats, RollbackConversionAnchor } from './core/session-format.js';
 
 // 通知版实时运行时状态快照（notification API 的 runtime 字段类型）
-export type { AgentRuntimeStateSnapshot, RuntimeStage } from './core/types.js';
+export type { AgentRuntimeStateSnapshot, RuntimeStage, ExecutionStatusSnapshot, PushExecutionStatusMsg, RegisterAgentMsg } from './core/types.js';
 
 // 用量统计（AgentRuntimeSnapshot.usageStats / Agent.getUsage() 的公共类型面）
 export type { UsageInfo, UsageStatsSnapshot, CallUsageSummary } from './core/usage.js';

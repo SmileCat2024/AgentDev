@@ -200,6 +200,14 @@ describe('notification', () => {
       expect(notif.data).toMatchObject({ toolName: 'write', success: true, duration: 150 });
     });
 
+    it('tool.start/tool.complete 携带调用实例 id，未提供时不写空字段', () => {
+      expect(createToolStart('read', 'call-1').data).toMatchObject({ toolName: 'read', callId: 'call-1' });
+      expect(createToolComplete('read', true, 5, 'call-1').data)
+        .toMatchObject({ toolName: 'read', success: true, duration: 5, callId: 'call-1' });
+      expect(createToolStart('read').data).toEqual({ toolName: 'read' });
+      expect(createToolComplete('read', true, 5).data).toEqual({ toolName: 'read', success: true, duration: 5 });
+    });
+
     it('createToolComplete success=false 时应保持 false', () => {
       const notif = createToolComplete('bash', false, 0);
       expect(notif.data).toMatchObject({ toolName: 'bash', success: false, duration: 0 });

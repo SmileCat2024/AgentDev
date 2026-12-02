@@ -24,6 +24,7 @@ import { createStepCheckpoint, rollbackToStepCheckpoint } from '../checkpoint.js
 import { createLogger, runWithLogScope } from '../logging.js';
 import { ClassifiedAPIError, AuthRequiredError, AUTH_REQUIRED_CATEGORY } from '../api-errors.js';
 import { getRetryDelay, sleep } from '../retry.js';
+import { withObservedModelRequest } from '../notification.js';
 
 const logger = createLogger('agent.react');
 // ADR-0023 改写事件日志：与 tool-executor 同 namespace（agent.tool），
@@ -116,8 +117,10 @@ export class ReActLoopRunner {
     tools: Tool[],
     signal: AbortSignal | undefined,
   ): Promise<LLMResponse> {
+    const request = () => withObservedModelRequest(() =>
+      this.agent.llm.chat(messages, tools, signal ? { signal } : undefined) as Promise<LLMResponse>);
     try {
-      return await this.agent.llm.chat(messages, tools, signal ? { signal } : undefined);
+      return await request();
     } catch (caughtError) {
       const isAuthError = caughtError instanceof ClassifiedAPIError && caughtError.errorType === 'auth_error';
       if (!isAuthError) throw caughtError;
@@ -144,7 +147,7 @@ export class ReActLoopRunner {
 
       // 用新 LLM 实例重试当前失败的那次调用（setLLM 已同步本 runner 的 llm 引用）
       try {
-        return await this.agent.llm.chat(messages, tools, signal ? { signal } : undefined);
+        return await request();
       } catch (retryError) {
         if (retryError instanceof ClassifiedAPIError && retryError.errorType === 'auth_error') {
           logger.warn('Auth recovery retry still rejected as auth error', { presetName: meta.presetName });

@@ -6,6 +6,7 @@
 
 import type { ToolCall, ToolExecutionContext, ToolTerminationReason } from '../types.js';
 import type { ToolRegistry } from '../tool.js';
+import { createToolStart, emitNotification } from '../notification.js';
 import { withMessageSource, type Context } from '../context.js';
 import type { AgentFeature, ContextInjector } from '../feature.js';
 import type { ToolContext, ToolResult, HookResult, ToolFinishedDecisionContext, ToolResultTransformContext } from '../lifecycle.js';
@@ -352,12 +353,10 @@ export class ToolExecutor {
           termination: (): ToolTerminationReason | null => null,
         };
 
-        try {
-          const { emitNotification, createToolStart } = await import('../notification.js');
-          emitNotification(createToolStart(call.name));
-        } catch {
-          // Ignore notification failures.
-        }
+        const execute = (executionContext: typeof toolContext) => {
+          emitNotification(createToolStart(call.name, call.id));
+          return tool.execute(call.arguments, executionContext);
+        };
 
         // ========== 框架级终止（ticket 023 / ADR-0005）==========
         let data: unknown;
@@ -384,7 +383,7 @@ export class ToolExecutor {
             });
             try {
               data = await Promise.race([
-                tool.execute(call.arguments, toolContext),
+                execute(toolContext),
                 abortPromise,
               ]);
             } finally {
@@ -395,7 +394,7 @@ export class ToolExecutor {
               throw new ToolInterruptError();
             }
           } else {
-            data = await tool.execute(call.arguments, toolContext);
+            data = await execute(toolContext);
           }
 
           result.success = true;
@@ -466,7 +465,7 @@ export class ToolExecutor {
               signal.addEventListener('abort', onAbort, { once: true });
               removeAbortListener = () => signal.removeEventListener('abort', onAbort);
             });
-            const toolPromise = tool.execute(call.arguments, toolContext);
+            const toolPromise = execute(toolContext);
             try {
               const raced = await Promise.race([
                 toolPromise.then(() => 'completed' as const),
@@ -592,7 +591,7 @@ export class ToolExecutor {
 
       try {
         const { emitNotification, createToolComplete } = await import('../notification.js');
-        emitNotification(createToolComplete(call.name, result.success, result.duration));
+        emitNotification(createToolComplete(call.name, result.success, result.duration, call.id));
       } catch {
         // Ignore notification failures.
       }

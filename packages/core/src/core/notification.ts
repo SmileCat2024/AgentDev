@@ -24,6 +24,7 @@ interface NotificationScope {
   agentId: string;
   lastNotificationTime: number;
   lastLLMPhase: string | null;
+  observe?: (notification: Notification) => void;
 }
 
 const notificationAls = new AsyncLocalStorage<NotificationScope>();
@@ -39,9 +40,9 @@ const notificationAls = new AsyncLocalStorage<NotificationScope>();
  * @param fn 在作用域内执行的函数
  * @returns fn 的返回值
  */
-export function runWithNotificationScope<T>(agentId: string, fn: () => T): T {
+export function runWithNotificationScope<T>(agentId: string, fn: () => T, observe?: NotificationScope['observe']): T {
   return notificationAls.run(
-    { agentId, lastNotificationTime: 0, lastLLMPhase: null },
+    { agentId, lastNotificationTime: 0, lastLLMPhase: null, observe },
     fn,
   );
 }
@@ -124,6 +125,8 @@ export function emitNotification(notification: Notification): void {
     return;
   }
 
+  // Observe locally before throttling or attempting transport.
+  scope.observe?.(notification);
   const now = Date.now();
   const notificationType = String(notification.type || '');
   const bypassThrottle = notificationType === 'call.start'
@@ -160,6 +163,24 @@ export function emitNotification(notification: Notification): void {
   // 推送到 DebugHub
   const debugHub = DebugHub.getInstance();
   debugHub.pushNotification(scope.agentId, notification);
+}
+
+/** Scope adapter callbacks to the model request that actually owns them. */
+export async function withObservedModelRequest<T>(request: () => Promise<T>): Promise<T> {
+  const scope = notificationAls.getStore();
+  const observe = scope?.observe;
+  if (!scope || !observe) return request();
+  let active = true;
+  observe({ type: 'llm.requesting', category: 'state', timestamp: Date.now(), data: null });
+  try {
+    return await notificationAls.run({
+      ...scope,
+      observe: notification => { if (active) observe(notification); },
+    }, request);
+  } finally {
+    active = false;
+    observe({ type: 'llm.request-settled', category: 'state', timestamp: Date.now(), data: null });
+  }
 }
 
 // ========== 通知构造函数 ==========
@@ -244,15 +265,21 @@ export function createLLMRetry(data: LLMRetryData): Notification {
 
 /**
  * 创建工具开始通知
+ *
+ * callId 是调用实例的身份：同名工具可并发，消费方必须按实例计数，
+ * 不能用工具名代替（ADR-0065）。
+ *
  * @param toolName 工具名称
+ * @param callId 本次调用实例的 LLM 生成 id（`ToolCall.id`）
  */
-export function createToolStart(toolName: string): Notification {
+export function createToolStart(toolName: string, callId?: string): Notification {
   return {
     type: 'tool.start',
     category: 'event',
     timestamp: Date.now(),
     data: {
       toolName,
+      ...(callId ? { callId } : {}),
     },
   };
 }
@@ -262,11 +289,13 @@ export function createToolStart(toolName: string): Notification {
  * @param toolName 工具名称
  * @param success 是否成功
  * @param duration 耗时（毫秒）
+ * @param callId 与对应 tool.start 配对的调用实例 id（`ToolCall.id`）
  */
 export function createToolComplete(
   toolName: string,
   success: boolean,
-  duration: number
+  duration: number,
+  callId?: string
 ): Notification {
   return {
     type: 'tool.complete',
@@ -276,6 +305,7 @@ export function createToolComplete(
       toolName,
       success,
       duration,
+      ...(callId ? { callId } : {}),
     },
   };
 }

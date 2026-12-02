@@ -46,6 +46,7 @@ const messageBytes = (row: unknown) => Buffer.byteLength(JSON.stringify(row));
  */
 export type ViewerSessionEvent =
   | { kind: 'notification'; agentId: string }
+  | { kind: 'execution-finished'; agentId: string; notification: import('@agentdevjs/core').Notification }
   | { kind: 'overview'; agentId: string }
   | { kind: 'todo'; agentId: string }
   | { kind: 'messages'; agentId: string }
@@ -457,9 +458,21 @@ class ViewerWorker {
         if (this.agentSessions.get(msg.agentId)?.clientId !== clientId) break;
         this.handleUnregisterAgent(msg);
         break;
-      case 'push-notification':
+      case 'push-execution-status':
+        if (this.agentSessions.get(msg.agentId)?.clientId === clientId) this.handleExecutionStatus(msg);
+        break;
+      case 'push-notification': {
+        // 只有当前归属连接能发布状态（ADR-0065）：旧连接迟到的状态帧不能
+        // 改写已被新连接确认的副本，否则会把新一轮标成旧一轮的结束。
+        const owner = this.agentSessions.get(msg.agentId);
+        if (!owner || owner.clientId !== clientId) break;
+        // 状态帧可以自带实例身份；带了就必须是当前绑定的那个实例。
+        const instanceId = (msg as { runtimeInstanceId?: string }).runtimeInstanceId;
+        if (typeof instanceId === 'string' && owner.runtimeInstanceId
+          && instanceId !== owner.runtimeInstanceId) break;
         this.handlePushNotification(msg);
         break;
+      }
       case 'request-input':
         this.handleRequestInput(msg);
         break;
@@ -2134,6 +2147,11 @@ class ViewerWorker {
     this.failHostRequestsByClient(clientId);
     for (const [agentId, session] of this.agentSessions) {
       if (session.clientId === clientId) {
+        const copy = this.executionCopies.get(session);
+        if (copy) {
+          copy.binding = this.nextExecutionBinding();
+          this.emitSessionEvent({ kind: 'notification', agentId });
+        }
         this.emitSessionEvent({ kind: 'connection', agentId, connected: false, reconnected: false });
       }
     }
@@ -2151,10 +2169,14 @@ class ViewerWorker {
     event: AgentSession['events'][number] | null;
     runtime: AgentRuntimeStateSnapshot;
     callActive: boolean;
+    executionAvailable?: boolean;
+    executionBinding?: number;
   } | null {
     const session = this.agentSessions.get(agentId);
     if (!session) return null;
+    const copy = this.executionCopies.get(session);
     return {
+      ...(copy ? { executionAvailable: !!copy.snapshot && (!session.clientId || this.isSessionConnected(session)), executionBinding: copy.binding } : {}),
       state: session.currentState,
       event: session.events.length > 0 ? session.events[session.events.length - 1] : null,
       runtime: this.cloneRuntimeState(this.getSessionRuntimeState(session)),
@@ -2244,6 +2266,30 @@ class ViewerWorker {
   /**
    * 处理注册 Agent
    */
+  private executionBinding = Date.now() * 1024;
+
+  private nextExecutionBinding(): number {
+    this.executionBinding = Math.max(this.executionBinding + 1, Date.now() * 1024);
+    return this.executionBinding;
+  }
+  private readonly executionCopies = new WeakMap<AgentSession, {
+    publisherId: string;
+    binding: number;
+    snapshot?: import('@agentdevjs/core').ExecutionStatusSnapshot;
+    retiredLinks: Set<string>;
+  }>();
+
+  public handleExecutionStatus({ agentId, snapshot }: import('@agentdevjs/core').PushExecutionStatusMsg): void {
+    const session = this.agentSessions.get(agentId);
+    const copy = session && this.executionCopies.get(session);
+    if (!session || !copy || !snapshot || snapshot.runtimeInstanceId !== copy.publisherId
+      || !Number.isSafeInteger(snapshot.stateRevision) || snapshot.stateRevision <= (copy.snapshot?.stateRevision ?? 0)) return;
+    copy.snapshot = structuredClone(snapshot);
+    session.runtimeState = copy.snapshot;
+    session.callActive = copy.snapshot.callActive;
+    this.emitSessionEvent({ kind: 'notification', agentId });
+  }
+
   public handleRegisterAgent(msg: any, clientId?: string): void {
     const { agentId, name, projectRoot, resourceRootCount, templateEntries, hookInspector, overview, activeInputRequest, inputPolicy } = msg;
     // 身份字段按 RegisterAgentMsg 契约位于消息顶层（DebugHub UDS 发送端
@@ -2253,13 +2299,47 @@ class ViewerWorker {
     const metadata = msg.metadata && typeof msg.metadata === 'object' ? msg.metadata : {};
     const identitySource = { ...metadata, ...msg };
     const { runtimeInstanceId, threadId, headGeneration, workSessionId } = identitySource;
+    const execution = (msg as Partial<import('@agentdevjs/core').RegisterAgentMsg>).executionStatus;
+    const publisherId = runtimeInstanceId ?? execution?.runtimeInstanceId;
     // 重连判定：session 已存在即 UDS 断开后的重新注册（DebugHub 重连
     // reRegisterAgents 全量重推），订阅方据此对该 agent 触发一次对账。
     const isReconnect = this.agentSessions.has(agentId);
     const session = this.getOrCreateSession(agentId, name);
 
+    // 归属校验（ADR-0065 / RuntimeBinding）：绑定由宿主决定，Viewer 只拒绝
+    // 已被替换实例的迟到注册——那个实例此前已被新实例取代，之后到达的注册
+    // 只能是旧消息；接受它会让旧连接的状态帧重新通过归属校验，把新一轮标成
+    // 旧一轮的结束。
+    const previousInstanceId = session.runtimeInstanceId ?? this.executionCopies.get(session)?.publisherId;
+    const superseded = this.getSupersededInstances(session);
+    // 已被替换的实例不能重新夺回归属：它在此之前已经退出，之后到达的注册
+    // 只能是迟到消息（模型 RuntimeBinding 的 old-link 场景）。
+    const oldCopy = this.executionCopies.get(session);
+    if ((publisherId && superseded.has(publisherId)) || (clientId && oldCopy?.retiredLinks.has(clientId))
+      || (oldCopy && !execution && publisherId === previousInstanceId)) {
+      console.log(`[Viewer Worker] 忽略已被替换实例的注册: agentId=${agentId}, instance=${runtimeInstanceId}`);
+      return;
+    }
+    if (execution && execution.runtimeInstanceId !== publisherId) return;
+    if (publisherId && previousInstanceId && previousInstanceId !== publisherId) {
+      superseded.add(previousInstanceId);
+    }
+    if (clientId && session.clientId && session.clientId !== clientId) oldCopy?.retiredLinks.add(session.clientId);
+    if (execution && publisherId) {
+      if (!oldCopy || oldCopy.publisherId !== publisherId) {
+        this.executionCopies.set(session, { publisherId, binding: this.nextExecutionBinding(), retiredLinks: oldCopy?.retiredLinks ?? new Set() });
+        session.currentState = null;
+        session.events = [];
+        session.lastEventCount = 0;
+      } else if (clientId && session.clientId !== clientId) {
+        oldCopy.binding = this.nextExecutionBinding();
+      }
+    } else {
+      this.executionCopies.delete(session);
+    }
+
     if ((clientId && session.clientId !== clientId)
-      || (typeof runtimeInstanceId === 'string' && session.runtimeInstanceId !== runtimeInstanceId)) {
+      || (typeof runtimeInstanceId === 'string' && previousInstanceId !== runtimeInstanceId)) {
       // A replacement cannot inherit a prior publisher's readable version.
       this.messageSyncHistory.delete(session);
       const store = session as any;
@@ -2311,14 +2391,25 @@ class ViewerWorker {
 
     // call 运行状态对账：agent 进程被关闭时 call.finish 无法送达，session 里
     // 会残留上一个进程的 callActive / activeToolNames / currentState，导致前端
-    // 状态条永久停留在"正在执行工具 · X"。重新注册即新进程接管（同一 agentId
-    // 只有一个活跃 runtime 进程），注册快照是完整事实来源，这里与下方 inputLease
-    // 对账同一原则：旧进程未终结的 call 状态一律作废。例外：注册携带活跃输入
-    // 租约说明是同进程重连（call 真实存活，等待用户输入中），运行状态保留。
-    const hasResumableInputLease = !!activeInputRequest;
-    if (!hasResumableInputLease
+    // 状态条永久停留在"正在执行工具 · X"。注册快照是完整事实来源，这里与下方
+    // inputLease 对账同一原则：旧进程未终结的 call 状态一律作废。
+    //
+    // 是否同一执行实例由实例身份判定（ADR-0065）：同一个 runtimeInstanceId
+    // 重新注册是重连，call 真实存活，运行状态保留；换了实例才是新进程接管。
+    // 旧实现用"是否携带活跃输入租约"代指同进程，租约只在等待用户输入时存在，
+    // 于是任何一次不带租约的重连都会把仍在运行的轮次判成空闲。
+    // 未携带实例身份的来源（旧版执行端 / 夹具）保持租约启发式。
+    const sameInstance = typeof runtimeInstanceId === 'string'
+      && runtimeInstanceId === previousInstanceId;
+    const keepRunningState = typeof runtimeInstanceId === 'string'
+      ? sameInstance
+      : !!activeInputRequest;
+    if (execution) {
+      this.handleExecutionStatus({ type: 'push-execution-status', agentId, snapshot: execution });
+    } else if (!keepRunningState
       && (session.callActive || (session.runtimeState?.activeToolCount ?? 0) > 0 || session.currentState)) {
       session.callActive = false;
+      this.clearActiveTools(session);
       session.runtimeState = this.createEmptyRuntimeState();
       session.currentState = null;
       console.log(`[Viewer Worker] Agent ${agentId} 重新注册，已作废旧进程遗留的 call 运行状态`);
@@ -2587,8 +2678,10 @@ class ViewerWorker {
       toolCallCount: 0,
       activeToolNames: [],
       activeToolCount: 0,
+      activeToolCallIds: [],
       callStartedAt: 0,
       stageStartedAt: 0,
+      stateRevision: 0,
       updatedAt: 0,
       lastErrorType: null,
       lastErrorMessage: null,
@@ -2601,8 +2694,83 @@ class ViewerWorker {
     return {
       ...source,
       activeToolNames: Array.isArray(source.activeToolNames) ? source.activeToolNames.slice() : [],
+      activeToolCallIds: Array.isArray(source.activeToolCallIds) ? source.activeToolCallIds.slice() : [],
       streamToolNames: Array.isArray(source.streamToolNames) ? source.streamToolNames.slice() : undefined,
     };
+  }
+
+  /**
+   * 一条状态通知处理完后，为新副本盖一个单调递增的版本。
+   *
+   * 版本随副本走（ADR-0065）：只要这个 session 仍由同一执行端推送，版本就
+   * 只增不减；轮次切换、重连、回滚都不重置。页面据此拒绝迟到的旧副本。
+   * 换执行实例时由宿主重新绑定，版本重置在该边界上显式发生。
+   *
+   * 只在分支真的写了新副本时递增——没人认领的通知不应凭空抬高版本，
+   * 否则页面会把「没有任何状态变化」当成一次更新去提交。
+   */
+  private stampRuntimeRevision(session: AgentSession, previous: AgentRuntimeStateSnapshot): void {
+    const next = session.runtimeState;
+    if (!next || next === previous) return;
+    next.stateRevision = (previous.stateRevision ?? 0) + 1;
+  }
+
+  /**
+   * 活跃工具实例表：单点事实，快照里的名字与 id 都从它派生。
+   *
+   * 两个平行数组按位置对应会让结算错位（某个实例没有名字时整列偏移），
+   * 所以表内一项 = 一个正在执行、尚未结算的调用。旧版执行端不带 callId
+   * 时 entry.callId 为空，按工具名去重（与改动前行为一致）。
+   */
+  private getActiveToolEntries(session: AgentSession): Array<{ callId?: string; name: string }> {
+    const store = session as any;
+    if (!Array.isArray(store._activeToolEntries)) store._activeToolEntries = [];
+    return store._activeToolEntries as Array<{ callId?: string; name: string }>;
+  }
+
+  private activeToolSnapshotFields(session: AgentSession): Pick<
+    AgentRuntimeStateSnapshot, 'activeToolNames' | 'activeToolCount' | 'activeToolCallIds'
+  > {
+    const entries = this.getActiveToolEntries(session);
+    return {
+      activeToolNames: entries.map((entry) => entry.name).filter(Boolean),
+      activeToolCount: entries.length,
+      activeToolCallIds: entries.flatMap((entry) => (entry.callId ? [entry.callId] : [])),
+    };
+  }
+
+  /**
+   * 记录一个工具实例开始执行。
+   *
+   * 同名工具可以并发，工具名不是实例身份：带 callId 时按 id 去重，
+   * 只有 id 缺失才退回按名字（ADR-0065）。
+   */
+  private recordToolStart(session: AgentSession, callId: string, toolName: string): void {
+    const entries = this.getActiveToolEntries(session);
+    if (callId ? entries.some((entry) => entry.callId === callId)
+      : (!toolName || entries.some((entry) => !entry.callId && entry.name === toolName))) return;
+    entries.push({ ...(callId ? { callId } : {}), name: toolName });
+  }
+
+  /** 该会话已被替换的执行实例集合；它们之后到达的注册与状态帧都要拒绝。 */
+  private getSupersededInstances(session: AgentSession): Set<string> {
+    const store = session as any;
+    if (!(store._supersededInstances instanceof Set)) store._supersededInstances = new Set<string>();
+    return store._supersededInstances as Set<string>;
+  }
+
+  /** 整轮结束：清空活跃实例表（call.finish 是权威结算事实）。 */
+  private clearActiveTools(session: AgentSession): void {
+    this.getActiveToolEntries(session).length = 0;
+  }
+
+  /** 结算一个工具实例；只移除匹配项，不影响同名并发中的其他实例。 */
+  private recordToolComplete(session: AgentSession, callId: string, toolName: string): void {
+    const entries = this.getActiveToolEntries(session);
+    const index = callId
+      ? entries.findIndex((entry) => entry.callId === callId)
+      : entries.findIndex((entry) => !entry.callId && entry.name === toolName);
+    if (index >= 0) entries.splice(index, 1);
   }
 
   private getRuntimeStageFromLLMPhase(phase: string): AgentRuntimeStateSnapshot['stage'] {
@@ -2728,6 +2896,24 @@ class ViewerWorker {
       return;
     }
 
+    // Old producers still use notification-only transport; once a producer
+    // registers the snapshot protocol, notifications cannot change execution state.
+    const executionCopy = this.executionCopies.get(session);
+    if (executionCopy) {
+      if (notification.type === 'execution.finish') {
+        if (notification.data?.runtimeInstanceId === executionCopy.publisherId) {
+          this.emitSessionEvent({ kind: 'execution-finished', agentId, notification });
+        }
+        return;
+      }
+      if (notification.category === 'state') session.currentState = notification;
+      else if (notification.category === 'event') {
+        session.events.push(notification);
+        session.lastEventCount++;
+      }
+      this.emitSessionEvent({ kind: 'notification', agentId });
+      return;
+    }
     const runtimeState = this.getSessionRuntimeState(session);
 
     // call 运行状态追踪（独立字段，不受 state 覆盖影响）
@@ -2763,10 +2949,13 @@ class ViewerWorker {
           ? 'cancelled'
           : 'failed';
       session.callActive = false;
+      // 整轮结束是权威的结算事实：活跃实例表随之清空，不留下任何实例。
+      this.clearActiveTools(session);
       session.runtimeState = {
         ...this.updateRuntimeStage(runtimeState, nextStage, notification.timestamp || Date.now()),
         callActive: false,
         activeToolNames: [],
+        activeToolCallIds: [],
         activeToolCount: 0,
         streamToolNames: undefined,
         retryAttempt: undefined,
@@ -2835,33 +3024,33 @@ class ViewerWorker {
         ? notification.data as Record<string, unknown>
         : {};
       const toolName = typeof data.toolName === 'string' ? data.toolName.trim() : '';
-      const activeToolNames = this.cloneRuntimeState(runtimeState).activeToolNames;
-      if (toolName && !activeToolNames.includes(toolName)) {
-        activeToolNames.push(toolName);
-      }
+      const callId = typeof data.callId === 'string' ? data.callId.trim() : '';
+      this.recordToolStart(session, callId, toolName);
       session.runtimeState = {
         ...this.updateRuntimeStage(runtimeState, 'tool_executing', notification.timestamp || Date.now()),
         callActive: session.callActive === true,
-        activeToolNames,
-        activeToolCount: activeToolNames.length,
+        ...this.activeToolSnapshotFields(session),
       };
     } else if (notification.type === 'tool.complete') {
       const data = (notification.data && typeof notification.data === 'object')
         ? notification.data as Record<string, unknown>
         : {};
       const toolName = typeof data.toolName === 'string' ? data.toolName.trim() : '';
-      const activeToolNames = this.cloneRuntimeState(runtimeState).activeToolNames
-        .filter((name) => name !== toolName);
+      const callId = typeof data.callId === 'string' ? data.callId.trim() : '';
+      this.recordToolComplete(session, callId, toolName);
+      const toolFields = this.activeToolSnapshotFields(session);
+      // 结算即离开「正在执行工具」，不等结果消息上屏（ADR-0065）。
       const nextStage = session.callActive === true
-        ? (activeToolNames.length > 0 ? 'tool_executing' : 'awaiting_runtime')
+        ? (toolFields.activeToolCount > 0 ? 'tool_executing' : 'awaiting_runtime')
         : 'completed';
       session.runtimeState = {
         ...this.updateRuntimeStage(runtimeState, nextStage, notification.timestamp || Date.now()),
         callActive: session.callActive === true,
-        activeToolNames,
-        activeToolCount: activeToolNames.length,
+        ...toolFields,
       };
     }
+
+    this.stampRuntimeRevision(session, runtimeState);
 
     if (notification.category === 'state') {
       // 状态类通知：覆盖当前状态

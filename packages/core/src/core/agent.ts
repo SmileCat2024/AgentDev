@@ -18,6 +18,7 @@ import { Context, withMessageSource, type ContextSnapshot } from './context.js';
 import { DebugHub } from './debug-hub.js';
 import { createLogger, installConsoleBridge, runWithLogScope } from './logging.js';
 import { runWithNotificationScope } from './notification.js';
+import { ExecutionStatus } from './execution-status.js';
 import { captureFeatureSnapshots, restoreFeatureSnapshots } from './checkpoint.js';
 import { loadFeatureModule, isFeatureInitFailureError, type FeatureReloadOptions, type FeatureReloadResult, type FeatureInitFailureError, type FeatureReloadFailureError } from './feature-reload.js';
 import { preflightAssembly } from './feature-preflight.js';
@@ -213,6 +214,26 @@ class AgentBase {
   // outcome 落定时经 CallOutcome.interruptedBy 透传给观察者
   private _interruptCause: string | null = null;
   private _lastCallOutcome: CallOutcome | null = null;
+  private readonly executionStatus = new ExecutionStatus(
+    () => this.debugHub?.publishExecutionStatus(this.agentId),
+    (turnId, outcome) => this.debugHub?.pushNotification(this.agentId, {
+      type: 'execution.finish', category: 'event', timestamp: outcome.finishedAt,
+      data: { turnId, runtimeInstanceId: this.readExecutionStatus().runtimeInstanceId, outcome },
+    }),
+  );
+
+  readExecutionStatus() {
+    return this.executionStatus.read(this.runtimeInputIdentity?.runtimeInstanceId);
+  }
+
+  /** A host that runs multiple segments must publish the enclosing turn's lifecycle. */
+  beginExecutionTurn(turnId: string): void {
+    this.executionStatus.beginTurn(turnId);
+  }
+
+  finishExecutionTurn(turnId: string, outcome: CallOutcome): void {
+    this.executionStatus.finishTurn(turnId, outcome);
+  }
 
   // Step 级自动保存配置
   private _stepAutoSave?: { sessionId: string; store: SessionStore };
@@ -512,7 +533,10 @@ class AgentBase {
 
     const agentName = this.config.name || this.constructor.name;
 
-    return runWithNotificationScope(this.agentId!, () =>
+    const segment = this.executionStatus.beginSegment();
+    let segmentOutcome: CallOutcome | undefined;
+    try {
+      return await runWithNotificationScope(this.agentId!, () =>
       runWithLogScope({
       agentId: this.agentId,
       agentName,
@@ -700,7 +724,7 @@ class AgentBase {
       }
 
       const outcome = this.createCallOutcome(result, callStartTime, pendingWakeups, options);
-      this._lastCallOutcome = outcome;
+      this._lastCallOutcome = segmentOutcome = outcome;
 
       // ========== Call Finish（成功）==========
       await executeHook(
@@ -811,7 +835,7 @@ class AgentBase {
           ? { consumedSourceRefs: reactResult.consumedSourceRefs }
           : {}),
       };
-      this._lastCallOutcome = outcome;
+      this._lastCallOutcome = segmentOutcome = outcome;
 
       await executeHook(
         this,
@@ -868,8 +892,12 @@ class AgentBase {
          // 下次 onCall 会创建新的 AbortController 并覆盖旧的
 
         }
-     })
-    );
+     }), segment.observe);
+    } finally {
+      segment.finish(segmentOutcome ?? {
+        status: 'failed', reason: 'error', steps: 0, response: '', startedAt: callStartTime, finishedAt: Date.now(),
+      });
+    }
    }
 
   /**

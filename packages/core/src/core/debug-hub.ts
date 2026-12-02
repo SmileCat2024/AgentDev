@@ -118,6 +118,7 @@ export class DebugHub {
 
   // 重连机制
   private reconnectTimer?: NodeJS.Timeout;
+  private executionRefresh?: NodeJS.Timeout;
   private reconnectAttempts: number = 0;
   private readonly RECONNECT_DELAY = 2000;
 
@@ -369,6 +370,8 @@ export class DebugHub {
   disconnect(): void {
     this.stopped = true;
     this.clientReady = false;
+    clearInterval(this.executionRefresh);
+    this.executionRefresh = undefined;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = undefined;
@@ -496,6 +499,7 @@ export class DebugHub {
           overview,
           inputPolicy: inputPolicy || undefined,
           ...DebugHub.toRegisterIdentity(runtimeIdentity),
+          executionStatus: agent.readExecutionStatus?.(),
         });
       }
 
@@ -898,6 +902,14 @@ export class DebugHub {
    * @param agentId Agent ID
    * @param notification 通知对象
    */
+  publishExecutionStatus(agentId: string): void {
+    // Snapshots supersede each other. Do not queue more on a congested socket;
+    // the independent refresh publishes the latest state once it can write again.
+    if (!this.clientReady || this.transportMode !== 'viewer-worker' || this.workerClient?.writableNeedDrain) return;
+    const snapshot = this.agents.get(agentId)?.agent.readExecutionStatus?.();
+    if (snapshot) this.sendToWorker({ type: 'push-execution-status', agentId, snapshot });
+  }
+
   pushNotification(agentId: string, notification: Notification): void {
     if (this.transportMode === 'claw') {
       void this.clawClient?.pushNotification(agentId, notification).catch(error => {
@@ -1085,6 +1097,14 @@ export class DebugHub {
 
     // 关键：重新注册所有 Agent（用于重连后恢复状态）
     this.reregisterAllAgents();
+    clearInterval(this.executionRefresh);
+    this.executionRefresh = setInterval(() => {
+      if (this.workerClient !== socket || !this.clientReady) {
+        return;
+      }
+      for (const id of this.agents.keys()) this.publishExecutionStatus(id);
+    }, 3000);
+    this.executionRefresh.unref();
   }
 
   /**
@@ -1274,6 +1294,7 @@ export class DebugHub {
       activeInputRequest: this.activeInputRequests.get(id),
       inputPolicy: this.agentInputPolicy.get(id) || undefined,
       ...DebugHub.toRegisterIdentity(identity),
+      executionStatus: data.agent.readExecutionStatus?.(),
     });
   }
 
@@ -1366,6 +1387,7 @@ export class DebugHub {
         activeInputRequest, // 携带活跃输入请求
         inputPolicy: this.agentInputPolicy.get(id) || undefined,
         ...DebugHub.toRegisterIdentity((data.agent as any).getRuntimeInputIdentity?.()),
+        executionStatus: data.agent.readExecutionStatus?.(),
       });
 
       // 重新注册工具（如果有）

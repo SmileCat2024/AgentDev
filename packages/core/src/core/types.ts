@@ -94,6 +94,14 @@ export interface LLMCompleteData {
 
 export interface ToolStartData {
   toolName: string;
+  /**
+   * 本次调用实例的 LLM 生成 id（`ToolCall.id`）。
+   *
+   * 同名工具可以并发，工具名不是调用实例的身份。消费方（Viewer 活跃集、
+   * 前端状态条）按 callId 计数与结算，才能把两个并发 read 记成两个实例；
+   * 缺失时只能退回按工具名合并，正是同名并发少算的来源。
+   */
+  callId?: string;
 }
 
 export type RuntimeStage =
@@ -102,6 +110,8 @@ export type RuntimeStage =
   | 'llm_content'
   | 'llm_tool_call_building'
   | 'awaiting_runtime'
+  | 'processing'
+  | 'model_waiting'
   | 'tool_executing'
   | 'retry_waiting'
   | 'retry_requesting'
@@ -136,8 +146,22 @@ export interface AgentRuntimeStateSnapshot {
   lastErrorType?: string | null;
   lastErrorMessage?: string | null;
   /** 最近一次已结束 Call 的结构化终态。 */
-  /** 最近一次已结束 Call 的结构化终态。 */
   lastOutcome?: CallOutcome | null;
+  /**
+   * 正在执行的工具调用实例 id 集合。
+   *
+   * 与 {@link activeToolNames} 的区别：工具名会重复，同一名字的两个并发调用
+   * 是两个实例。状态条按实例计数（ADR-0065）；只有 id 缺失（旧版执行端）
+   * 时才退回按名字计数。
+   */
+  activeToolCallIds?: string[];
+  /**
+   * 该副本的单调版本号，由持有副本的执行端在每次发布时递增。
+   *
+   * 消费方（页面）只在版本高于已接纳版本时提交，因此迟到的推送或查询不会
+   * 把已确认的新状态覆盖回旧值。版本随副本走，不因轮次变化或重连回退。
+   */
+  stateRevision?: number;
   updatedAt: number;
 }
 
@@ -250,6 +274,8 @@ export interface ToolCompleteData {
   toolName: string;
   success: boolean;
   duration: number;
+  /** 与对应 tool.start 配对的调用实例 id；结算按它精确匹配。 */
+  callId?: string;
 }
 
 /**
@@ -954,6 +980,7 @@ export type DebugHubIPCMessage =
   | RegisterToolsMsg
   | UnregisterAgentMsg
   | PushNotificationMsg
+  | PushExecutionStatusMsg
   | RequestInputMsg
   | InputRequestCancelledMsg
   | InterruptAgentMsg
@@ -984,6 +1011,7 @@ export interface RegisterAgentMsg {
   hookInspector?: HookInspectorSnapshot;
   overview?: AgentOverviewSnapshot;
   activeInputRequest?: ActiveInputRequest; // 活跃的输入请求（用于重连后恢复）
+  executionStatus?: ExecutionStatusSnapshot;
   /** Runtime instance and WorkThread head fence for durable input receipt. */
   runtimeInstanceId?: string;
   workSessionId?: string;
@@ -1114,6 +1142,20 @@ export interface HostResponseMsg {
 /**
  * 推送通知
  */
+export interface ExecutionStatusSnapshot extends AgentRuntimeStateSnapshot {
+  runtimeInstanceId: string;
+  turnId: string | null;
+  stateRevision: number;
+  segmentActive?: boolean;
+  toolProgress: Notification[];
+}
+
+export interface PushExecutionStatusMsg {
+  type: 'push-execution-status';
+  agentId: string;
+  snapshot: ExecutionStatusSnapshot;
+}
+
 export interface PushNotificationMsg {
   type: 'push-notification';
   agentId: string;

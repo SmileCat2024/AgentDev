@@ -963,7 +963,7 @@ export interface CallTurnOptions {
   sourceRef?: string;
   /** Runtime durable-input receipt; only valid for user turns; not a sourceRef alias. */
   inputReceipt?: InputReceiptIdentity;
-  /** Invoked only after the receipt-bearing snapshot is saved successfully. */
+  /** Commit consumption after staging is durable, before publishing input to Context. Reject if not confirmed. */
   acknowledgeInputReceipt?: (identity: InputReceiptIdentity) => Promise<void>;
 }
 

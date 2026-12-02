@@ -274,7 +274,9 @@ describe('busy queued input consumption identity (react-loop drain)', () => {
       }
       if (String(url).includes('/command-input/ack')) {
         expect(JSON.parse(String(init?.body)).receipt).toEqual(receipt);
-        expect(store.snapshots.at(-1)?.runtime.context?.messages.some((message: any) => message.inputReceipt?.commandId === receipt.commandId)).toBe(true);
+        const staged = store.snapshots.at(-1);
+        expect(staged?.stagedInputReceipts?.some((entry: any) => entry.receipt.commandId === receipt.commandId)).toBe(true);
+        expect(staged?.runtime.context?.messages.some((message: any) => message.inputReceipt?.commandId === receipt.commandId)).not.toBe(true);
         order.push('ack');
         mailbox.shift();
         return { ok: true, status: 200, json: async () => ({ acknowledged: true }) };
@@ -327,7 +329,9 @@ describe('busy queued input consumption identity (react-loop drain)', () => {
       if (String(url).includes('/command-input/ack')) {
         const receipt = JSON.parse(String(init?.body)).receipt;
         order.push(`ack-${receipt.commandId}`);
-        expect(store.snapshots.at(-1)?.runtime.context?.messages.some((message: any) => message.inputReceipt?.commandId === receipt.commandId)).toBe(true);
+        const staged = store.snapshots.at(-1);
+        expect(staged?.stagedInputReceipts?.some((entry: any) => entry.receipt.commandId === receipt.commandId)).toBe(true);
+        expect(staged?.runtime.context?.messages.some((message: any) => message.inputReceipt?.commandId === receipt.commandId)).not.toBe(true);
         expect(mailbox[0]?.inputLease.commandId).toBe(receipt.commandId);
         mailbox.shift();
         return { ok: true, status: 200, json: async () => ({ acknowledged: true }) };
@@ -389,7 +393,8 @@ describe('busy queued input consumption identity (react-loop drain)', () => {
     await expect(agent.onCallDetailed('start work')).rejects.toThrow('Durable input acknowledgement failed: 503');
 
     expect(claimed).toEqual(['cmd-busy-fail-1']);
-    expect(agent.getContext().getAll().filter((message: any) => message.inputReceipt?.commandId === receipts[0].commandId)).toHaveLength(1);
+    expect(agent.getContext().getAll().filter((message: any) => message.inputReceipt?.commandId === receipts[0].commandId)).toHaveLength(0);
+    expect(store.snapshots.at(-1)?.stagedInputReceipts?.map((entry: any) => entry.receipt.commandId)).toEqual([receipts[0].commandId]);
     expect(agent.getContext().getAll().some((message: any) => message.inputReceipt?.commandId === receipts[1].commandId)).toBe(false);
   });
 

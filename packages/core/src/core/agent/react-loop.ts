@@ -19,6 +19,7 @@ import type { AgentFeature } from '../feature.js';
 import type { HooksRegistry } from '../hooks-registry.js';
 import type { CallContinuationRequest } from '../continuation.js';
 import type { ModelUsageKey } from '../usage.js';
+import type { StagedInputReceipt } from '../session-store.js';
 import { CoreLifecycle, Decision, normalizeDecision } from '../lifecycle.js';
 import { createStepCheckpoint, rollbackToStepCheckpoint } from '../checkpoint.js';
 import { createLogger, runWithLogScope } from '../logging.js';
@@ -56,7 +57,7 @@ export class ReActLoopRunner {
       dispatchTurnActivations(refs: string[], context: Context): Promise<void>;
       dispatchTurnMetadata(metadata: Record<string, unknown>, context: Context): Promise<void>;
       captureInterjectionCheckpoint(draftInput: string, context: Context): Promise<number>;
-      persistInputReceipt(context: Context, input: { text: string; images?: ImageInput[]; timestamp?: number; receipt: InputReceiptIdentity }): Promise<void>;
+      consumeQueuedInput(context: Context, input: StagedInputReceipt, acknowledge: (receipt: InputReceiptIdentity) => Promise<void>): Promise<boolean>;
       stepSaveFn?: () => Promise<void>;
       peekContinuationRequest?: () => CallContinuationRequest | null;
       collectPendingWakeups(): PendingWakeup[];
@@ -959,6 +960,28 @@ export class ReActLoopRunner {
         logger.info(`${logLabel}：注入排队消息`, { count: items.length });
         let injected = false;
         for (const qi of items) {
+          if (qi.inputReceipt) {
+            if (qi.kind && qi.kind !== 'user') throw new Error('Durable input receipt requires a user turn');
+            const applied = await this.agent.consumeQueuedInput(context, {
+              text: qi.text, images: qi.images, timestamp: qi.timestamp,
+              receipt: qi.inputReceipt, activations: qi.capabilityActivations, metadata: qi.metadata,
+            }, async receipt => {
+              const viewerOrigin = process.env.AGENTDEV_VIEWER_ORIGIN || `http://127.0.0.1:${process.env.AGENTDEV_VIEWER_PORT || '2026'}`;
+              const ack = await fetch(`${viewerOrigin}/api/agents/${encodeURIComponent(this.agent.agentId!)}/command-input/ack`, {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  ...(internalToken ? { Authorization: `Bearer ${internalToken}` } : {}),
+                },
+                body: JSON.stringify({ receipt }),
+              });
+              if (!ack.ok) throw new Error(`Durable input acknowledgement failed: ${ack.status}`);
+            });
+            if (!applied) return { injected: injectedAny || injected, sourceRefs: consumedSourceRefs };
+            if (qi.sourceRef) consumedSourceRefs.push(qi.sourceRef);
+            injected = true;
+            break;
+          }
           // 排队消息在 call 内注入（不触发新 onCall），其携带的能力激活
           // 通知与自由元数据在此消息落地点派发给对应 feature（与 call
           // 边界的 CallStartContext 入口互斥：一条消息只走其一）
@@ -977,28 +1000,6 @@ export class ReActLoopRunner {
           // 与 tool result 合流到下一个 wire 级 user turn
           if (qi.kind === 'reminder') {
             context.addSystemMessage(qi.text, callIndex, qi.source, undefined, qi.timestamp);
-          } else if (qi.inputReceipt) {
-            // Reliable thread input is snapshotted and acked via Agent's shared
-            // receipt boundary before this drain pass continues model execution.
-            await (this.agent as any).persistInputReceipt(context, {
-              text: qi.text,
-              images: qi.images,
-              timestamp: qi.timestamp,
-              receipt: qi.inputReceipt,
-            });
-            const viewerOrigin = process.env.AGENTDEV_VIEWER_ORIGIN || `http://127.0.0.1:${process.env.AGENTDEV_VIEWER_PORT || '2026'}`;
-            const ack = await fetch(`${viewerOrigin}/api/agents/${encodeURIComponent(this.agent.agentId!)}/command-input/ack`, {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                ...(internalToken ? { Authorization: `Bearer ${internalToken}` } : {}),
-              },
-              body: JSON.stringify({ receipt: qi.inputReceipt }),
-            });
-            if (!ack.ok) throw new Error(`Durable input acknowledgement failed: ${ack.status}`);
-            if (qi.sourceRef) consumedSourceRefs.push(qi.sourceRef);
-            injected = true;
-            break;
           } else {
             // 插话锚点：同轮内排队消息注入前建 checkpoint（callIndex 取
             // N+1-2^-k 二分序列），否则「回退到插话」只能落到轮边界 =

@@ -36,6 +36,7 @@ import {
   type RuntimeStateWithoutContext,
   type AgentSessionSnapshot,
   type SessionStore,
+  type StagedInputReceipt,
   type CallRollbackSnapshotV2,
   type NamedCheckpoint,
 } from './session-store.js';
@@ -183,6 +184,8 @@ class AgentBase {
   private _quiescePromise?: Promise<void>;
   private _disposePromise?: Promise<void>;
   private _sessionSaveQueue: Promise<void> = Promise.resolve();
+  // Staging is session evidence, never part of a Context or rollback checkpoint.
+  private _stagedInputReceipts = new Map<string, StagedInputReceipt>();
 
   // 反向钩子注册表
   private hooksRegistry = new HooksRegistry();
@@ -504,6 +507,15 @@ class AgentBase {
         'Bind via config.llm at construction, or via setModel/setLLM (restore orchestration) before the first call.',
       );
     }
+    // PreCallStart is the admission guard. No input-bearing lifecycle or
+    // capability dispatch may run until the durable input has been confirmed.
+    const receipt = options?.inputReceipt;
+    if (receipt) {
+      if (options?.kind && options.kind !== 'user') throw new Error('Durable input receipt requires a user turn');
+      if (!await this.confirmStagedInput({ receipt, text: input, images, activations, metadata }, options?.acknowledgeInputReceipt)) {
+        throw new Error('Durable input has already been published');
+      }
+    }
     await admissionCallbacks?.onAdmitted?.();
 
     // 清理上次 onCall 遗留的 continuation request
@@ -639,19 +651,7 @@ class AgentBase {
         finalInput = input;
         this.padDanglingToolCalls(context);
       } else {
-        context.addUserMessage(finalInput, this._callIndex, images, undefined, undefined, undefined, options?.inputReceipt);
-        if (options?.inputReceipt) {
-          const store = this._stepAutoSave?.store;
-          const sessionId = this._stepAutoSave?.sessionId;
-          if (!store || !sessionId) {
-            throw new Error('Durable input receipt requires an enabled session store');
-          }
-          // Durable ownership boundary: the command identity is in Context and
-          // the running-call snapshot before the model/tool loop may execute.
-          if (typeof options.acknowledgeInputReceipt !== 'function') {
-            throw new Error('Durable input receipt requires an acknowledgement handler');
-          }
-        }
+        context.addUserMessage(finalInput, this._callIndex, images, undefined, undefined, undefined, receipt);
       }
       this.pushToDebug(context.getAll(), context.getTimestamps());
 
@@ -666,19 +666,8 @@ class AgentBase {
         runtimeState: preCallRuntimeState,
       });
 
-      if (options?.inputReceipt) {
-        const store = this._stepAutoSave?.store;
-        const sessionId = this._stepAutoSave?.sessionId;
-        if (!store || !sessionId) {
-          throw new Error('Durable input receipt requires an enabled session store');
-        }
-        if (typeof options.acknowledgeInputReceipt !== 'function') {
-          throw new Error('Durable input receipt requires an acknowledgement handler');
-        }
-        // Save the receipt and rollback boundary together before acknowledging;
-        // no model/tool step may start until this write and the ack both succeed.
-        await this.saveSession(sessionId, store);
-        await options.acknowledgeInputReceipt(options.inputReceipt);
+      if (receipt) {
+        await this.persistPublishedInput(receipt);
       } else if (this._stepAutoSave) {
         // Persist the plain user turn before the model/tool loop may execute.
         // The step auto-save boundary fires only when a step COMPLETES (one
@@ -1095,6 +1084,9 @@ class AgentBase {
       agentType: this.constructor.name,
       runtime,
       rollbackHistory: this._callCheckpoints,
+      ...(this._stagedInputReceipts.size > 0
+        ? { stagedInputReceipts: structuredClone([...this._stagedInputReceipts.values()]) }
+        : {}),
       ...(this._namedCheckpoints.length > 0
         ? { namedCheckpoints: this._namedCheckpoints.map(cp => ({ ...cp, runtime: { ...cp.runtime } })) }
         : {}),
@@ -1108,6 +1100,8 @@ class AgentBase {
     await this.ensureFeatureTools();
     const normalized = this.normalizeSessionSnapshot(snapshot as AgentSessionSnapshot & Record<string, unknown>);
     await this.restoreRuntimeSnapshot(normalized.runtime, { kind: 'session-revive' });
+    this._stagedInputReceipts = new Map((normalized.stagedInputReceipts ?? []).map(input =>
+      [this.inputReceiptKey(input.receipt), structuredClone(input)]));
 
     // 恢复 rollback history，处理 v1/v2 混合格式
     const rawHistory = normalized.rollbackHistory as unknown as Array<Record<string, unknown>>;
@@ -1359,25 +1353,52 @@ class AgentBase {
     return callIndex;
   }
 
-  /**
-   * 排队 durable 命令的回执落盘边界（react-loop drain 路径调用）。
-   * 幂等口径 = 命令身份三元组（commandId / threadId / headGeneration）：
-   * leaseId 是领取实例标识，重启后重新 claim 必然换新——纳入比较会让
-   * 「快照已含该命令 → 只补 ack、不重复追加」（ADR-0047 阶段 3b）在
-   * 重启恢复场景失效，同一命令在上下文出现两次。
-   */
-  async _persistInputReceiptDurable(context: Context, input: { text: string; images?: ImageInput[]; timestamp?: number; receipt: InputReceiptIdentity }): Promise<void> {
-    const store = this._stepAutoSave?.store;
-    const sessionId = this._stepAutoSave?.sessionId;
-    if (!store || !sessionId) throw new Error('Durable input receipt requires an enabled session store');
-    const receiptExists = context.getAll().some((message) => message.inputReceipt?.commandId === input.receipt.commandId
-      && message.inputReceipt?.threadId === input.receipt.threadId
-      && message.inputReceipt?.headGeneration === input.receipt.headGeneration);
-    if (!receiptExists) {
-      const turn = await this.captureInterjectionCheckpoint(input.text, context);
-      context.addUserMessage(input.text, turn, input.images, input.timestamp, undefined, undefined, input.receipt);
+  private inputReceiptKey(receipt: InputReceiptIdentity): string {
+    // A reclaimed lease changes leaseId, not the command's identity.
+    return JSON.stringify([receipt.threadId, receipt.headGeneration, receipt.commandId]);
+  }
+
+  private async confirmStagedInput(input: StagedInputReceipt, acknowledge?: CallTurnOptions['acknowledgeInputReceipt']): Promise<boolean> {
+    const save = this._stepAutoSave;
+    if (!save) throw new Error('Durable input receipt requires an enabled session store');
+    if (!acknowledge) throw new Error('Durable input receipt requires an acknowledgement handler');
+    const key = this.inputReceiptKey(input.receipt);
+    if (this.persistentContext?.getAll().some(message => message.inputReceipt
+      && this.inputReceiptKey(message.inputReceipt) === key)) {
+      // Reconcile a redelivered lease without publishing or invoking it again.
+      await acknowledge(input.receipt);
+      return false;
     }
-    await this.saveSession(sessionId, store);
+    // Save the payload, but not as a transcript message or rollback draft.
+    // A lost or rejected acknowledgement leaves only recovery evidence.
+    this._stagedInputReceipts.set(key, structuredClone(input));
+    await this.saveSession(save.sessionId, save.store);
+    await acknowledge(input.receipt);
+    return true;
+  }
+
+  private async persistPublishedInput(receipt: InputReceiptIdentity): Promise<void> {
+    const save = this._stepAutoSave;
+    if (!save) throw new Error('Durable input receipt requires an enabled session store');
+    const key = this.inputReceiptKey(receipt);
+    const staged = this._stagedInputReceipts.get(key);
+    this._stagedInputReceipts.delete(key);
+    try {
+      await this.saveSession(save.sessionId, save.store);
+    } catch (error) {
+      if (staged) this._stagedInputReceipts.set(key, staged);
+      throw error;
+    }
+  }
+
+  private async consumeQueuedInput(context: Context, input: StagedInputReceipt, acknowledge: NonNullable<CallTurnOptions['acknowledgeInputReceipt']>): Promise<boolean> {
+    if (!await this.confirmStagedInput(input, acknowledge)) return false;
+    if (input.activations?.length) await this.dispatchTurnActivations(input.activations, context);
+    if (input.metadata && Object.keys(input.metadata).length) await this.dispatchTurnMetadata(input.metadata, context);
+    const turn = await this.captureInterjectionCheckpoint(input.text, context);
+    context.addUserMessage(input.text, turn, input.images, input.timestamp, undefined, undefined, input.receipt);
+    await this.persistPublishedInput(input.receipt);
+    return true;
   }
 
   async rollbackToCall(callIndex: number): Promise<{ draftInput: string }> {
@@ -1581,6 +1602,7 @@ class AgentBase {
    */
   reset(): this {
     this.persistentContext = undefined;
+    this._stagedInputReceipts.clear();
     this._callCheckpoints = [];
     this._namedCheckpoints = [];
     this._callIndex = -1;
@@ -2768,8 +2790,7 @@ class AgentBase {
         dispatchTurnActivations: (refs: string[], context: Context) => this.dispatchTurnActivations(refs, context),
         dispatchTurnMetadata: (metadata: Record<string, unknown>, context: Context) => this.dispatchTurnMetadata(metadata, context),
         captureInterjectionCheckpoint: (draftInput: string, context: Context) => this.captureInterjectionCheckpoint(draftInput, context),
-        persistInputReceipt: (context: Context, input: { text: string; images?: ImageInput[]; timestamp?: number; receipt: InputReceiptIdentity }) =>
-          this._persistInputReceiptDurable(context, input),
+        consumeQueuedInput: (context, input, acknowledge) => this.consumeQueuedInput(context, input, acknowledge),
         stepSaveFn: this._createStepSaveFn(),
         peekContinuationRequest: () => this._continuationRequest,
         // ADR-0019：StepFinish 决策上下文据此感知待唤醒后台工作

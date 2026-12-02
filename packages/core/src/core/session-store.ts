@@ -5,7 +5,18 @@ import type { ContextSnapshot, ContextBoundaryV2 } from './context.js';
 import type { FeatureCheckpoint } from './checkpoint.js';
 import type { UsageStatsSnapshot } from './usage.js';
 import type { CallOutcome } from './lifecycle.js';
+import type { ImageInput, InputReceiptIdentity } from './types.js';
 import { decodeSessionSnapshot, encodeSessionSnapshot } from './session-format.js';
+
+/** Recovery evidence, not part of the transcript or a grant to execute. */
+export interface StagedInputReceipt {
+  receipt: InputReceiptIdentity;
+  text: string;
+  images?: ImageInput[];
+  timestamp?: number;
+  activations?: string[];
+  metadata?: Record<string, unknown>;
+}
 
 export interface AgentRuntimeSnapshot {
   initialized: boolean;
@@ -109,6 +120,8 @@ export interface AgentSessionSnapshot {
   agentType: string;
   runtime: AgentRuntimeSnapshot;
   rollbackHistory: CallRollbackSnapshotV2[];
+  /** Inputs awaiting reconciliation; never restored into Context. */
+  stagedInputReceipts?: StagedInputReceipt[];
   /** 命名检查点列表（可选，用于 checkpoint/rollback 能力） */
   namedCheckpoints?: NamedCheckpoint[];
 }

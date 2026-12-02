@@ -100,6 +100,10 @@ type CallRollbackCheckpoint = CallRollbackSnapshotV2;
 export interface CallAdmissionCallbacks {
   /** Invoked once admission succeeds and before any call-start side effect. */
   onAdmitted?: () => void | Promise<void>;
+  /** Checks host permission after local admission and before confirming or publishing input. */
+  beforeInputConfirmation?: () => void | Promise<void>;
+  /** Stops this segment before publication if cancellation arrives during async admission. */
+  startSignal?: AbortSignal;
 }
 
 export class CallAdmissionDeniedError extends Error {
@@ -509,14 +513,21 @@ class AgentBase {
     }
     // PreCallStart is the admission guard. No input-bearing lifecycle or
     // capability dispatch may run until the durable input has been confirmed.
+    const startSignal = admissionCallbacks?.startSignal;
+    startSignal?.throwIfAborted();
+    if (admissionCallbacks?.beforeInputConfirmation) {
+      await admissionCallbacks.beforeInputConfirmation();
+      startSignal?.throwIfAborted();
+    }
     const receipt = options?.inputReceipt;
     if (receipt) {
-      if (options?.kind && options.kind !== 'user') throw new Error('Durable input receipt requires a user turn');
-      if (!await this.confirmStagedInput({ receipt, text: input, images, activations, metadata }, options?.acknowledgeInputReceipt)) {
+      if (options?.kind && options.kind !== 'user' && !receipt.hostTurn) throw new Error('Legacy durable input receipt requires a user turn');
+      if (!await this.confirmStagedInput({ receipt, text: input, images, activations, metadata, kind: options?.kind, source: options?.source }, options?.acknowledgeInputReceipt)) {
         throw new Error('Durable input has already been published');
       }
     }
     await admissionCallbacks?.onAdmitted?.();
+    startSignal?.throwIfAborted();
 
     // 清理上次 onCall 遗留的 continuation request
     this._continuationRequest = null;
@@ -644,7 +655,7 @@ class AgentBase {
       // 包为 <reminder>、UI 紧凑渲染），不再伪装成用户发言。
       finalInput = this._pendingInput ?? input;
       if (options?.kind === 'reminder') {
-        context.addSystemMessage(finalInput, this._callIndex, options.source);
+        context.addSystemMessage(finalInput, this._callIndex, options.source, undefined, undefined, receipt);
       } else if (options?.kind === 'resume') {
         // 空消息启动：不追加任何消息，凭既有上下文续跑（中断/崩溃后的
         // 续作回合）。尾部悬空工具调用按中断结果补齐，保证消息协议完整。
@@ -1395,10 +1406,14 @@ class AgentBase {
     if (!await this.confirmStagedInput(input, acknowledge)) return false;
     if (input.activations?.length) await this.dispatchTurnActivations(input.activations, context);
     if (input.metadata && Object.keys(input.metadata).length) await this.dispatchTurnMetadata(input.metadata, context);
-    const turn = await this.captureInterjectionCheckpoint(input.text, context);
-    context.addUserMessage(input.text, turn, input.images, input.timestamp, undefined, undefined, input.receipt);
+    if (input.kind === 'reminder') {
+      context.addSystemMessage(input.text, this._callIndex, input.source, undefined, input.timestamp, input.receipt);
+    } else if (input.kind !== 'resume') {
+      const turn = await this.captureInterjectionCheckpoint(input.text, context);
+      context.addUserMessage(input.text, turn, input.images, input.timestamp, undefined, undefined, input.receipt);
+    }
     await this.persistPublishedInput(input.receipt);
-    return true;
+    return input.kind !== 'resume';
   }
 
   async rollbackToCall(callIndex: number): Promise<{ draftInput: string }> {
@@ -2779,6 +2794,7 @@ class AgentBase {
         debugEnabled: this.debugEnabled,
         agentId: this.agentId,
         getRuntimeInputIdentity: () => this.getRuntimeInputIdentity(),
+        getExecutionTurnId: () => this.readExecutionStatus().turnId,
         _currentStep: this._currentStep,
         _agentId: this._agentId,
         _parentPool: this._parentPool,

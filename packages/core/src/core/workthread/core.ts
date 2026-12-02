@@ -27,6 +27,7 @@ import {
 import {
   createCommandRecord,
   appendCommand as appendCommandToRecord,
+  RESERVED_IDEMPOTENCY_PREFIX,
   pendingCommands,
   findCommand,
   pruneCommands,
@@ -101,6 +102,12 @@ export interface WorkThreadStartOptions {
 export interface WorkThreadOptions {
   store: WorkThreadStore;
   bridge?: WorkThreadBridge;
+  /** Optional host command journal. The Inbox is a recoverable projection of admitted commands. */
+  commandJournal?: {
+    admit(command: WorkThreadCommand): { command: WorkThreadCommand; duplicate: boolean };
+    pending(threadId: string): WorkThreadCommand[];
+    isCancelled(threadId: string, commandId: string): boolean;
+  };
   /**
    * T001：线程身份解析器（宿主注入的会话身份真相源，如 Claw 的 session
    * index）。框架不内置产品身份词汇：返回值即线程归属；空值 = 身份未知。
@@ -384,13 +391,15 @@ function createWorkThreadAnchorMachine(
 export class WorkThread {
   readonly store: WorkThreadStore;
   private readonly _bridge: WorkThreadBridge;
+  private readonly _commandJournal?: WorkThreadOptions['commandJournal'];
   private readonly _identitySource?: (agentId: string, sessionId: string) => Promise<string | null> | string | null;
   private readonly _continuationPolicy: WorkThreadContinuationPolicy;
   private readonly _anchorMachine: StateMachineDef<WorkThreadRecord, AnchorEvent>;
 
-  constructor({ store, bridge, identitySource, continuationPolicy }: WorkThreadOptions) {
+  constructor({ store, bridge, identitySource, continuationPolicy, commandJournal }: WorkThreadOptions) {
     this.store = store;
     this._bridge = bridge || new WorkThreadRuntimeBridge();
+    this._commandJournal = commandJournal;
     this._identitySource =
       identitySource && typeof identitySource === 'function' ? identitySource : undefined;
     this._continuationPolicy =
@@ -410,6 +419,23 @@ export class WorkThread {
 
   async getThread(threadId: string): Promise<WorkThreadRecord | null> {
     return this.store.get(threadId);
+  }
+
+  private reconcileCommandJournal(record: WorkThreadRecord): void {
+    const journal = this._commandJournal;
+    if (!journal) return;
+    const ids = new Set(record.commands.map(command => command.commandId));
+    for (const command of record.commands) {
+      if ((command.status === WorkThreadCommandStatus.PENDING || command.status === WorkThreadCommandStatus.DELIVERED)
+        && journal.isCancelled(record.threadId, command.commandId)) {
+        command.status = WorkThreadCommandStatus.CANCELLED;
+        command.lastReason = 'cancelled_by_interrupt';
+        command.updatedAt = Date.now();
+      }
+    }
+    for (const command of journal.pending(record.threadId)) {
+      if (!ids.has(command.commandId)) record.commands.push(command);
+    }
   }
 
   isTerminal(record: WorkThreadRecord | null | undefined): boolean {
@@ -785,7 +811,18 @@ export class WorkThread {
           status: 409,
         });
       }
-      appendOutcome = appendCommandToRecord(draft, command);
+      if (this._commandJournal) {
+        if (command.idempotencyKey.startsWith(RESERVED_IDEMPOTENCY_PREFIX)) {
+          throw Object.assign(new Error('Reserved command idempotency key'), { code: 'invalid_request', status: 400 });
+        }
+        this.reconcileCommandJournal(draft);
+        appendOutcome = this._commandJournal.admit(command);
+        const projected = findCommand(draft, appendOutcome.command.commandId);
+        if (projected) appendOutcome.command = projected;
+        else draft.commands.push(appendOutcome.command);
+      } else {
+        appendOutcome = appendCommandToRecord(draft, command);
+      }
       pruneCommands(draft);
       return draft;
     });
@@ -839,8 +876,14 @@ export class WorkThread {
   }> {
     const tid = validateId(threadId, 'threadId');
 
-    const thread = await this.store.get(tid);
+    let thread = await this.store.get(tid);
     if (!thread) throw new WorkThreadNotFoundError(tid);
+    if (this._commandJournal && !this.isTerminal(thread)) {
+      ({ record: thread } = await this.store.update(tid, draft => {
+        if (!this.isTerminal(draft)) this.reconcileCommandJournal(draft);
+        return draft;
+      }));
+    }
     if (this.isTerminal(thread)) {
       return { attempted: 0, delivered: 0, reason: 'thread_closed', results: [] };
     }
@@ -948,6 +991,7 @@ export class WorkThread {
 
     if (deliveredIds.size > 0 || failedResults.size > 0) {
       const { record } = await this.store.update(tid, (draft) => {
+        if (!this.isTerminal(draft)) this.reconcileCommandJournal(draft);
         for (const c of draft.commands || []) {
           // 循环期间被并发 cancel 的指令不覆写终态：取消意图保留
           if (c.status !== WorkThreadCommandStatus.PENDING) continue;

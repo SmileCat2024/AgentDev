@@ -544,13 +544,13 @@ export class Context {
   /**
    * 添加系统消息
    */
-  addSystemMessage(content: string, turn: number, source?: string, tag?: JsonValue, timestamp?: number): void {
-    this.addMessage(
-      { role: 'system', content, turn, ...(source ? { source } : {}), ...(tag !== undefined ? { tag } : {}) },
+  addSystemMessage(content: string, turn: number, source?: string, tag?: JsonValue, timestamp?: number, inputReceipt?: InputReceiptIdentity): void {
+    const message: Message = { role: 'system', content, turn, ...(source ? { source } : {}),
+      ...(tag !== undefined ? { tag } : {}), ...(inputReceipt ? { inputReceipt } : {}) };
+    this.addMessage(message,
       { turn, source, ...(tag !== undefined ? { tag } : {}), ...(typeof timestamp === 'number' ? { timestamp } : {}) }
     );
-    // 同步到 messages 数组
-    this.messages.push({ role: 'system', content, turn, ...(source ? { source } : {}), ...(tag !== undefined ? { tag } : {}) });
+    this.messages.push({ ...message });
   }
 
   // ========== 内核化能力：查询接口 ==========

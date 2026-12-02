@@ -5,7 +5,7 @@ import type { ContextSnapshot, ContextBoundaryV2 } from './context.js';
 import type { FeatureCheckpoint } from './checkpoint.js';
 import type { UsageStatsSnapshot } from './usage.js';
 import type { CallOutcome } from './lifecycle.js';
-import type { ImageInput, InputReceiptIdentity } from './types.js';
+import type { ImageInput, InputReceiptIdentity, TurnKind } from './types.js';
 import { decodeSessionSnapshot, encodeSessionSnapshot } from './session-format.js';
 
 /** Recovery evidence, not part of the transcript or a grant to execute. */
@@ -14,6 +14,8 @@ export interface StagedInputReceipt {
   text: string;
   images?: ImageInput[];
   timestamp?: number;
+  kind?: TurnKind;
+  source?: string;
   activations?: string[];
   metadata?: Record<string, unknown>;
 }

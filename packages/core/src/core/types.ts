@@ -361,6 +361,8 @@ export interface InputReceiptIdentity extends WorkThreadCommandIdentity {
   leaseId: string;
   sessionId: string;
   runtimeInstanceId: string;
+  /** Host-issued lease tied to this logical turn, not just the Viewer address. */
+  hostTurn?: { epoch: number; turnId: string };
 }
 
 export interface Message {

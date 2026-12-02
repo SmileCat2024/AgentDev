@@ -45,7 +45,8 @@ export class ReActLoopRunner {
       maxTurns: number;  // 实际是 maxSteps，但保留兼容性
       debugEnabled: boolean;
       agentId?: string;
-      getRuntimeInputIdentity?: () => { threadId?: string; headGeneration?: number };
+      getRuntimeInputIdentity?: () => { threadId?: string; headGeneration?: number; runtimeInstanceId?: string };
+      getExecutionTurnId?: () => string | null;
       _currentStep: number;
       _agentId?: string;
       _parentPool?: any;
@@ -850,9 +851,13 @@ export class ReActLoopRunner {
         'Content-Type': 'application/json',
         ...(internalToken ? { Authorization: `Bearer ${internalToken}` } : {}),
       };
+      const turnId = this.agent.getExecutionTurnId?.();
       let res = await fetch(`${viewerOrigin}/api/agents/${encodeURIComponent(agentId)}/${reliableThreadInput ? 'command-input/claim' : 'dequeue-input'}`, {
         method: 'POST',
         headers,
+        ...(reliableThreadInput && turnId && runtimeIdentity.runtimeInstanceId
+          ? { body: JSON.stringify({ turnId, runtimeInstanceId: runtimeIdentity.runtimeInstanceId }) }
+          : {}),
       });
       // Legacy non-thread items keep their dequeue semantics. A 204 claim means
       // the queue head is empty or non-command; only then consume the legacy item.
@@ -961,9 +966,9 @@ export class ReActLoopRunner {
         let injected = false;
         for (const qi of items) {
           if (qi.inputReceipt) {
-            if (qi.kind && qi.kind !== 'user') throw new Error('Durable input receipt requires a user turn');
+            if (qi.kind && qi.kind !== 'user' && !qi.inputReceipt.hostTurn) throw new Error('Legacy durable input receipt requires a user turn');
             const applied = await this.agent.consumeQueuedInput(context, {
-              text: qi.text, images: qi.images, timestamp: qi.timestamp,
+              text: qi.text, images: qi.images, timestamp: qi.timestamp, kind: qi.kind, source: qi.source,
               receipt: qi.inputReceipt, activations: qi.capabilityActivations, metadata: qi.metadata,
             }, async receipt => {
               const viewerOrigin = process.env.AGENTDEV_VIEWER_ORIGIN || `http://127.0.0.1:${process.env.AGENTDEV_VIEWER_PORT || '2026'}`;

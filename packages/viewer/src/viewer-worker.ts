@@ -56,6 +56,19 @@ export type ViewerSessionEvent =
 
 export type ViewerSessionEventListener = (event: ViewerSessionEvent) => void;
 
+/** Optional host authority for a mailbox. null means a legacy mailbox; a
+ * managed mailbox must never fall back to legacy storage on a rejected claim. */
+export interface HostInputMailbox {
+  submit(input: UserTurnInput): UserTurnSubmissionResult;
+  list(): QueuedInput[];
+  claim(request: { runtimeInstanceId: string; turnId: string; idle?: boolean }): QueuedInput | null;
+  confirm(receipt: NonNullable<QueuedInput['inputLease']>): boolean;
+}
+
+type ResolveHostInputMailbox = (agentId: string, identity: {
+  runtimeInstanceId?: string; workSessionId?: string; threadId?: string; headGeneration?: number;
+}) => HostInputMailbox | null;
+
 /**
  * user-turn 自由元数据的形状约束：plain object、可序列化、≤16KB。
  * user-turn 端点与 lease 槽位提交（/input 的 response.payload.metadata）共用，
@@ -145,7 +158,12 @@ class ViewerWorker {
   private readonly MAX_BYTES = 50 * 1024 * 1024; // 50MB
   private readonly MAX_LOGS = 5000;
 
-  constructor(port: number, openBrowser: boolean = true, udsPath?: string, options?: { queuedInputStoreDir?: string }) {
+  private readonly resolveHostInputMailbox?: ResolveHostInputMailbox;
+
+  constructor(port: number, openBrowser: boolean = true, udsPath?: string, options?: {
+    queuedInputStoreDir?: string; resolveHostInputMailbox?: ResolveHostInputMailbox;
+  }) {
+    this.resolveHostInputMailbox = options?.resolveHostInputMailbox;
     this.port = port;
     this.openBrowser = openBrowser;
     this.udsPath = udsPath || getDefaultUDSPath();
@@ -668,9 +686,7 @@ class ViewerWorker {
     // POST /api/agents/:id/command-input/claim - durable WorkThread receipt claim
     const commandClaimMatch = url.match(/^\/api\/agents\/([^/]+)\/command-input\/claim$/);
     if (commandClaimMatch && req.method === 'POST') {
-      const input = this.claimCommandInput(commandClaimMatch[1]);
-      res.writeHead(input ? 200 : 204, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(input ? JSON.stringify({ input }) : '');
+      this.handleClaimCommandInput(req, res, commandClaimMatch[1]);
       return;
     }
 
@@ -683,7 +699,12 @@ class ViewerWorker {
       req.on('end', () => {
         try {
           const { receipt } = JSON.parse(body || '{}');
-          const acknowledged = this.acknowledgeCommandInput(commandAckMatch[1], receipt);
+          let acknowledged;
+          try { acknowledged = this.acknowledgeCommandInput(commandAckMatch[1], receipt); } catch {
+            res.writeHead(503);
+            res.end();
+            return;
+          }
           res.writeHead(acknowledged ? 200 : 409, { 'Content-Type': 'application/json; charset=utf-8' });
           res.end(JSON.stringify({ acknowledged }));
         } catch {
@@ -1240,6 +1261,21 @@ class ViewerWorker {
       };
     }
 
+    const mailbox = this.hostMailbox(session);
+    if (mailbox) {
+      if (session.inputPolicy === 'none') return { success: false, code: 'runtime_not_accepting_input', error: 'This runtime does not accept queued turns' };
+      try {
+        const result = mailbox.submit(input);
+        if (result.success && result.delivery === 'queued') {
+          this.emitSessionEvent({ kind: 'queued-inputs', agentId });
+          this.notifyQueuedInputAvailable(agentId, session);
+        }
+        return result;
+      } catch {
+        return { success: false, code: 'persistent_store_unavailable', error: 'Host input authority unavailable', retryable: true };
+      }
+    }
+
     // 接收端幂等去重（ADR-0047 阶段 3a）：带 sourceRef 的重复投递不重复
     // 接收——投递方在标记 delivered 前崩溃重试、或消费回执丢失后重试，
     // 同一 commandId 幂等返回。两层：未消费（队列内，含重启恢复的持久
@@ -1460,9 +1496,48 @@ class ViewerWorker {
   // WorkThread commandIdentity 走持久 inputLease/ack 状态，不依赖该有界集合。
   private static readonly CONSUMED_REF_CAP = 500;
 
+  private hostMailbox(session: AgentSession) {
+    return this.resolveHostInputMailbox?.(session.id, session) ?? null;
+  }
+
+  private handleClaimCommandInput(req: IncomingMessage, res: ServerResponse, agentId: string): void {
+    const reply = (input: QueuedInput | null) => {
+      res.writeHead(input ? 200 : 204, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(input ? JSON.stringify({ input }) : '');
+    };
+    const session = this.agentSessions.get(agentId);
+    if (!session || !this.hostMailbox(session)) {
+      req.resume();
+      reply(this.claimCommandInput(agentId));
+      return;
+    }
+    let body = '';
+    req.setEncoding('utf8');
+    req.on('data', chunk => { if (body.length <= 4096) body += chunk; });
+    req.on('end', () => {
+      let request;
+      try { request = body.length <= 4096 ? JSON.parse(body || '{}') : null; } catch { request = null; }
+      try {
+        if (!request || typeof request.turnId !== 'string' || !request.turnId || request.turnId.length > 512
+          || request.runtimeInstanceId !== session.runtimeInstanceId || this.agentSessions.get(agentId) !== session
+          || !this.isSessionConnected(session)) {
+          reply(null);
+          return;
+        }
+        // Do not switch back to the legacy authority mid-request.
+        reply(this.hostMailbox(session)?.claim({ runtimeInstanceId: request.runtimeInstanceId,
+          turnId: request.turnId, idle: request.idle === true }) ?? null);
+      } catch {
+        res.writeHead(503);
+        res.end();
+      }
+    });
+  }
+
   /** Claim one durable WorkThread command without removing it from the queue. */
   public claimCommandInput(agentId: string): QueuedInput | null {
     const session = this.agentSessions.get(agentId);
+    if (session && this.hostMailbox(session)) return null;
     const input = session?.queuedInputs?.[0];
     if (!session || !input?.commandIdentity) return null;
     const identity = session.runtimeInstanceId && session.threadId && session.workSessionId && Number.isInteger(session.headGeneration)
@@ -1493,6 +1568,13 @@ class ViewerWorker {
     const session = this.agentSessions.get(agentId);
     if (!session || session.runtimeInstanceId !== receipt.runtimeInstanceId
       || session.threadId !== receipt.threadId || session.headGeneration !== receipt.headGeneration) return false;
+    const mailbox = this.hostMailbox(session);
+    if (mailbox || receipt.hostTurn) {
+      if (!mailbox || !receipt.hostTurn || !this.isSessionConnected(session) || session.workSessionId !== receipt.sessionId) return false;
+      const confirmed = mailbox.confirm(receipt);
+      if (confirmed) this.emitSessionEvent({ kind: 'queued-inputs', agentId });
+      return confirmed;
+    }
     const index = session.queuedInputs.findIndex((item) => item.commandIdentity?.commandId === receipt.commandId
       && item.inputLease?.leaseId === receipt.leaseId
       && item.inputLease?.sessionId === receipt.sessionId
@@ -1779,6 +1861,11 @@ class ViewerWorker {
       return;
     }
 
+    if (this.hostMailbox(session)) {
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ input: null }));
+      return;
+    }
     const input = queued[0];
     // WorkThread commands are consumed only through durable claim/ack. Legacy
     // dequeue callers (React drain / CallArbiter safety net) must not remove one
@@ -2209,7 +2296,7 @@ class ViewerWorker {
   public getQueuedInputsSnapshot(agentId: string): QueuedInput[] | null {
     const session = this.agentSessions.get(agentId);
     if (!session) return null;
-    return [...(session.queuedInputs || [])];
+    return this.hostMailbox(session)?.list() ?? [...(session.queuedInputs || [])];
   }
 
   /** agent 不存在时返回 null（区别于存在但未连接的 false）。 */
@@ -3276,7 +3363,7 @@ class ViewerWorker {
     // 直答活动租约会绕过 claim/ack 协议（无持久 lease、无 runtime/head
     // 身份校验、无 inputReceipt 盖戳，ADR-0047 阶段 3b 明确禁止）；
     // 该命令留在持久队列，由 runtime 的 claim 路径接管。
-    if (!session.inputLease && msg.mode !== 'choices' && session.queuedInputs.length > 0
+    if (!this.hostMailbox(session) && !session.inputLease && msg.mode !== 'choices' && session.queuedInputs.length > 0
       && session.queuedInputs[0].kind !== 'reminder'
       && !session.queuedInputs[0].commandIdentity) {
       const queuedInput = session.queuedInputs[0];

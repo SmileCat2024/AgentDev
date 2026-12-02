@@ -358,6 +358,21 @@ describe('ViewerWorker queued-input persistence (ADR-0047 stage 3a)', () => {
     expect(second.session.queuedInputs).toHaveLength(1);
   });
 
+  it('retains a declared reminder across interrupt and restart without accepting a duplicate', () => {
+    const dir = join(root, 'retain-reminder');
+    const { worker, agentId } = createWorker('retained-agent', dir);
+    const notice = { text: 'job result', kind: 'reminder' as const, sourceRef: 'stable-result', retainOnInterrupt: true };
+    expect(worker.submitUserTurn(agentId, notice)).toMatchObject({ success: true, delivery: 'queued' });
+    expect(worker.submitUserTurn(agentId, { text: 'ordinary input' }).success).toBe(true);
+    let status = 0;
+    (worker as any).handleInterrupt({}, { writeHead(code: number) { status = code; }, end() {} }, agentId);
+    expect(status).toBe(200);
+    const reopened = createWorker(agentId, dir);
+    expect(reopened.worker.getQueuedInputsSnapshot(agentId)?.map(item => item.text)).toEqual(['job result']);
+    expect(reopened.worker.submitUserTurn(agentId, notice)).toMatchObject({ success: true, duplicate: true });
+    expect(reopened.worker.getQueuedInputsSnapshot(agentId)).toHaveLength(1);
+  });
+
   it('persists interrupt cancellation facts across restart: resubmission rejected, late ack cannot resurrect', () => {
     // ADR-0047 §6.3：cancel 先提交 → cancelled。取消事实必须跨重启持久：
     // 重启后同 commandId 重投仍被拒绝；claim 过但未 ack 的项被取消后，

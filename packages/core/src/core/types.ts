@@ -820,6 +820,8 @@ export interface QueuedInput {
   source?: string;
   /** 来源侧事件/请求标识，不承担全局幂等语义 */
   sourceRef?: string;
+  /** Preserve a queued reminder when the user interrupts the current turn. */
+  retainOnInterrupt?: true;
   /** Idempotent WorkThread command identity; independent of sourceRef. */
   commandIdentity?: WorkThreadCommandIdentity;
   /**
@@ -843,6 +845,8 @@ export interface QueuedInput {
 export interface UserTurnInput {
   text: string;
   kind?: TurnKind;
+  /** For reminders only: retain queued input when the current turn is interrupted. */
+  retainOnInterrupt?: true;
   images?: ImageInput[];
   source?: string;
   sourceRef?: string;

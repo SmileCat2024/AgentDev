@@ -124,10 +124,14 @@ describe('message push timestamps table', () => {
     });
   });
 
-  it('does not join timestamp equality into delta decisions', () => {
-    // 时间表与 messages 是平行投影：messages 不变（同前缀同内容）时仍抑制推送，
-    // 即使时间表不同也不触发 full-resync。
-    const snapshot = [message('user', 'same')];
-    expect(planMessagePush(snapshot, [...snapshot], 0, 0, [111])).toBeNull();
+  it('publishes an edited timestamp without requiring a body change', () => {
+    const snapshot = [message('user', 'same'), message('assistant', 'same')];
+    expect(planMessagePush(snapshot, snapshot, 0, 0, [111, 999], [111, 222])).toMatchObject({
+      mode: 'tail', messages: [snapshot[1]], timestamps: [999], baseCount: 2,
+    });
+    expect(planMessagePush(snapshot, snapshot, 0, 0, [999, 222], [111, 222])).toMatchObject({
+      mode: 'full', messages: snapshot, timestamps: [999, 222],
+    });
+    expect(planMessagePush(snapshot, snapshot, 0, 0, [111, 222], [111, 222])).toBeNull();
   });
 });

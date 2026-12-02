@@ -1,18 +1,51 @@
-export const VIEWER_JS_POLL = `    async function loadAgentData(agentId) {
+export const VIEWER_JS_POLL = `    let messageVisit;
+    function syncViewerMessages(visit) {
+      if (visit.pending) return visit.pending;
+      visit.pending = (async () => {
+        const from = visit.version;
+        const query = from ? '?' + new URLSearchParams({ from }) : '';
+        const response = await fetch('/api/agents/' + encodeURIComponent(visit.agentId) + '/message-sync' + query, {
+          cache: 'no-store', signal: AbortSignal.timeout(15000)
+        });
+        if (!response.ok) return;
+        const data = await response.json();
+        if (messageVisit !== visit || currentAgentId !== visit.agentId) return;
+        const sync = data.messageSync;
+        if (!sync || typeof sync.version !== 'string' || sync.kind === 'unchanged') return;
+        if (!Array.isArray(data.messages) || !data.messages.every(row => row && typeof row.role === 'string' && typeof row.content === 'string')) return;
+        if (sync.kind === 'patch') {
+          if (sync.base !== from || !Number.isSafeInteger(sync.keep) || sync.keep <= 0 || sync.keep > currentMessages.length) return;
+          const before = currentMessages;
+          currentMessages = before.slice(0, sync.keep).concat(data.messages);
+          if (sync.keep === before.length) appendNewMessages(data.messages, sync.keep);
+          else if (sync.keep === before.length - 1 && data.messages.length === 1) updateLastMessage(data.messages[0]);
+          else render(currentMessages);
+        } else if (sync.kind === 'snapshot') {
+          currentMessages = data.messages;
+          render(currentMessages);
+        } else return;
+        visit.version = sync.version;
+      })().finally(() => { visit.pending = null; });
+      return visit.pending;
+    }
+
+    async function loadAgentData(agentId) {
+      const visit = messageVisit = { agentId, version: null, pending: null };
+      currentMessages = [];
+      render(currentMessages);
       try {
-        const [msgsRes, toolsRes, hooksRes, overviewRes] = await Promise.all([
-          fetch(\`/api/agents/\${agentId}/messages\`),
+        const [, toolsRes, hooksRes, overviewRes] = await Promise.all([
+          syncViewerMessages(visit),
           fetch(\`/api/agents/\${agentId}/tools\`),
           fetch(\`/api/agents/\${agentId}/hooks\`),
           fetch(\`/api/agents/\${agentId}/overview\`)
         ]);
 
-        const msgsData = await msgsRes.json();
         const tools = await toolsRes.json();
+        if (messageVisit !== visit) return;
         setCurrentHookInspector(await hooksRes.json());
         setCurrentOverviewSnapshot(await overviewRes.json());
 
-        currentMessages = msgsData.messages || [];
         toolRenderConfigs = {};
         TOOL_NAMES = {};
 
@@ -94,8 +127,14 @@ export const VIEWER_JS_POLL = `    async function loadAgentData(agentId) {
         }
 
         // 并行请求消息、通知和输入请求
-        const [msgsRes, notifRes, connectionRes, inputRes, overviewRes] = await Promise.all([
-          fetch(\`/api/agents/\${currentAgentId}/messages\`),
+        const visit = messageVisit;
+        if (!visit || visit.agentId !== currentAgentId) {
+          await loadAgentData(currentAgentId);
+          setTimeout(poll, 1000);
+          return;
+        }
+        const [, notifRes, connectionRes, inputRes, overviewRes] = await Promise.all([
+          syncViewerMessages(visit),
           fetch(\`/api/agents/\${currentAgentId}/notification\`),
           fetch(\`/api/agents/\${currentAgentId}/connection\`),
           fetch(\`/api/agents/\${currentAgentId}/input-requests\`),
@@ -105,8 +144,10 @@ export const VIEWER_JS_POLL = `    async function loadAgentData(agentId) {
         const connectionData = await connectionRes.json();
         setConnectionStatus(!!connectionData.connected);
 
-        const data = await msgsRes.json();
-        const messages = data.messages || [];
+        if (messageVisit !== visit) {
+          setTimeout(poll, 1000);
+          return;
+        }
 
         // 处理通知状态
         const notifData = await notifRes.json();
@@ -128,31 +169,6 @@ export const VIEWER_JS_POLL = `    async function loadAgentData(agentId) {
           window.lastInputRequests = inputRequests;
           renderInputRequests(inputRequests);
           updateRollbackActionVisibility();
-        }
-
-        if (messages.length !== currentMessages.length || messages.length === 0) {
-          if (messages.length > currentMessages.length) {
-            // 有新消息：只追加新的
-            const newMessages = messages.slice(currentMessages.length);
-            currentMessages = messages;
-            appendNewMessages(newMessages, currentMessages.length - newMessages.length);
-          } else if (messages.length < currentMessages.length) {
-            // 消息减少：完全重建（极少情况）
-            currentMessages = messages;
-            render(messages);
-          } else {
-            // 长度相同但内容可能是初始加载：完全重建
-            currentMessages = messages;
-            render(messages);
-          }
-        } else {
-          const lastMsgChanged = messages.length > 0 &&
-            JSON.stringify(messages[messages.length - 1]) !== JSON.stringify(currentMessages[currentMessages.length - 1]);
-          if (lastMsgChanged) {
-            // 最后一条消息变化：替换最后一条（避免滚动重置）
-            currentMessages = messages;
-            updateLastMessage(messages[messages.length - 1]);
-          }
         }
 
         // Also refresh agent list occasionally to get new agents

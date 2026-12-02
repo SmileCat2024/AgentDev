@@ -10,7 +10,6 @@ export { ViewerWorker } from './viewer-worker.js';
 export type {
   ViewerSessionEvent,
   ViewerSessionEventListener,
-  MessagesProbe,
 } from './viewer-worker.js';
 export {
   DebuggerMCPServer,

@@ -26,31 +26,10 @@ import {
   getToolRenderConfig
 } from '@agentdevjs/core';
 import { generateViewerHtml } from './viewer-html/index.js';
+import { MessageSyncHistory } from './message-sync-history.js';
 
 const QUERY_LOGS_DEFAULT_UNBOUNDED_LIMIT = 200;
-
-/**
- * 消息变更分类（跨仓库契约，见 docs/adr/0012-message-poll-probe-tail.md）：
- * append=尾部新增、tail=末条改写、rewrite=中段替换 / 条数减少。
- */
-type MessageChangeKind = 'append' | 'tail' | 'rewrite';
-
-/**
- * 消息探测数据：挂在 /overview 响应 HTTP 组装层（不进 AgentOverviewSnapshot
- * 类型、不进 session.overview 存储），供前端把全量转录轮询降为按需取增量。
- */
-export interface MessagesProbe {
-  /**
-   * 同步版本号（ADR-0012 v2）：仅在真实变更时单调递增。前端与已应用的
-   * seq 对账决定是否取数——changeKind 只是"最近一次真实变更"的取数策略
-   * 提示，不是同步真相；后到的 no-op 推送不得清掉未消费的变更记录。
-   */
-  seq: number;
-  count: number;
-  changeKind: MessageChangeKind | null;
-  sinceIndex: number | null;
-  fakeFullBytes: number;
-}
+const messageBytes = (row: unknown) => Buffer.byteLength(JSON.stringify(row));
 
 /**
  * 进程内会话事件：内存写入点的对外投影，供宿主（如 Claw server）订阅后
@@ -59,7 +38,7 @@ export interface MessagesProbe {
  * 轻载荷设计：事件只携带变更信号（kind + agentId + 少量状态性字段），
  * 快照 payload 由订阅方经 getXxxSnapshot() 按需组装——无订阅者时 emit
  * 近零开销，订阅方的事件合并窗口也不为被合并掉的中间事件白白组装快照。
- * messages 是唯一例外：probe 本身就是信号（几个数字字段），直接内联。
+ * messages 只通知读取，版本和正文由同一个 HTTP 响应提供。
  *
  * 事件源完整性约束：每个改变前端可见状态的内存写入点都必须 emit
  * （包括非 IPC 路径：lease 提交、排队转交、注册对账），漏挂即前端状态
@@ -69,7 +48,7 @@ export type ViewerSessionEvent =
   | { kind: 'notification'; agentId: string }
   | { kind: 'overview'; agentId: string }
   | { kind: 'todo'; agentId: string }
-  | { kind: 'messages'; agentId: string; probe: MessagesProbe }
+  | { kind: 'messages'; agentId: string }
   | { kind: 'input-requests'; agentId: string }
   | { kind: 'queued-inputs'; agentId: string }
   | { kind: 'connection'; agentId: string; connected: boolean; reconnected: boolean };
@@ -108,6 +87,7 @@ function isLoopbackHttpBind(bind: string): boolean {
 
 class ViewerWorker {
   private port: number;
+  private readonly messageSyncHistory = new WeakMap<AgentSession, MessageSyncHistory>();
   private openBrowser: boolean;
   private server: ReturnType<typeof createServer>;
   private udsPath: string;
@@ -462,13 +442,19 @@ class ViewerWorker {
       case 'update-todo-plan':
         this.handleUpdateTodoPlan(msg);
         break;
-      case 'push-messages':
-        this.handlePushMessages(msg);
+      case 'push-messages': {
+        // Only the current registration may publish or receive a repair.
+        if (this.agentSessions.get(msg.agentId)?.clientId !== clientId) break;
+        this.handlePushMessages(msg, () => {
+          socket.write(JSON.stringify({ type: 'message-resync', agentId: msg.agentId }) + '\n');
+        });
         break;
+      }
       case 'register-tools':
         this.handleRegisterTools(msg);
         break;
       case 'unregister-agent':
+        if (this.agentSessions.get(msg.agentId)?.clientId !== clientId) break;
         this.handleUnregisterAgent(msg);
         break;
       case 'push-notification':
@@ -583,10 +569,9 @@ class ViewerWorker {
       return;
     }
 
-    // GET /api/agents/:id/messages - 指定 Agent 的消息
-    const msgMatch = url.match(/^\/api\/agents\/([^/]+)\/messages$/);
+    const msgMatch = url.match(/^\/api\/agents\/([^/]+)\/message-sync$/);
     if (msgMatch && req.method === 'GET') {
-      this.handleGetAgentMessages(req, res, msgMatch[1], urlObj.searchParams);
+      this.handleGetAgentMessages(res, msgMatch[1], urlObj.searchParams);
       return;
     }
 
@@ -851,19 +836,13 @@ class ViewerWorker {
     return null;
   }
 
-  /**
-   * GET /api/agents/:id/messages - 获取指定 Agent 的消息
-   *
-   * 增量取数（ADR-0012）：?since=<n> 返回自下标 n 起的尾部切片（附 baseCount）；
-   * ?tail=1 返回最后一条。无参数路径的响应形状与历史完全一致（全量数组）。
-   *
-   * `timestamps` 是与 messages 等长对齐的时间元表（毫秒；null = 无时间锚）。
-   * runtime 从未推送时间数据时省略该字段，消费方按"全部无时间锚"降级。
-   */
-  private handleGetAgentMessages(req: IncomingMessage, res: ServerResponse, agentId: string, searchParams?: URLSearchParams): void {
+  /** Serve a versioned snapshot or suffix of the current message projection. */
+  private handleGetAgentMessages(res: ServerResponse, agentId: string, searchParams: URLSearchParams): void {
+    const headers = { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' };
     const session = this.agentSessions.get(agentId);
     if (!session) {
-      res.writeHead(404);
+      // Distinguish a missing runtime from a server that has no sync endpoint.
+      res.writeHead(410, headers);
       res.end(JSON.stringify({ error: 'Agent not found' }));
       return;
     }
@@ -873,40 +852,26 @@ class ViewerWorker {
       ? timestamps
       : undefined;
 
-    const since = searchParams?.get('since');
-    if (since !== null && since !== undefined) {
-      const n = Number.parseInt(since, 10);
-      if (Number.isNaN(n) || n < 0) {
-        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ error: 'Invalid since parameter' }));
-        return;
-      }
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      // n > length 时 slice 自然返回空数组，客户端按长度校验降级全量拉
-      res.end(JSON.stringify({
-        messages: session.messages.slice(n),
-        baseCount: n,
-        ...(aligned ? { timestamps: aligned.slice(n) } : {}),
-      }));
+    if ([...searchParams.keys()].some(key => key !== 'from') || searchParams.getAll('from').length > 1) {
+      res.writeHead(400, headers);
+      res.end(JSON.stringify({ error: 'Message sync accepts one optional from cursor' }));
       return;
     }
-
-    if (searchParams?.get('tail') === '1') {
-      const last = session.messages.length > 0 ? session.messages[session.messages.length - 1] : null;
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({
-        messages: last ? [last] : [],
-        ...(aligned && last ? { timestamps: [aligned[aligned.length - 1]] } : {}),
-      }));
+    const history = this.messageSyncHistory.get(session);
+    if (!history) {
+      res.writeHead(503, headers);
+      res.end(JSON.stringify({ error: 'Message projection is not ready' }));
       return;
     }
-
-    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-    res.end(JSON.stringify({
-      agentId,
-      messages: session.messages,
-      ...(aligned ? { timestamps: aligned } : {}),
-    }));
+    const messageSync = history.describe(searchParams.get('from'));
+    const keep = messageSync.kind === 'patch' ? messageSync.keep : 0;
+    const body = messageSync.kind === 'unchanged' ? { messageSync } : {
+      messageSync,
+      messages: keep ? session.messages.slice(keep) : session.messages,
+      timestamps: aligned ? (keep ? aligned.slice(keep) : aligned) : Array(session.messages.length - keep).fill(null),
+    };
+    res.writeHead(200, headers);
+    res.end(JSON.stringify(body));
   }
 
   /**
@@ -2195,15 +2160,10 @@ class ViewerWorker {
     };
   }
 
-  /**
-   * 与 GET /overview 响应体同构（含 _messagesProbe，探测不可用时字段缺省）。
-   */
-  public getOverviewSnapshot(agentId: string): (AgentOverviewSnapshot & { _messagesProbe?: MessagesProbe }) | null {
+  /** 与 GET /overview 响应体同构。 */
+  public getOverviewSnapshot(agentId: string): AgentOverviewSnapshot | null {
     const session = this.agentSessions.get(agentId);
-    if (!session) return null;
-    const overview = this.getMergedOverview(session);
-    const probe = this.getMessagesProbe(session);
-    return probe ? { ...overview, _messagesProbe: probe } : overview;
+    return session ? this.getMergedOverview(session) : null;
   }
 
   /** 与 GET /todo 响应体同构。 */
@@ -2255,46 +2215,25 @@ class ViewerWorker {
   /**
    * 应用内存限制
    *
-   * 字节限制基于增量缓存 _totalBytes（推送时维护，修剪时扣减）：未超限
-   * 零序列化开销；未初始化（旧路径未走过推送）时先全量求和建立基线。
-   * 切点语义与原实现一致：超出 MAX_BYTES 时保留首个超限条目之后的尾部。
+   * Retain the longest available suffix within budget. The latest row stays
+   * visible even when it alone exceeds the byte budget.
    */
   public enforceMemoryLimits(session: AgentSession): void {
     const store = session as any;
 
-    // 消息数量限制
-    while (session.messages.length > this.MAX_MESSAGES) {
-      const removed = session.messages.shift();
-      if (typeof store._totalBytes === 'number') {
-        store._totalBytes -= JSON.stringify(removed).length;
-      }
-      if (Array.isArray(store._messageTimestamps) && store._messageTimestamps.length > 0) {
-        store._messageTimestamps.shift();
-      }
-    }
-
-    // 字节限制
+    const messages = session.messages;
     if (typeof store._totalBytes !== 'number') {
-      let total = 0;
-      for (let i = 0; i < session.messages.length; i++) {
-        total += JSON.stringify(session.messages[i]).length;
-      }
-      store._totalBytes = total;
+      store._totalBytes = messages.reduce((total, row) => total + messageBytes(row), 0);
     }
-    if (store._totalBytes > this.MAX_BYTES) {
-      let byteSize = 0;
-      for (let i = 0; i < session.messages.length; i++) {
-        byteSize += JSON.stringify(session.messages[i]).length;
-        if (byteSize > this.MAX_BYTES) {
-          // 删除超出部分
-          session.messages = session.messages.slice(i + 1);
-          store._totalBytes -= byteSize;
-          if (Array.isArray(store._messageTimestamps)) {
-            store._messageTimestamps = store._messageTimestamps.slice(i + 1);
-          }
-          break;
-        }
-      }
+    const maxCount = Math.max(1, this.MAX_MESSAGES);
+    let drop = 0;
+    while (messages.length - drop > 1
+      && (messages.length - drop > maxCount || store._totalBytes > this.MAX_BYTES)) {
+      store._totalBytes -= messageBytes(messages[drop++]);
+    }
+    if (drop) {
+      session.messages = messages.slice(drop);
+      if (store._messageTimestamps) store._messageTimestamps = store._messageTimestamps.slice(drop);
     }
   }
 
@@ -2317,6 +2256,15 @@ class ViewerWorker {
     const isReconnect = this.agentSessions.has(agentId);
     const session = this.getOrCreateSession(agentId, name);
 
+    if ((clientId && session.clientId !== clientId)
+      || (typeof runtimeInstanceId === 'string' && session.runtimeInstanceId !== runtimeInstanceId)) {
+      // A replacement cannot inherit a prior publisher's readable version.
+      this.messageSyncHistory.delete(session);
+      const store = session as any;
+      store._messagesSourceCount = undefined;
+      store._messagesNeedsResync = false;
+    }
+
     // Runtime registration is authoritative for durable WorkThread receipt fencing.
     session.runtimeInstanceId = typeof runtimeInstanceId === 'string' ? runtimeInstanceId : undefined;
     session.threadId = typeof threadId === 'string' ? threadId : undefined;
@@ -2334,9 +2282,7 @@ class ViewerWorker {
     }
 
     // 记录所属客户端连接（用于多进程输入响应路由）
-    if (clientId) {
-      session.clientId = clientId;
-    }
+    if (clientId) session.clientId = clientId;
 
     // 收集资源注册载荷（ADR-0038：rootCount + entries，rootId = 0..n-1）。
     // 协议不混版：worker 只认资源根载荷，旧版 mount 载荷一律无视。
@@ -2449,7 +2395,7 @@ class ViewerWorker {
    * null = 无时间锚）。wire Message 不携带时间（导出面治理），展示层的
    * 时间需求经该平行表下发；缺失时时间表状态与消息同生命周期地丢弃。
    */
-  public handlePushMessages(msg: any): void {
+  public handlePushMessages(msg: any, requestResync?: () => void): void {
     const { agentId, messages } = msg;
     const session = this.agentSessions.get(agentId);
     if (!session || !Array.isArray(messages)) return;
@@ -2479,9 +2425,12 @@ class ViewerWorker {
 
     if (mode === 'full') {
       // full 是自愈边界：即使之前有失配，也用完整快照恢复并清除标记。
-      nextMessages = messages;
+      // The retained window is Viewer-owned; trimming must not mutate the
+      // sender's snapshot (also used by in-process consumers).
+      nextMessages = messages.slice();
       nextTimestamps = Array.isArray(msg.timestamps) ? alignTimestamps(messages) : undefined;
       store._messagesNeedsResync = false;
+      store._messagesSourceCount = messages.length;
       if (Number.isInteger(msg.generation) && msg.generation >= 0) {
         store._messagesGeneration = msg.generation;
       } else if (typeof store._messagesGeneration !== 'number') {
@@ -2492,18 +2441,18 @@ class ViewerWorker {
       const generation = store._messagesGeneration;
       const validGeneration = Number.isInteger(msg.generation) && msg.generation >= 0
         && typeof generation === 'number' && msg.generation === generation;
-      const validBaseCount = Number.isInteger(msg.baseCount) && msg.baseCount === oldMessages.length;
-      const validMode = mode === 'append' || mode === 'tail';
-      const validShape = mode === 'append'
-        ? true
-        : mode === 'tail' && oldMessages.length > 0 && messages.length === 1;
-
-      if (!validMode || !validGeneration || !validBaseCount || !validShape || store._messagesNeedsResync === true) {
-        // 没有请求/响应式 resync 通道时，安全策略是等待下一次 full。
-        // 这条状态只影响 Viewer 内存，不伪造 probe 变更。
+      // baseCount is a position in the sender's complete transcript, not the
+      // length of the retained suffix. Trimming does not change this position.
+      const sourceCount = store._messagesSourceCount;
+      const validBaseCount = Number.isInteger(msg.baseCount) && msg.baseCount === sourceCount;
+      const validShape = mode === 'append' || (mode === 'tail' && sourceCount > 0 && messages.length === 1);
+      if (!validGeneration || !validBaseCount || !validShape || store._messagesNeedsResync === true) {
+        const wasWaiting = store._messagesNeedsResync === true;
         store._messagesNeedsResync = true;
+        if (!wasWaiting) requestResync?.();
         return;
       }
+      if (mode === 'append') store._messagesSourceCount = sourceCount + messages.length;
 
       const headTimestamps = readStoredTimestamps();
       const deltaTimestamps = alignTimestamps(messages);
@@ -2516,40 +2465,28 @@ class ViewerWorker {
       }
     }
 
-    const change = this.classifyMessagesChange(oldMessages, nextMessages);
-
-    if (change) {
+    const previousTimestamps = store._messageTimestamps as (number | null)[] | undefined;
+    const firstPublication = !this.messageSyncHistory.has(session);
+    const history = this.messageSyncHistory.get(session) ?? new MessageSyncHistory();
+    if (firstPublication) this.messageSyncHistory.set(session, history);
+    // A validated append/tail preserves its leading rows by construction.
+    // For a full publication compare every wire field and the aligned times.
+    const common = Math.min(oldMessages.length, nextMessages.length);
+    let keep = mode === 'append' ? oldMessages.length : mode === 'tail' ? Math.max(0, common - 1) : 0;
+    while (keep < common
+      && (previousTimestamps?.[keep] ?? null) === (nextTimestamps?.[keep] ?? null)
+      && (oldMessages[keep] === nextMessages[keep]
+        || JSON.stringify(oldMessages[keep]) === JSON.stringify(nextMessages[keep]))) keep++;
+    const changed = keep !== oldMessages.length || keep !== nextMessages.length;
+    const timeTableChanged = (previousTimestamps === undefined) !== (nextTimestamps === undefined);
+    if (changed || timeTableChanged || firstPublication) {
+      this.updateTotalBytes(session, oldMessages, nextMessages, keep);
       session.messages = nextMessages;
-      if (nextTimestamps) {
-        store._messageTimestamps = nextTimestamps;
-      } else {
-        delete store._messageTimestamps;
-      }
-      // seq 只在真实变更时递增（ADR-0012 v2）：它是前端对账的同步版本号。
-      // no-op 推送不清槽，避免未消费变更被后续相同推送覆盖。
-      store._messagesChangeSeq = (typeof store._messagesChangeSeq === 'number' ? store._messagesChangeSeq : 0) + 1;
-      this.updateTotalBytes(session, oldMessages, nextMessages, change.changeKind);
-      session._lastMessageSig = this.getLastMessageSignature(nextMessages);
+      store._messageTimestamps = nextTimestamps;
       this.updateSessionActivity(agentId);
-      // 修剪前先记录条数：数量修剪经 shift() 原地缩短数组，而该数组与
-      // 新推送数组同引用，事后比较会失真。
-      const preTrimCount = nextMessages.length;
       this.enforceMemoryLimits(session);
-      // 修剪会移除前端已持有的历史条目，增量拼接不再安全，统一标成 rewrite。
-      const trimmed = session.messages.length < preTrimCount;
-      store._messagesChange = {
-        changeKind: trimmed ? 'rewrite' : change.changeKind,
-        sinceIndex: trimmed ? 0 : change.sinceIndex,
-        fakeFullBytes: store._totalBytes,
-      };
-      // 真实变更才发事件（no-op 推送与 resync 等待分支内存未变，不发信号）。
-      // probe 是信号本体：seq 已递增，订阅方据此决定增量取数。
-      const probe = this.getMessagesProbe(session);
-      if (probe) {
-        this.emitSessionEvent({ kind: 'messages', agentId, probe });
-      }
-    } else if (typeof store._totalBytes !== 'number') {
-      // 从未走过真实变更（如旧 runtime 恢复推送相同内容）：probe 整体保持缺省。
+      history.advance(session.messages === nextMessages ? keep : 0);
+      this.emitSessionEvent({ kind: 'messages', agentId });
     }
   }
 
@@ -2704,116 +2641,15 @@ class ViewerWorker {
     };
   }
 
-  /**
-   * 变更分类（ADR-0012，推送时刻新旧数组都在手上）：
-   * - append：新数组以旧数组为前缀且变长（sinceIndex = 旧数组长度）
-   * - tail：条数不变，仅最后一条不同（流式输出）
-   * - rewrite：其余（中段替换 / 条数减少，含 count 与末条签名均不变的盲区）
-   * 返回 null 表示未变化。
-   */
-  private classifyMessagesChange(oldMessages: any[], newMessages: any[]): { changeKind: MessageChangeKind; sinceIndex: number } | null {
-    const oldLen = oldMessages.length;
-    const newLen = newMessages.length;
-
-    if (newLen > oldLen && this.isSameMessagePrefix(oldMessages, newMessages, oldLen)) {
-      return { changeKind: 'append', sinceIndex: oldLen };
-    }
-
-    if (newLen === oldLen) {
-      if (newLen === 0) return null;
-      const lastSigChanged =
-        this.getLastMessageSignature(newMessages) !== this.getLastMessageSignature(oldMessages);
-      // 末条签名不同时前缀只比到倒数第二条：除末条外全等即 tail，中段
-      // 也变了是 rewrite；末条签名相同时全量比对，以识别中段盲区
-      const prefixLen = lastSigChanged ? newLen - 1 : newLen;
-      if (this.isSameMessagePrefix(oldMessages, newMessages, prefixLen)) {
-        return lastSigChanged ? { changeKind: 'tail', sinceIndex: newLen - 1 } : null;
-      }
-      return { changeKind: 'rewrite', sinceIndex: 0 };
-    }
-
-    // 条数减少，或条数增加但前缀不同：rollback / compact / 中段替换
-    return { changeKind: 'rewrite', sinceIndex: 0 };
-  }
-
-  /**
-   * 判断两数组前 len 条是否逐条一致：先比引用（运行时对未变化条目通常
-   * 复用同一对象），不一致再退回 JSON 全等（消息对象可能被重建）。
-   */
-  private isSameMessagePrefix(oldMessages: any[], newMessages: any[], len: number): boolean {
-    for (let i = 0; i < len; i++) {
-      if (oldMessages[i] === newMessages[i]) continue;
-      if (JSON.stringify(oldMessages[i]) !== JSON.stringify(newMessages[i])) return false;
-    }
-    return true;
-  }
-
-  /**
-   * 消息探测数据（/overview HTTP 组装用，ADR-0012）。count 取当前消息数，
-   * 其余为最近一次推送记录下的分类与假想全量字节；未走过推送路径
-   * （_totalBytes 未初始化）时返回 null，调用方据此整体省略 _messagesProbe。
-   */
-  private getMessagesProbe(session: AgentSession): MessagesProbe | null {
-    const change = (session as any)._messagesChange as
-      | { changeKind: MessageChangeKind | null; sinceIndex: number | null; fakeFullBytes: number }
-      | undefined;
-    if (!change || typeof (session as any)._totalBytes !== 'number') return null;
-    return {
-      seq: (session as any)._messagesChangeSeq || 0,
-      count: session.messages.length,
-      changeKind: change.changeKind,
-      sinceIndex: change.sinceIndex,
-      fakeFullBytes: change.fakeFullBytes,
-    };
-  }
-
-  /**
-   * 增量维护 session 总字节缓存（_totalBytes = 全量响应体假想字节数）：
-   * append 只序列化新增条目，tail 只序列化末条新旧两份；rewrite（rollback /
-   * compact 等低频路径）与未初始化基线时全量重建。
-   */
-  private updateTotalBytes(session: AgentSession, oldMessages: any[], newMessages: any[], changeKind: MessageChangeKind): void {
+  private updateTotalBytes(session: AgentSession, oldMessages: unknown[], newMessages: unknown[], keep: number): void {
     const store = session as any;
-    if (typeof store._totalBytes !== 'number' || changeKind === 'rewrite') {
-      let total = 0;
-      for (let i = 0; i < newMessages.length; i++) {
-        total += JSON.stringify(newMessages[i]).length;
-      }
-      store._totalBytes = total;
-      return;
-    }
-    if (changeKind === 'append') {
-      for (let i = oldMessages.length; i < newMessages.length; i++) {
-        store._totalBytes += JSON.stringify(newMessages[i]).length;
-      }
-      return;
-    }
-    // tail：末条被改写，减旧加新
-    store._totalBytes +=
-      JSON.stringify(newMessages[newMessages.length - 1]).length -
-      JSON.stringify(oldMessages[oldMessages.length - 1]).length;
-  }
-
-  /**
-   * 获取最后一条消息的签名（用于变化检测）
-   *
-   * 使用消息的 role、content 和 toolCalls 生成签名
-   */
-  private getLastMessageSignature(messages: any[]): string {
-    const lastMsg = messages[messages.length - 1];
-    if (!lastMsg) return '';
-
-    // 图片附件也属于消息内容：工具文本已经入队、图片随结果后到时，
-    // 仅比较文本会把附件更新吞掉，前端直到下一条消息都收不到 probe。
-    const sig = {
-      r: lastMsg.role,
-      c: lastMsg.content,
-      i: lastMsg.images,
-      // 工具调用只比较数量和名称（因为 toolCalls 可能包含动态 ID）
-      tc: lastMsg.toolCalls?.map((tc: any) => ({ n: tc.name, a: tc.arguments }))
-    };
-
-    return JSON.stringify(sig);
+    let total = 0;
+    if (keep > 0 && typeof store._totalBytes === 'number') {
+      total = store._totalBytes;
+      for (let i = keep; i < oldMessages.length; i++) total -= messageBytes(oldMessages[i]);
+    } else keep = 0;
+    for (let i = keep; i < newMessages.length; i++) total += messageBytes(newMessages[i]);
+    store._totalBytes = total;
   }
 
   /**

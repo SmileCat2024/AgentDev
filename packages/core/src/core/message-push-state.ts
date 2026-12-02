@@ -26,8 +26,8 @@ function samePrefix(previous: Message[], next: Message[], length: number): boole
  * The caller still owns the full snapshot. This helper only decides which
  * portion is safe to put on the wire; any ambiguous mutation becomes full.
  *
- * `nextTimestamps`（与 next 等长的时间元表）按同一增量切片随行；增量比较
- * 仍只基于 messages——时间表是 enriched 侧的投影，不参与 JSON 等值判定。
+ * 时间元表与消息同切片。若调用方提供上一版的时间基线（包括已知无时间表），
+ * 则时间变化也属于发布差异；未提供基线的调用方仍按正文判断。
  */
 export function planMessagePush(
   previous: Message[] | undefined,
@@ -35,11 +35,21 @@ export function planMessagePush(
   generation = 0,
   previousGeneration = generation,
   nextTimestamps?: (number | null)[],
+  previousTimestamps?: readonly (number | null)[] | null,
 ): MessagePushPlan | null {
-  const alignedTimestamps = (length: number): (number | null)[] => {
-    if (!Array.isArray(nextTimestamps)) return new Array(length).fill(null);
-    // 与传入切片等长对齐；超长截断、缺位补 null
-    return Array.from({ length }, (_, i) => nextTimestamps[i] ?? null);
+  const timestampAt = (table: readonly (number | null)[] | null | undefined, i: number) => {
+    const value = table?.[i];
+    return typeof value === 'number' && Number.isFinite(value) ? value : null;
+  };
+  const alignedTimestamps = (length: number): (number | null)[] =>
+    Array.from({ length }, (_, i) => timestampAt(nextTimestamps, i));
+  const unchangedPrefix = (before: Message[], length: number) => {
+    if (previousTimestamps !== undefined) {
+      for (let i = 0; i < length; i++) {
+        if (timestampAt(previousTimestamps, i) !== timestampAt(nextTimestamps, i)) return false;
+      }
+    }
+    return samePrefix(before, next, length);
   };
 
   if (!previous) {
@@ -50,11 +60,11 @@ export function planMessagePush(
     return { mode: 'full', messages: next, timestamps: alignedTimestamps(next.length), generation };
   }
 
-  if (previous.length === next.length && samePrefix(previous, next, next.length)) {
+  if (previous.length === next.length && unchangedPrefix(previous, next.length)) {
     return null;
   }
 
-  if (next.length > previous.length && samePrefix(previous, next, previous.length)) {
+  if (next.length > previous.length && unchangedPrefix(previous, previous.length)) {
     const timestamps = alignedTimestamps(next.length);
     return {
       mode: 'append',
@@ -65,7 +75,7 @@ export function planMessagePush(
     };
   }
 
-  if (previous.length === next.length && next.length > 0 && samePrefix(previous, next, next.length - 1)) {
+  if (previous.length === next.length && next.length > 0 && unchangedPrefix(previous, next.length - 1)) {
     const timestamps = alignedTimestamps(next.length);
     return {
       mode: 'tail',

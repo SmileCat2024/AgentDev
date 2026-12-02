@@ -1012,9 +1012,10 @@ class AgentBase {
           }
         }
       }
-      if (this.persistentContext) {
-        this.pushToDebug(this.persistentContext.getAll(), this.persistentContext.getTimestamps());
-      }
+      // Publish an explicit empty baseline too: registration alone does not
+      // tell the Viewer whether a restored transcript is still on its way.
+      const context = this.getContext();
+      this.pushToDebug(context.getAll(), context.getTimestamps());
     } catch (error) {
       if (!wasRegistered) {
         this.debugHub.unregisterAgent(this.agentId);

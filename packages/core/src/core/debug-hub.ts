@@ -128,9 +128,9 @@ export class DebugHub {
   // 缓存每个 Agent 的外部输入策略（用于重连后重新注册）
   private agentInputPolicy: Map<string, 'standard' | 'none'> = new Map();
 
-  // Agent → Viewer 的消息发送基线。仅用于决定是否安全发送 delta；Viewer
-  // 仍以 baseCount/generation 做最终校验，所有失配都会在下一次推送退回 full。
+  // Last sent baseline and latest publication can diverge during a disconnect.
   private agentMessagePushState = new Map<string, { messages: Message[]; generation: number; timestamps?: (number | null)[] }>();
+  private latestMessagePublications = new Map<string, { messages: Message[]; generation: number; timestamps?: (number | null)[] }>();
   // Claw HTTP 每个 Agent 只保留一个在途请求和一个最新待发送快照，
   // 避免慢 runtime 下按推送次数积累闭包和完整消息数组。
   private agentMessagePushQueues = new Map<string, {
@@ -520,6 +520,7 @@ export class DebugHub {
       this.agentResourcePayload.delete(agentId);
       this.agentInputPolicy.delete(agentId);
       this.agentMessagePushState.delete(agentId);
+      this.latestMessagePublications.delete(agentId);
       this.agentMessagePushQueues.delete(agentId);
       this.agentMessageDeltaCounts.delete(agentId);
       this.agentMessagePushEpochs.set(agentId, (this.agentMessagePushEpochs.get(agentId) ?? 0) + 1);
@@ -555,6 +556,8 @@ export class DebugHub {
       return;
     }
 
+    const publication = { messages, generation, timestamps };
+    if (this.agents.has(agentId)) this.latestMessagePublications.set(agentId, publication);
     const previous = this.agentMessagePushState.get(agentId);
     const deltaCount = this.agentMessageDeltaCounts.get(agentId) ?? 0;
     const forceFull = push?.forceFull === true || deltaCount >= DebugHub.MESSAGE_FULL_RESYNC_INTERVAL;
@@ -566,13 +569,28 @@ export class DebugHub {
         generation,
         previous?.generation ?? generation,
         timestamps,
+        previous?.timestamps ?? null,
       );
     if (!plan) return;
 
     const sent = this.sendToWorker(asMessagePush(agentId, plan));
     if (sent) {
-      this.agentMessagePushState.set(agentId, { messages, generation, ...(timestamps ? { timestamps } : {}) });
+      this.agentMessagePushState.set(agentId, publication);
       this.agentMessageDeltaCounts.set(agentId, plan.mode === 'full' ? 0 : deltaCount + 1);
+    }
+  }
+
+  private resendMessagePublication(agentId: string): void {
+    if (!this.agents.has(agentId)) return;
+    const publication = this.latestMessagePublications.get(agentId);
+    if (!publication) return;
+    const sent = this.sendToWorker(asMessagePush(agentId, {
+      mode: 'full', ...publication,
+      timestamps: publication.timestamps ?? new Array(publication.messages.length).fill(null),
+    }));
+    if (sent) {
+      this.agentMessagePushState.set(agentId, publication);
+      this.agentMessageDeltaCounts.set(agentId, 0);
     }
   }
 
@@ -597,6 +615,7 @@ export class DebugHub {
             item.generation,
             previous?.generation ?? item.generation,
             item.timestamps,
+            previous?.timestamps ?? null,
           );
         if (!plan) continue;
 
@@ -1073,6 +1092,10 @@ export class DebugHub {
    */
   private handleWorkerMessage(msg: any): void {
     switch (msg.type) {
+      case 'message-resync': {
+        if (this.clientReady && typeof msg.agentId === 'string') this.resendMessagePublication(msg.agentId);
+        break;
+      }
       // 处理用户输入响应
       case 'input-response': {
         if (this.pendingInputRequests.has(msg.requestId)) {
@@ -1359,25 +1382,14 @@ export class DebugHub {
         }
       }
 
-      // 重新发送对话记录（用于重连后恢复消息历史）
-      const context = (data.agent as any).getContext?.();
-      if (context && typeof context.getAll === 'function') {
-        const messages = context.getAll();
-        if (messages.length > 0) {
-          const generation = this.resolveAgentMessageGeneration(id);
-          const timestamps = typeof context.getTimestamps === 'function' ? context.getTimestamps() : undefined;
-          const sent = this.sendToWorker(asMessagePush(id, {
-            mode: 'full',
-            messages,
-            timestamps: timestamps ?? new Array(messages.length).fill(null) as (number | null)[],
-            generation,
-          }));
-          if (sent) {
-            this.agentMessagePushState.set(id, { messages, generation, ...(timestamps ? { timestamps } : {}) });
-            this.agentMessageDeltaCounts.set(id, 0);
-          }
-          console.log(`[DebugHub] 恢复 Agent ${id} 的 ${messages.length} 条消息`);
-        }
+      // Rebuild the projection even if no new turn runs after reconnect.
+      // Replay the last publication (including an empty or display-only view);
+      // consult Context only if this Agent has not published yet.
+      if (this.latestMessagePublications.has(id)) {
+        this.resendMessagePublication(id);
+      } else {
+        const context = data.agent.getContext?.();
+        if (context) this.pushMessages(id, context.getAll(), { forceFull: true }, context.getTimestamps?.());
       }
     }
 

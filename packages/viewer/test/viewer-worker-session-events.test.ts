@@ -160,7 +160,7 @@ describe('overview / todo / messages 事件', () => {
     expect(recorder.ofKind('todo')).toHaveLength(1);
   });
 
-  it('messages 真实变更 emit 带 probe；no-op 推送不 emit', () => {
+  it('messages 真实变更只发读取信号；no-op 推送不 emit', () => {
     const worker = createWorker();
     const recorder = new EventRecorder();
     recorder.attach(worker);
@@ -170,10 +170,7 @@ describe('overview / todo / messages 事件', () => {
     worker.handlePushMessages({ agentId: 'agent-m', messages: [msg], mode: 'full', generation: 0 });
     let events = recorder.ofKind('messages') as Extract<ViewerSessionEvent, { kind: 'messages' }>[];
     expect(events).toHaveLength(1);
-    expect(events[0].probe.seq).toBe(1);
-    expect(events[0].probe.count).toBe(1);
-    expect(events[0].probe.changeKind).toBe('append');
-    expect(events[0].probe.fakeFullBytes).toBeGreaterThan(0);
+    expect(events[0]).toEqual({ kind: 'messages', agentId: 'agent-m' });
 
     // no-op full 推送（内容不变）：内存未变，不得 emit
     worker.handlePushMessages({ agentId: 'agent-m', messages: [msg], mode: 'full', generation: 0 });
@@ -359,13 +356,13 @@ describe('快照方法与 GET 端点同构', () => {
     expect(viaGet.callActive).toEqual(snapshot.callActive);
   });
 
-  it('getOverviewSnapshot 含 _messagesProbe（与 GET /overview 同构）；不存在的 agent 返回 null', () => {
+  it('getOverviewSnapshot 与 GET /overview 同构且不携带旧探测；不存在的 agent 返回 null', () => {
     const worker = createWorker();
     worker.getOrCreateSession('agent-snap2', 'Snap2');
     worker.handlePushMessages({ agentId: 'agent-snap2', messages: [{ role: 'user', content: 'x' }], mode: 'full', generation: 0 });
 
     const snapshot = worker.getOverviewSnapshot('agent-snap2')!;
-    expect(snapshot._messagesProbe).toMatchObject({ seq: 1, count: 1 });
+    expect(snapshot).not.toHaveProperty('_messagesProbe');
 
     const res = createMockRes();
     (worker as any).handleGetAgentOverview({} as any, res, 'agent-snap2');

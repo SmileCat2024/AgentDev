@@ -151,6 +151,8 @@ export interface BgTask {
   access: BackgroundAccess;
   /** 对应的工作登记句柄（终态释放用）。 */
   work: BackgroundWorkHandle;
+  /** 由登记方提供的收尾指引；共享任务表不改变既有任务的文案。 */
+  backgroundFinishGuidance?: string;
   child: ChildProcess | null;
   startedAt: number;
   status: BgTaskStatus;
@@ -213,6 +215,7 @@ export interface BgRegisterOptions extends BgTaskPace {
    * 收养改写（ADR-0031 修复 5）。
    */
   access: BackgroundAccess;
+  backgroundFinishGuidance?: string;
   readyPattern?: string | null;
   /** 前台转后台：转后台前已积累的输出（进 ring buffer，静默计时起点相应后移）。 */
   preOutput?: string;
@@ -350,6 +353,17 @@ export class BgRegistry {
     return [...this._tasks.values()].map((t) => this.snapshot(t));
   }
 
+  /** 只查当前归属范围内的运行中任务，不把终态待投递通知当成进程。 */
+  runningTaskIds(access: BackgroundAccess, workScope: string | undefined): string[] {
+    const ids: string[] = [];
+    for (const task of this._tasks.values()) {
+      if (task.status === 'running' && task.access === access && task.work.workScope === workScope) {
+        ids.push(task.id);
+      }
+    }
+    return ids;
+  }
+
   snapshot(task: BgTask): BgTaskSnapshot {
     const now = this._now();
     // 下次汇报剩余 = min(interval 剩余, quiet 剩余)，锚点与引擎一致。
@@ -462,6 +476,7 @@ export class BgRegistry {
       sessionId: work.sessionId,
       access: opts.access,
       work,
+      backgroundFinishGuidance: opts.backgroundFinishGuidance,
       child,
       startedAt: now,
       status: 'running',
@@ -623,7 +638,8 @@ export class BgRegistry {
       ...(quietNote ? [quietNote] : []),
       tail ? `新增输出:\n${tail}` : '（无新增输出）',
       ...(hint ? [hint] : []),
-      `下次自动汇报最坏 ${nextWorstSec}s 内到达，任务结束时完整结果会立即送达；无待处理事项时可直接结束回合。`,
+      `下次自动汇报最坏 ${nextWorstSec}s 内到达，任务结束时完整结果会立即送达${task.backgroundFinishGuidance ? '。' : '；无待处理事项时可直接结束回合。'}`,
+      ...(task.backgroundFinishGuidance ? [task.backgroundFinishGuidance] : []),
     ].join('\n'));
     this._armTimers(task); // 任一触发即互重置
     this._emit('report', task);

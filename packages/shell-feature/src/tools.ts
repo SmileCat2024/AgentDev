@@ -60,6 +60,7 @@ export interface ShellCommandToolOptions {
   registry?: BgRegistry;
   /** 任务归属接入实例（registry 转后台时必配：登记 / 通知衔接的事实源）。 */
   access?: BackgroundAccess;
+  backgroundFinishGuidance?: string;
 }
 
 export interface ShellExecutionResult {
@@ -262,6 +263,7 @@ export function createShellCommandTool(
             command: runCommand,
             workdir,
             access: options.access,
+            backgroundFinishGuidance: options.backgroundFinishGuidance,
             intervalMs: effectiveBudgetMs,
             quietAfterMs: effectiveBudgetMs,
             inherited: true,
@@ -277,7 +279,9 @@ export function createShellCommandTool(
             `命令超过前台等待预算（${sec}s），未被打断，已转为后台任务 ${task.id}。`,
             `命令: ${runCommand}`,
             `已继承紧凑汇报节奏：每 ${sec}s 一条、静默 ${sec}s 起提醒——这是刚超时的紧迫度，不是长跑节奏。若任务还要跑较久，用 bg_tune 放宽到正常节奏（如 intervalSec=300, quietAfterSec=30）。`,
-            '任务结束时完整结果会立即送达。期间可继续处理其他工作，或直接结束当前回合——汇报与结果将自动送达；需要主动核查时用 bg_status。',
+            options.backgroundFinishGuidance
+              ? `任务结束时完整结果会立即送达。${options.backgroundFinishGuidance}`
+              : '任务结束时完整结果会立即送达。期间可继续处理其他工作，或直接结束当前回合——汇报与结果将自动送达；需要主动核查时用 bg_status。',
           ].join('\n');
         const adoptedDisplay = {
             kind: 'bg-started',

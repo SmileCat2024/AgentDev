@@ -108,6 +108,7 @@ export interface PowerShellToolOptions {
   registry?: BgRegistry;
   /** PowerShell 超时转后台时使用的任务归属接入。 */
   access?: BackgroundAccess;
+  backgroundFinishGuidance?: string;
 }
 
 /**
@@ -194,6 +195,7 @@ export function createPowerShellTool(
             command,
             workdir,
             access,
+            backgroundFinishGuidance: options.backgroundFinishGuidance,
             intervalMs: effectiveBudgetMs,
             quietAfterMs: effectiveBudgetMs,
             inherited: true,
@@ -210,6 +212,7 @@ export function createPowerShellTool(
           `命令: ${command}`,
           `已继承紧凑汇报节奏：每 ${sec}s 一条、静默 ${sec}s 起提醒。若任务还要跑较久，用 bg_tune 放宽节奏。`,
           '任务结束时完整结果会立即送达；需要主动核查时用 bg_status。',
+          ...(options.backgroundFinishGuidance ? [options.backgroundFinishGuidance] : []),
         ].join('\\n'), {
           kind: 'bg-started',
           taskId: task.id,

@@ -25,7 +25,7 @@ import type {
   DecisionResult,
   PendingWorkHost,
 } from '@agentdevjs/core';
-import { BackgroundAccess, CoreLifecycle, Decision, getPackageInfoFromSource } from '@agentdevjs/core';
+import { BackgroundAccess, CoreLifecycle, createLogger, Decision, getPackageInfoFromSource } from '@agentdevjs/core';
 import { createShellCommandTool, findGitBashPath } from './tools.js';
 import { createPowerShellTool, findPowerShellPath } from './powershell.js';
 import { createSafeTrashDeleteTool, createSafeTrashListTool, createSafeTrashRestoreTool } from './tools-trash.js';
@@ -41,9 +41,14 @@ import {
   createBgTuneTool,
   createBgWatchTool,
   createBgWriteTool,
+  describeBashBg,
 } from './bg-tools.js';
 
 const __filename = fileURLToPath(import.meta.url);
+const logger = createLogger('shell');
+// BasicAgent can run without a step limit. Bound corrective prompts per turn.
+const MAX_BACKGROUND_DISPOSITION_PROMPTS = 3;
+const BACKGROUND_DISPOSITION_GUIDANCE = '还有本轮执行范围内的后台任务在运行时，不要直接结束。等待测试或构建结果时，用 bg_tune(taskId, then="standby") 让出本轮，由通知唤醒；若等特定输出，也可用 bg_watch。临时服务用完后用 bg_kill 收尾。已就绪不等于已结束，待命也不等于完成。';
 
 export interface ShellFeatureConfig {
   workspaceDir?: string;
@@ -53,6 +58,8 @@ export interface ShellFeatureConfig {
   bgObserver?: BgObserver;
   /** 宿主可在登记时捕获工作作用域，并为带作用域的唤醒提供专属投递器。 */
   scopedWakeup?: { getWorkScope: () => string | undefined; deliver: WakeupDeliver };
+  /** 自然收尾前要求处理当前执行范围内运行中的后台 Shell 任务。默认关闭。 */
+  requireBackgroundDisposition?: boolean;
   /**
    * 建表会话归属（ADR-0019 决策 8）：宿主多会话拓扑下由装配方声明，
    * 随任务登记盖戳、随通知投递。缺省不携带，行为与现状一致。
@@ -95,6 +102,7 @@ export class ShellFeature implements AgentFeature {
    */
   static hooks: HookDeclarations = {
     endTurnOnStandby: { lifecycle: CoreLifecycle.StepFinish, kind: 'guard' as const, role: 'advisor' as const },
+    requireBackgroundDispositionOnFinish: { lifecycle: CoreLifecycle.StepFinish, kind: 'guard' as const, role: 'advisor' as const },
     registerPendingWorkOnCallStart: { lifecycle: CoreLifecycle.CallStart, kind: 'observe' as const },
   };
 
@@ -107,6 +115,8 @@ export class ShellFeature implements AgentFeature {
   private readonly resourceRoot: string;
   private readonly bgObserver?: BgObserver;
   private readonly scopedWakeup?: ShellFeatureConfig['scopedWakeup'];
+  private readonly requireBackgroundDisposition: boolean;
+  private backgroundDispositionPrompts = 0;
   private readonly sessionId?: string;
   /** 后台任务登记表（首次 getAsyncTools 时按 agentId::workdir 惰性创建/收养）。 */
   private _registry: BgRegistry | null = null;
@@ -119,6 +129,7 @@ export class ShellFeature implements AgentFeature {
     this.resourceRoot = config.resourceRoot || process.cwd();
     this.bgObserver = typeof config.bgObserver === 'function' ? config.bgObserver : undefined;
     this.scopedWakeup = config.scopedWakeup;
+    this.requireBackgroundDisposition = config.requireBackgroundDisposition === true;
     this.sessionId = typeof config.sessionId === 'string' && config.sessionId ? config.sessionId : undefined;
   }
 
@@ -155,6 +166,33 @@ export class ShellFeature implements AgentFeature {
     return this._access?.consumeStandbyRequest() ? Decision.Deny : Decision.Continue;
   }
 
+  /** 只拦模型自然收尾。显式待命由前一个 guard 消费；输出截断交给其既有策略。 */
+  requireBackgroundDispositionOnFinish(ctx: StepFinishDecisionContext): DecisionResult {
+    if (!this.requireBackgroundDisposition || !this._registry || !this._access
+        || ctx.toolCallsCount !== 0 || ctx.hasActiveSubAgents || ctx.hasPendingMessages || ctx.waitCalled
+        || ctx.llmResponse?.stopReason === 'max_tokens' || ctx.llmResponse?.stopReason === 'length') {
+      return Decision.Continue;
+    }
+
+    const runningIds = this._registry.runningTaskIds(this._access, this.scopedWakeup?.getWorkScope());
+    if (!runningIds.length) return Decision.Continue;
+    if (this.backgroundDispositionPrompts >= MAX_BACKGROUND_DISPOSITION_PROMPTS) {
+      // 不伪造显式待命，也不改交付条件：由现有 pending-work 判定挂起。
+      if (this.backgroundDispositionPrompts === MAX_BACKGROUND_DISPOSITION_PROMPTS) {
+        logger.warn('后台任务收尾提醒已达上限，仍有任务在运行', { taskIds: runningIds });
+      }
+      this.backgroundDispositionPrompts += 1;
+      return Decision.Continue;
+    }
+    this.backgroundDispositionPrompts += 1;
+    ctx.context.add({ role: 'system', turn: ctx.callIndex, content: [
+      `[后台任务收尾] 本轮执行范围内仍在运行：${runningIds.join('、')}。`,
+      BACKGROUND_DISPOSITION_GUIDANCE,
+      '请先处理这些任务，而不是重复最终回复。不了解任务用途时，可用 bg_list 或 bg_status 查看。',
+    ].join('\n') });
+    return Decision.Approve;
+  }
+
   /**
    * CallStart（observe）：清理上一回合可能残留的待命请求（guard 未被咨询
    * 的极端路径），并向 agent 申报 pending-work provider（ADR-0019）。
@@ -168,6 +206,7 @@ export class ShellFeature implements AgentFeature {
   registerPendingWorkOnCallStart(ctx: CallStartContext): void {
     // 清理上一回合可能残留的待命请求（guard 未被咨询的极端路径），防止
     // 误伤本回合。
+    this.backgroundDispositionPrompts = 0;
     this._access?.consumeStandbyRequest();
     if (!this._access) return;
     const agent = ctx.agent as PendingWorkHost | undefined;
@@ -306,6 +345,10 @@ export class ShellFeature implements AgentFeature {
   async getAsyncTools(ctx: FeatureInitContext): Promise<Tool[]> {
     const config = this.resolveShellConfig(ctx.featureConfig);
     const tools: Tool[] = [];
+    const backgroundFinishGuidance = this.requireBackgroundDisposition ? BACKGROUND_DISPOSITION_GUIDANCE : undefined;
+    const canStandby = this.requireBackgroundDisposition
+      ? (task: BgTask) => task.access === this._access && task.work.workScope === this.scopedWakeup?.getWorkScope()
+      : undefined;
     let backgroundToolsAdded = false;
 
     // ── Bash 工具（前台）+ 后台任务工具族 ──
@@ -330,10 +373,11 @@ export class ShellFeature implements AgentFeature {
           timeoutMs: config.defaultTimeoutMs,
           registry,
           access,
+          backgroundFinishGuidance,
         }));
-        // 后台工具族：描述文件优先，缺失时回退内联完整教学文案（防轮询协议
-        // 声明不能依赖 resourceRoot 恰好可解析）。
-        if (!this.bashBgDescription) {
+        // Opt-in 使用匹配门禁的描述，旧描述文件可能会建议直接结束。
+        // 未启用门禁时仍优先使用描述文件。
+        if (!backgroundFinishGuidance && !this.bashBgDescription) {
           try {
             const descriptionPath = resolve(this.resourceRoot, '.agentdev/prompts/tool-bash-bg.md');
             this.bashBgDescription = await readFile(descriptionPath, 'utf-8');
@@ -347,12 +391,13 @@ export class ShellFeature implements AgentFeature {
           resourceRoot: this.resourceRoot,
           registry,
           access,
+          backgroundFinishGuidance,
         };
-        tools.push(createBashBgTool(this.bashBgDescription, spawnOpts));
+        tools.push(createBashBgTool(this.bashBgDescription ?? describeBashBg(backgroundFinishGuidance), spawnOpts));
         tools.push(createBgListTool(registry));
         tools.push(createBgStatusTool(registry));
-        tools.push(createBgWatchTool(registry, access));
-        tools.push(createBgTuneTool(registry, access));
+        tools.push(createBgWatchTool(registry, access, canStandby));
+        tools.push(createBgTuneTool(registry, access, canStandby));
         tools.push(createBgWriteTool(registry));
         tools.push(createBgKillTool(registry));
         backgroundToolsAdded = true;
@@ -383,12 +428,13 @@ export class ShellFeature implements AgentFeature {
           timeoutMs: config.defaultTimeoutMs,
           registry,
           access,
+          backgroundFinishGuidance,
         }));
         if (!backgroundToolsAdded) {
           tools.push(createBgListTool(registry));
           tools.push(createBgStatusTool(registry));
-          tools.push(createBgWatchTool(registry, access));
-          tools.push(createBgTuneTool(registry, access));
+          tools.push(createBgWatchTool(registry, access, canStandby));
+          tools.push(createBgTuneTool(registry, access, canStandby));
           tools.push(createBgWriteTool(registry));
           tools.push(createBgKillTool(registry));
         }

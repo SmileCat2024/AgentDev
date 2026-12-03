@@ -14,10 +14,11 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { EventEmitter } from 'node:events';
 import { mkdtempSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { BackgroundAccess } from '@agentdevjs/core';
-import type { PendingWakeup } from '@agentdevjs/core';
+import { Agent, BackgroundAccess, Decision } from '@agentdevjs/core';
+import type { LLMResponse, Message, PendingWakeup, StepFinishDecisionContext } from '@agentdevjs/core';
 import { BgRegistry } from '../src/bg-core.js';
 import type { BgRegisterOptions } from '../src/bg-core.js';
 import { ShellFeature, findGitBashPath } from '../src/index.js';
@@ -29,7 +30,6 @@ interface FakeChild extends EventEmitter {
   stderr: EventEmitter;
   stdin: { write: ReturnType<typeof vi.fn> };
   kill: ReturnType<typeof vi.fn>;
-  pid: number;
 }
 
 function makeFakeChild(): FakeChild {
@@ -38,7 +38,6 @@ function makeFakeChild(): FakeChild {
   child.stderr = new EventEmitter();
   child.stdin = { write: vi.fn() };
   child.kill = vi.fn(() => true);
-  child.pid = 4321;
   return child;
 }
 
@@ -248,6 +247,136 @@ describe('任务归属盖戳与多会话隔离', () => {
     accessA.requestStandby();
     expect(accessB.consumeStandbyRequest()).toBe(false); // B 不消费 A 的意图
     expect(accessA.consumeStandbyRequest()).toBe(true);
+  });
+});
+
+describe('可选后台收尾门禁', () => {
+  const gateMarker = '[后台任务收尾]';
+
+  async function setup(chat: (messages: Message[]) => LLMResponse, enabled = true) {
+    const dir = mkdtempSync(join(tmpdir(), 'agentdev-shell-finish-'));
+    let scope: string | undefined = 'job-current';
+    const feature = new ShellFeature({ workspaceDir: dir,
+      ...(enabled ? { requireBackgroundDisposition: true } : {}),
+      scopedWakeup: { getWorkScope: () => scope, deliver: async () => {} },
+    });
+    // Shell execution is simulated with child events; no executable is spawned.
+    const agent = new Agent({ llm: { chat: async messages => chat(messages) }, maxTurns: 8,
+      features: { shell: { bashPath: process.execPath, powershellEnabled: false } } });
+    agent.use(feature);
+    const init = { ...makeInitCtx(agent.agentId), featureConfig: { bashPath: process.execPath, powershellEnabled: false } };
+    const tools = await feature.getAsyncTools(init);
+    const registry = feature.getBgRegistry()!;
+    const access = feature.getBackgroundAccess()!;
+    function addTask(opts: Partial<BgRegisterOptions> = {}) {
+      const child = makeFakeChild();
+      const task = registry.register(child as never, { command: 'test command', workdir: dir, access,
+        intervalMs: 60_000, quietAfterMs: 30_000, ...opts });
+      return { task, child };
+    }
+    return { agent, tools, feature, registry, access, addTask, setScope: (value?: string) => { scope = value; },
+      async close() { registry.dispose(); await feature.onDestroy(); await rm(dir, { recursive: true, force: true }); },
+    };
+  }
+
+  it.each(['bg_tune', 'bg_watch'])('自然结束先提醒；用 %s 显式待命，收到后续提醒仍会重新检查', async toolName => {
+    const inputs: string[] = [];
+    let calls = 0;
+    const env = await setup(messages => {
+      inputs.push(messages.at(-1)!.content);
+      calls += 1;
+      if (calls === 2 || calls === 4) {
+        const options = toolName === 'bg_tune' ? { then: 'standby' } : { keyword: 'finished' };
+        return { content: '', toolCalls: [{ id: `call_${calls}`, name: toolName, arguments: { taskId: 'bg-1', ...options } }] };
+      }
+      return { content: '试图收尾' };
+    });
+    try {
+      const { task, child } = env.addTask({ readyPattern: 'ready' });
+      child.stdout.emit('data', 'ready');
+      expect(task.readyFired).toBe(true);
+      expect((await env.agent.onCallDetailed('运行测试')).reason).toBe('suspended');
+      expect(inputs).toHaveLength(2);
+      expect(inputs[1]).toContain(gateMarker);
+      expect(inputs[1]).toContain(task.id);
+      expect((await env.agent.onCallDetailed('后台任务进度通知')).reason).toBe('suspended');
+      expect(inputs).toHaveLength(4);
+      expect(inputs[3]).toContain(gateMarker);
+    } finally { await env.close(); }
+  });
+
+  it('临时服务用完后，bg_kill 清除收尾阻塞并保留最终回复', async () => {
+    let calls = 0;
+    const env = await setup(() => {
+      calls += 1;
+      if (calls === 2) return { content: '', toolCalls: [
+        { id: 'cleanup', name: 'bg_kill', arguments: { taskId: 'bg-1' } },
+      ] };
+      return { content: calls === 1 ? '试图收尾' : '验证完成，已清理临时服务' };
+    });
+    try {
+      const { task } = env.addTask();
+      const result = await env.agent.onCallDetailed('验证临时服务');
+      expect(result.reason).toBe('completed');
+      expect(result.response).toBe('验证完成，已清理临时服务');
+      expect(task.status).toBe('killed');
+      expect(calls).toBe(3);
+    } finally { await env.close(); }
+  });
+
+  it('走到提醒上限仍未处理时挂起，不自动停进程，也不无限补发提醒', async () => {
+    const inputs: string[] = [];
+    const env = await setup(messages => {
+      inputs.push(messages.at(-1)!.content);
+      return { content: '试图收尾' };
+    });
+    try {
+      const { task } = env.addTask();
+      const result = await env.agent.onCallDetailed('运行测试');
+      expect(result.reason).toBe('suspended');
+      expect(inputs.filter(text => text.includes(gateMarker))).toHaveLength(3);
+      expect(task.status).toBe('running');
+    } finally { await env.close(); }
+  });
+
+  it('默认关闭：不额外调用模型，沿用后台挂起行为', async () => {
+    const chat = vi.fn(() => ({ content: '试图收尾' }));
+    const env = await setup(chat, false);
+    try {
+      env.addTask();
+      expect((await env.agent.onCallDetailed('运行测试')).reason).toBe('suspended');
+      expect(chat).toHaveBeenCalledTimes(1);
+    } finally { await env.close(); }
+  });
+
+  it('只提醒同一实例同一执行范围的运行中任务；不把退出通知当成任务', async () => {
+    const add = vi.fn();
+    const ctx = { context: { add }, toolCallsCount: 0 } as unknown as StepFinishDecisionContext;
+    const env = await setup(() => ({ content: 'done' }));
+    const foreign = new BackgroundAccess({ source: 'shell', getWorkScope: () => 'job-current', deliver: async () => {} });
+    try {
+      env.addTask({ access: foreign });
+      env.setScope();
+      env.addTask();
+      env.setScope('job-current');
+      const { task: exited, child } = env.addTask();
+      child.emit('close', 0);
+      expect(env.access.pendingWakeups().some(work => work.id === exited.id)).toBe(true);
+      expect(env.feature.requireBackgroundDispositionOnFinish(ctx)).toBe(Decision.Continue);
+      expect(add).not.toHaveBeenCalled();
+
+      const { task } = env.addTask();
+      expect(env.feature.requireBackgroundDispositionOnFinish(ctx)).toBe(Decision.Approve);
+      expect(add.mock.calls[0]![0].content).toContain(`仍在运行：${task.id}。`);
+      for (const [name, args] of [
+        ['bg_tune', { taskId: 'bg-2', then: 'standby' }],
+        ['bg_watch', { taskId: 'bg-1', keyword: 'done' }],
+      ] as const) {
+        const tool = env.tools.find(tool => tool.name === name)!;
+        expect(await tool.execute(args)).toContain('不能用它进入待命');
+        expect(await env.feature.endTurnOnStandby(ctx)).toBe(Decision.Continue);
+      }
+    } finally { foreign.dispose(); await env.close(); }
   });
 });
 

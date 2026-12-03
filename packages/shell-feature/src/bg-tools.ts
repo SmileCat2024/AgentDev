@@ -20,7 +20,7 @@
 import type { Tool } from '@agentdevjs/core';
 import { createTool, withDisplay, withRewrite } from '@agentdevjs/core';
 import type { BackgroundAccess } from '@agentdevjs/core';
-import type { BgRegistry, BgSpawnOptions } from './bg-core.js';
+import type { BgRegistry, BgSpawnOptions, BgTask } from './bg-core.js';
 import {
   BG_CAPTURE_WINDOW_MS,
   BG_STATUS_MAX_CHARS,
@@ -36,13 +36,15 @@ export interface BgToolOptions extends BgSpawnOptions {
   registry: BgRegistry;
   /** 任务归属接入实例（登记 / 待命意图 / 通知衔接的事实源，见 BgRegisterOptions）。 */
   access: BackgroundAccess;
+  backgroundFinishGuidance?: string;
 }
 
 // ---------------------------------------------------------------------------
 // 内联兜底描述（prompts 文件缺失时的完整教学文案）
 // ---------------------------------------------------------------------------
 
-export const BASH_BG_INLINE_DESCRIPTION = `在后台启动一条 bash 命令，适合构建、测试、训练、批量数据处理等长时间运行或无需立即等待结果的任务。短任务或需要立即获取结果的命令请使用前台 bash。
+export function describeBashBg(backgroundFinishGuidance?: string): string {
+  return `在后台启动一条 bash 命令，适合构建、测试、训练、批量数据处理等长时间运行或无需立即等待结果的任务。短任务或需要立即获取结果的命令请使用前台 bash。
 
 参数说明：
 - command：要执行的 bash 命令
@@ -52,11 +54,14 @@ export const BASH_BG_INLINE_DESCRIPTION = `在后台启动一条 bash 命令，�
 
 命令输出由任务机制全量管理，无需自行控制体积：运行期间输出自动落盘，汇报携带新增输出（超长增量自动截断保首尾，完整内容按提示的日志路径可读），任务结束时完整结果随通知送达。因此命令保持裸形态即可，尽量不要在末尾接 tail / head 等输出过滤器：被截掉的常是失败详情（测试失败清单多在输出中段、统计行在末尾，截哪头都可能丢信息）；过滤器缓冲期间任务没有中间输出可供汇报，静默提醒会把正常任务误报为停滞；退出码也会被过滤器覆盖。要统计摘要，任务结束后对落盘日志用 grep 提取；确要只看末尾，先把输出重定向到文件、再对文件用 tail。
 
-任务运行期间会自动汇报：进度按节奏送达并附新增输出；长时间无输出会收到静默提醒（往往意味着任务停滞，需判断处置）；任务结束时完整结果立即送达。因此启动后可继续处理其他工作，或直接结束当前回合等待汇报，无需主动等待。
+任务运行期间会自动汇报：进度按节奏送达并附新增输出；长时间无输出会收到静默提醒（往往意味着任务停滞，需判断处置）；任务结束时完整结果立即送达。${backgroundFinishGuidance ?? '因此启动后可继续处理其他工作，或直接结束当前回合等待汇报，无需主动等待。'}
 
 较长任务建议放宽节奏：构建 / 测试类可设 intervalSec=300, quietAfterSec=30（有输出说明在推进，突然安静往往意味着卡住）；dev server 类可设 intervalSec=600, quietAfterSec=600（安静属正常状态），并配合 readyPattern（如 "listening on"）。
 
 建议长任务的命令周期性输出一行进度（处理序号、百分比或预计剩余时间），使每条汇报都能反映任务在正常推进还是已经停滞。不要在命令中用 sleep 实现延时或定时。`;
+}
+
+export const BASH_BG_INLINE_DESCRIPTION = describeBashBg();
 
 const BG_LIST_INLINE_DESCRIPTION = '列出全部后台任务的全景：任务号、命令、状态、运行时长、安静时长、当前汇报间隔、下次汇报倒计时。收到任何后台任务消息后，可用它掌握全局。';
 
@@ -160,6 +165,7 @@ export function createBashBgTool(description: string, opts: BgToolOptions): Tool
           command: runCommand,
           workdir: opts.workdir,
           access: opts.access,
+          backgroundFinishGuidance: opts.backgroundFinishGuidance,
           intervalMs: Math.round(intervalSec * 1000),
           quietAfterMs: Math.round(quietAfterSec * 1000),
           ...(readyPattern ? { readyPattern } : {}),
@@ -178,7 +184,9 @@ export function createBashBgTool(description: string, opts: BgToolOptions): Tool
           `后台任务已启动：${task.id}（已运行 ${fmtDur(s.durationMs)}）`,
           `命令: ${runCommand}`,
           `汇报：每 ${Math.round(task.pace.intervalMs / 1000)}s 一条进度汇报；连续 ${Math.round(task.pace.quietAfterMs / 1000)}s 无输出时发送静默提醒${task.readyPattern ? '；输出匹配即报"已就绪"' : ''}`,
-          '任务结束时完整结果会立即送达。期间可继续处理其他工作，或直接结束当前回合——汇报与结果将自动送达。',
+          opts.backgroundFinishGuidance
+            ? `任务结束时完整结果会立即送达。${opts.backgroundFinishGuidance}`
+            : '任务结束时完整结果会立即送达。期间可继续处理其他工作，或直接结束当前回合——汇报与结果将自动送达。',
           '查看详情用 bg_status；调整汇报节奏用 bg_tune；向任务输入用 bg_write；停止任务用 bg_kill。',
         ].join('\n');
       const startedDisplay = {
@@ -305,7 +313,9 @@ export function createBgStatusTool(registry: BgRegistry): Tool {
   });
 }
 
-export function createBgWatchTool(registry: BgRegistry, access: BackgroundAccess): Tool {
+export function createBgWatchTool(
+  registry: BgRegistry, access: BackgroundAccess, canStandby?: (task: BgTask) => boolean,
+): Tool {
   return createTool({
     name: 'bg_watch',
     description: BG_WATCH_INLINE_DESCRIPTION,
@@ -320,6 +330,10 @@ export function createBgWatchTool(registry: BgRegistry, access: BackgroundAccess
     render: { call: 'bg', result: 'bg' },
     execute: async (args) => {
       const { taskId, keyword } = args as { taskId: string; keyword: string };
+      const task = registry.get(taskId);
+      if (task?.status === 'running' && canStandby && !canStandby(task)) {
+        return `${taskId} 不属于本轮执行范围，不能用它进入待命。`;
+      }
       const r = registry.subscribeKeywordWatch(taskId, keyword);
       if (!r.scheduled) {
         const s = r.snapshot;
@@ -336,7 +350,9 @@ export function createBgWatchTool(registry: BgRegistry, access: BackgroundAccess
   });
 }
 
-export function createBgTuneTool(registry: BgRegistry, access: BackgroundAccess): Tool {
+export function createBgTuneTool(
+  registry: BgRegistry, access: BackgroundAccess, canStandby?: (task: BgTask) => boolean,
+): Tool {
   return createTool({
     name: 'bg_tune',
     description: BG_TUNE_INLINE_DESCRIPTION,
@@ -360,10 +376,13 @@ export function createBgTuneTool(registry: BgRegistry, access: BackgroundAccess)
         return '未指定调整项。可用：intervalSec（汇报间隔）/ quietAfterSec（静默提醒阈值）/ then="standby"（调整后进入待命），至少传一项。';
       }
       const standbyNote = '已进入待命，本回合到此结束；任务有新进展会自动汇报，静默超时会提醒，结束时完整结果立即送达。';
+      const task = registry.get(taskId);
+      if (standby && task?.status === 'running' && canStandby && !canStandby(task)) {
+        return `${taskId} 不属于本轮执行范围，不能用它进入待命。`;
+      }
       if (intervalSec === undefined && quietAfterSec === undefined) {
         // 仅 standby：先核实现状——目标不存在或已终态时返回现状，不盲登记
         // 待命（通用层消费空待命也不生效）。
-        const task = registry.get(taskId);
         if (!task) return `未找到后台任务 ${taskId}。用 bg_list 查看现有任务。`;
         if (task.status !== 'running') {
           const s = registry.snapshot(task);

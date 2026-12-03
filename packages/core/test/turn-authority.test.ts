@@ -9,8 +9,11 @@
  *   收口钩子超预算不阻塞
  * - 段前撤销：未 beginExecutionTurn 直接撤销 → 接手一次；随后收口一次
  * - StepFinish 窗口：守卫内撤销并放行，模型无工具调用 → 段结局 cancelled
- * - 撤销记忆在收口后仍为 true；撤销另一轮的 id 返回 null 且不触发钩子
+ * - 撤销记忆在收口后仍为 true；托管轮上撤销另一轮的 id 返回 null 且不触发钩子
  * - 无托管：interrupt() 触发接手，调用结束后收口一次；无继续权时返回 false
+ * - 自发轮可被宿主用自己的轮号寻址撤销（接手一次、中止在途段）
+ * - 段前被撤销的轮在另一轮先获准并结束后仍收口一次（接手与收口成对）
+ * - 在已撤销的继续权下启动调用：不发模型请求、段结局 cancelled
  */
 
 import { describe, it, expect } from 'vitest';
@@ -249,7 +252,7 @@ describe('段前撤销与撤销记忆', () => {
     expect(agent.isExecutionTurnRevoked('never-revoked')).toBe(false);
   });
 
-  it('撤销另一轮的 id 返回 null 且不触发任何钩子', async () => {
+  it('托管轮上撤销另一轮的 id 返回 null 且不触发任何钩子', async () => {
     const agent = new Agent({ llm: new ImmediateLLM(), maxTurns: 1 });
     const observer = new TurnObservingFeature();
     agent.use(observer as never);
@@ -260,6 +263,48 @@ describe('段前撤销与撤销记忆', () => {
     expect(observer.interrupted).toHaveLength(0);
     expect(agent.getExecutionTurnAuthority()?.revoked).toBe(false);
     expect(agent.getExecutionTurnId()).toBe('turn-held');
+  });
+
+  it('段前撤销的轮被另一轮覆盖后，仍在自己的 finishExecutionTurn 收口一次且带 revoked 与原因', async () => {
+    const agent = new Agent({ llm: new ImmediateLLM(), maxTurns: 1 });
+    const observer = new TurnObservingFeature();
+    agent.use(observer as never);
+    await agent.ensureFeatureTools();
+
+    // 段前撤销：只有接手，还没有收口。
+    agent.revokeExecutionTurn('turn-pre', 'user');
+    expect(observer.interrupted).toHaveLength(1);
+    expect(observer.settled).toHaveLength(0);
+
+    // 另一轮先获准：被覆盖的已撤销轮进入待收口表。
+    agent.beginExecutionTurn('turn-next');
+    expect(agent.getExecutionTurnId()).toBe('turn-next');
+
+    await agent.finishExecutionTurn('turn-next', {
+      status: 'completed', reason: 'completed', response: 'ok', steps: 1,
+      startedAt: Date.now(), finishedAt: Date.now(),
+    });
+    // 当前轮收口：只收它自己，revoked 为 false。
+    expect(observer.settled).toHaveLength(1);
+    expect(observer.settled[0]!.turnId).toBe('turn-next');
+    expect(observer.settled[0]!.revoked).toBe(false);
+
+    // 原轮随后收口：接手与收口成对，带 revoked 与首次申报的原因。
+    await agent.finishExecutionTurn('turn-pre', {
+      status: 'cancelled', reason: 'cancelled', response: '', steps: 0,
+      startedAt: Date.now(), finishedAt: Date.now(),
+    });
+    expect(observer.settled).toHaveLength(2);
+    expect(observer.settled[1]!.turnId).toBe('turn-pre');
+    expect(observer.settled[1]!.revoked).toBe(true);
+    expect(observer.settled[1]!.cause).toBe('user');
+
+    // 每轮至多收口一次：待收口表的条目已删除。
+    await agent.finishExecutionTurn('turn-pre', {
+      status: 'cancelled', reason: 'cancelled', response: '', steps: 0,
+      startedAt: Date.now(), finishedAt: Date.now(),
+    });
+    expect(observer.settled).toHaveLength(2);
   });
 });
 
@@ -341,4 +386,103 @@ describe('无托管的继续权', () => {
     expect(runningObserver.settled).toHaveLength(1);
     expect(runningObserver.settled[0]!.revoked).toBe(true);
   }, 20_000);
+
+  it('自发轮运行中按宿主的另一轮号撤销 → 接手一次、在途段被中止', async () => {
+    let started = false;
+    const longTool: Tool = {
+      name: 'long',
+      description: 'Long running until interrupted',
+      timeout: { defaultMs: 60_000, maxMs: 60_000 },
+      execute: async (_args, ctx) => {
+        started = true;
+        while (!ctx?.signal?.aborted) {
+          await sleep(5);
+        }
+        return 'partial before cancel';
+      },
+    };
+    const toolLLM: LLMClient = {
+      async chat(messages: Message[]): Promise<LLMResponse> {
+        if (!messages.some(m => m.role === 'tool')) {
+          return { content: 'running', toolCalls: [{ id: 'tc_host', name: 'long', arguments: {} }] };
+        }
+        return { content: 'done' };
+      },
+    };
+    const agent = new Agent({ llm: toolLLM, maxTurns: 3, tools: [longTool] });
+    const observer = new TurnObservingFeature();
+    agent.use(observer as never);
+    await agent.ensureFeatureTools();
+
+    const callPromise = agent.onCallDetailed('run long tool');
+    while (!started) {
+      await sleep(2);
+    }
+
+    // 无托管：框架自发的随机轮号，宿主并不知道。宿主用**自己的**轮号寻址，
+    // 应命中此刻唯一活动的这一轮。
+    const frameworkTurnId = agent.getExecutionTurnId();
+    expect(frameworkTurnId).not.toBeNull();
+    const revocation = agent.revokeExecutionTurn('turn-from-host', 'user');
+    expect(revocation).not.toBeNull();
+    // 撤销记录与接手上下文仍按继续权自身的轮号。
+    expect(revocation!.turnId).toBe(frameworkTurnId);
+    expect(observer.interrupted).toHaveLength(1);
+    expect(observer.interrupted[0]!.turnId).toBe(frameworkTurnId);
+    expect(observer.interrupted[0]!.cause).toBe('user');
+    // 身份口径：记忆按继续权自身的轮号记录。后台工作登记时捕获的正是这个框架
+    // 轮号，若按宿主轮号记，归属门禁会永远对不上。
+    expect(agent.isExecutionTurnRevoked(frameworkTurnId!)).toBe(true);
+    expect(agent.isExecutionTurnRevoked('turn-from-host')).toBe(false);
+
+    // 在读的工作单元必须被中止：工具看到 abort，段以取消收场。
+    const outcome = await callPromise;
+    expect(outcome.status).toBe('cancelled');
+
+    for (let i = 0; i < 100 && observer.settled.length === 0; i++) {
+      await sleep(5);
+    }
+    expect(observer.settled).toHaveLength(1);
+    expect(observer.settled[0]!.turnId).toBe(frameworkTurnId);
+    expect(observer.settled[0]!.revoked).toBe(true);
+  }, 20_000);
+});
+
+// ========== 已撤销的继续权下启动调用 ==========
+
+describe('在已撤销的继续权下启动调用', () => {
+  it('不发模型请求，段结局 cancelled', async () => {
+    let chatCalls = 0;
+    const countingLLM: LLMClient = {
+      async chat(): Promise<LLMResponse> {
+        chatCalls += 1;
+        return { content: 'should never run' };
+      },
+    };
+    const agent = new Agent({ llm: countingLLM, maxTurns: 3, turnSettledHookBudgetMs: 50 });
+    const observer = new TurnObservingFeature();
+    agent.use(observer as never);
+    await agent.ensureFeatureTools();
+
+    // 段前撤销：继续权先生成并已撤销，随后该轮获准（宿主在停止之后才放行）。
+    const turnId = 'turn-revoked-before-call';
+    agent.revokeExecutionTurn(turnId, 'user');
+    expect(observer.interrupted).toHaveLength(1);
+    agent.beginExecutionTurn(turnId);
+    expect(agent.getExecutionTurnAuthority()?.revoked).toBe(true);
+
+    const outcome = await agent.onCallDetailed('hello');
+    await agent.finishExecutionTurn(turnId, outcome);
+
+    expect(chatCalls).toBe(0);
+    expect(outcome.status).toBe('cancelled');
+    expect(outcome.reason).toBe('cancelled');
+    // 原因同源：撤销发生在本次 call 之前，per-call 清理会清空它，段 outcome
+    // 仍须带首次接手申报的原因（ADR-0066 决策 3）。
+    expect(outcome.interruptedBy).toBe('user');
+    expect(observer.interrupted).toHaveLength(1);
+    expect(observer.interrupted[0]!.cause).toBe('user');
+    expect(observer.settled).toHaveLength(1);
+    expect(observer.settled[0]!.revoked).toBe(true);
+  });
 });

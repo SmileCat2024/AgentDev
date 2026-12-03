@@ -201,6 +201,36 @@ describe('validateHookDeclarations', () => {
     expect(issues.every(i => i.code === 'invalid_kind_lifecycle')).toBe(true);
   });
 
+  it('reports invalid_kind_lifecycle: 整轮级生命周期只允许 observe', () => {
+    class F implements AgentFeature {
+      name = 'f';
+      onTurnInterrupted() {}
+      onTurnSettled() {}
+    }
+    withDeclarations(F, {
+      onTurnInterrupted: { lifecycle: CoreLifecycle.TurnInterrupted, kind: 'guard' },
+      onTurnSettled: { lifecycle: CoreLifecycle.TurnSettled, kind: 'guard' },
+    });
+
+    const issues = validateHookDeclarations(new F());
+    expect(issues).toHaveLength(2);
+    expect(issues.every(i => i.code === 'invalid_kind_lifecycle')).toBe(true);
+  });
+
+  it('accepts observe on the turn-level lifecycles', () => {
+    class F implements AgentFeature {
+      name = 'f';
+      onTurnInterrupted() {}
+      onTurnSettled() {}
+    }
+    withDeclarations(F, {
+      onTurnInterrupted: { lifecycle: CoreLifecycle.TurnInterrupted, kind: 'observe' },
+      onTurnSettled: { lifecycle: CoreLifecycle.TurnSettled, kind: 'observe' },
+    });
+
+    expect(validateHookDeclarations(new F())).toEqual([]);
+  });
+
   it('reports invalid_kind_lifecycle: transform only on ToolResultTransform', () => {
     class F implements AgentFeature {
       name = 'f';

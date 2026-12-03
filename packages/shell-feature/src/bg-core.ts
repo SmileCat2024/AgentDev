@@ -353,6 +353,17 @@ export class BgRegistry {
     return [...this._tasks.values()].map((t) => this.snapshot(t));
   }
 
+  /** 归属指定轮次的运行中任务（ADR-0066 收口终止用）。 */
+  runningTasksOwnedByTurn(turnId: string): BgTask[] {
+    const tasks: BgTask[] = [];
+    for (const task of this._tasks.values()) {
+      if (task.status === 'running' && task.work.ownerTurnId === turnId) {
+        tasks.push(task);
+      }
+    }
+    return tasks;
+  }
+
   /** 只查当前归属范围内的运行中任务，不把终态待投递通知当成进程。 */
   runningTaskIds(access: BackgroundAccess, workScope: string | undefined): string[] {
     const ids: string[] = [];
@@ -975,6 +986,8 @@ export function createViewerUserTurnDeliver(agentId: string, viewerUrl?: string)
           sourceRef: event.eventId,
           // 接收者会话（事件创建时捕获；未声明时不携带，单 runtime 现状）。
           ...(event.sessionId ? { sessionId: event.sessionId } : {}),
+          // 工作归属轮次（ADR-0066）：宿主据此在准入前拒绝归属已撤销轮的提醒。
+          ownerTurnIds: event.ownerTurnIds,
           metadata: {
             shell: {
               taskId: event.workIds[event.workIds.length - 1]!,

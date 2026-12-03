@@ -605,3 +605,122 @@ describe('dispose 与忙时投递', () => {
     expect(host.onCall).not.toHaveBeenCalled(); // 不直接重入 onCall
   });
 });
+
+// ========== 归属轮次（ADR-0066 决策 4）==========
+
+/** 带轮次控制的宿主桩：登记时提供当前轮，并按订阅者分发撤销。 */
+function makeTurnAwareHost(currentTurnId: () => string | null) {
+  const base = makeHost();
+  const listeners = new Set<(revocation: { turnId: string; cause: string | null }) => void>();
+  return {
+    ...base,
+    listeners,
+    getExecutionTurnId: () => currentTurnId(),
+    onExecutionTurnRevoked(listener: (revocation: { turnId: string; cause: string | null }) => void) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    revoke(turnId: string) {
+      for (const listener of [...listeners]) listener({ turnId, cause: 'user' });
+    },
+  };
+}
+
+describe('归属轮次与唤醒门禁（ADR-0066）', () => {
+  it('缺省归属本轮：登记时捕获宿主当前轮；显式 null 归属会话', () => {
+    let current: string | null = 'turn-1';
+    const host = makeTurnAwareHost(() => current);
+    const { deliver } = collectDeliveries();
+    const access = new BackgroundAccess({ source: 'shell', deliver });
+    access.attachAgent(host);
+
+    const owned = access.registerWork({ id: 'w-turn', summary: 'a' });
+    expect(owned.ownerTurnId).toBe('turn-1');
+    const sessionOwned = access.registerWork({ id: 'w-session', summary: 'b', ownerTurnId: null });
+    expect(sessionOwned.ownerTurnId).toBeNull();
+
+    // defaultOwner: 'session' 时不读取宿主当前轮。
+    current = 'turn-2';
+    const sessionDefault = new BackgroundAccess({ source: 'shell', deliver, defaultOwner: 'session' });
+    sessionDefault.attachAgent(host);
+    expect(sessionDefault.registerWork({ id: 'w-default-session', summary: 'c' }).ownerTurnId).toBeNull();
+  });
+
+  it('撤销后归属本轮的工作不再申报、已排队通知被丢弃、之后的 submitNotice 被丢弃', async () => {
+    const host = makeTurnAwareHost(() => 'turn-1');
+    const events: WakeupDeliveryEvent[] = [];
+    // 首次投递失败：通知滞留为 unsent，工作登记因此保留（补取路径依赖）。
+    const deliver: WakeupDeliver = async (event) => {
+      if (events.length === 0) throw new Error('transport down');
+      events.push(event);
+    };
+    const access = new BackgroundAccess({ source: 'shell', deliver, aggregationWindowMs: 250 });
+    access.attachAgent(host);
+
+    access.registerWork({ id: 'w-turn', summary: 'a' });
+    access.submitNotice({ workId: 'w-turn', text: 'undelivered before revoke' });
+    await flushAggregation();
+    expect(events).toHaveLength(0);
+    expect(access.hasUndelivered('w-turn')).toBe(true);
+
+    // 再排一条 queued 通知，然后撤销：queued 被丢弃，unsent 滞留保留。
+    access.submitNotice({ workId: 'w-turn', text: 'queued before revoke' });
+    host.revoke('turn-1');
+    await flushAggregation();
+    expect(events).toHaveLength(0);
+    // 登记已释放：不再申报 pending（挂起判定不再被归属已撤销轮的工作改判）。
+    expect(access.pendingWakeups()).toEqual([]);
+
+    // 撤销后同一工作的新提交通知被静默丢弃（不入队、不投递）。
+    access.submitNotice({ workId: 'w-turn', text: 'after revoke' });
+    await flushAggregation();
+    expect(events).toHaveLength(0);
+
+    // unsent 滞留保留：bg_status 仍可补取，且不包含撤销后的提交。
+    expect(access.consumeUndelivered('w-turn')).toEqual(['undelivered before revoke']);
+  });
+
+  it('归属会话的工作不受单轮撤销影响', async () => {
+    const host = makeTurnAwareHost(() => 'turn-1');
+    const { events, deliver } = collectDeliveries();
+    const access = new BackgroundAccess({ source: 'shell', deliver });
+    access.attachAgent(host);
+
+    access.registerWork({ id: 'w-session', summary: 's', ownerTurnId: null });
+    host.revoke('turn-1');
+    expect(access.pendingWakeups().map(w => w.id)).toEqual(['w-session']);
+
+    access.submitNotice({ workId: 'w-session', text: 'still wakes' });
+    await flushNow();
+    expect(events).toHaveLength(1);
+    expect(events[0]!.ownerTurnIds).toEqual([null]);
+  });
+
+  it('事件携带与 workIds 对齐的 ownerTurnIds', async () => {
+    const host = makeTurnAwareHost(() => 'turn-1');
+    const { events, deliver } = collectDeliveries();
+    const access = new BackgroundAccess({ source: 'shell', deliver });
+    access.attachAgent(host);
+
+    access.registerWork({ id: 'w-turn', summary: 'a' });
+    access.registerWork({ id: 'w-session', summary: 'b', ownerTurnId: null });
+    access.submitNotice({ workId: 'w-turn', text: 'one' });
+    access.submitNotice({ workId: 'w-session', text: 'two' });
+    await flushNow();
+
+    expect(events).toHaveLength(1);
+    expect(events[0]!.workIds).toEqual(['w-turn', 'w-session']);
+    expect(events[0]!.ownerTurnIds).toEqual(['turn-1', null]);
+  });
+
+  it('dispose 摘除撤销订阅（不再处置后续撤销）', async () => {
+    const host = makeTurnAwareHost(() => 'turn-1');
+    const { deliver } = collectDeliveries();
+    const access = new BackgroundAccess({ source: 'shell', deliver });
+    access.attachAgent(host);
+    expect(host.listeners.size).toBe(1);
+
+    access.dispose();
+    expect(host.listeners.size).toBe(0);
+  });
+});

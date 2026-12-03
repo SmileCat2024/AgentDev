@@ -1410,7 +1410,7 @@ class ViewerWorker {
       || !input.sessionId)) {
       return { success: false, code: 'runtime_not_accepting_input', error: 'Command identity does not match the registered WorkThread head' };
     }
-    const queuedInput = this.enqueueQueuedInput(agentId, session, input.text, input.images, input.source, input.sourceRef, input.capabilityActivations, input.metadata, input.kind, input.sessionId, input.commandIdentity, input.kind === 'reminder' && input.retainOnInterrupt === true);
+    const queuedInput = this.enqueueQueuedInput(agentId, session, input.text, input.images, input.source, input.sourceRef, input.capabilityActivations, input.metadata, input.kind, input.sessionId, input.commandIdentity, input.kind === 'reminder' && input.retainOnInterrupt === true, input.kind === 'reminder' ? input.ownerTurnIds : undefined);
     if (!queuedInput) {
       // 持久接管失败 = 未接收：可重试失败，内存与磁盘均未入队。
       return {
@@ -1804,6 +1804,7 @@ class ViewerWorker {
     sessionId?: string,
     commandIdentity?: QueuedInput['commandIdentity'],
     retainOnInterrupt = false,
+    ownerTurnIds?: string[],
   ): QueuedInput | null {
     if (!session.queuedInputs) {
       (session as any).queuedInputs = [];
@@ -1820,6 +1821,16 @@ class ViewerWorker {
       ...(sourceRef ? { sourceRef } : {}),
       ...(commandIdentity ? { commandIdentity } : {}),
       ...(retainOnInterrupt ? { retainOnInterrupt: true } : {}),
+      // 提醒的工作归属轮次（ADR-0066）：仅提醒使用，宿主机在准入前据此拒绝
+      // 归属已撤销轮的提醒。
+      ...(kind === 'reminder'
+        ? (() => {
+            const ids = Array.isArray(ownerTurnIds)
+              ? ownerTurnIds.filter((id): id is string => typeof id === 'string')
+              : [];
+            return ids.length > 0 ? { ownerTurnIds: ids } : {};
+          })()
+        : {}),
       // 会话归属事实（ADR-0019 决策 8）：排队项随行，dequeue 消费端可见。
       ...(sessionId ? { sessionId } : {}),
       ...(Array.isArray(capabilityActivations) && capabilityActivations.length > 0 ? { capabilityActivations } : {}),

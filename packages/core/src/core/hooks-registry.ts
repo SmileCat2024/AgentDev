@@ -394,6 +394,108 @@ export class HooksRegistry {
   }
 
   /**
+   * 通知类钩子的不等待分发（ADR-0066 接手）。按顺序同步调用每个启用的钩子：
+   * 每个钩子的同步部分立即执行，返回的 promise 不被等待。调用方拿回控制权时，
+   * 全部钩子的同步部分已经跑完。同步抛错与异步拒绝都只记日志，不影响后续钩子。
+   */
+  fire(lifecycle: CoreLifecycle, context: DecisionContext): void {
+    const allHooks = this.hooks.get(lifecycle);
+
+    if (!allHooks || allHooks.length === 0) {
+      return;
+    }
+
+    // 入口快照：与 execute 一致，mid-dispatch 的 enable/disable 不影响本次分发。
+    const activeHooks = orderHooks(allHooks.filter(h => h.enabled));
+
+    for (const { feature, methodName, source, kind, role } of activeHooks) {
+      const invocationStartedAt = Date.now();
+      const settle = (returned: unknown): void => {
+        const decision = kind === 'guard'
+          ? normalizeDecision(returned as Parameters<typeof normalizeDecision>[0])
+          : undefined;
+        const subject = (context as { toolName?: unknown; call?: { name?: unknown } })?.toolName
+          ?? (context as { call?: { name?: unknown } })?.call?.name;
+        this.notifyInvocation({
+          featureName: feature.name,
+          methodName,
+          lifecycle,
+          kind,
+          role,
+          durationMs: Date.now() - invocationStartedAt,
+          ...(decision ? { decision } : {}),
+          ...(typeof subject === 'string' && subject ? { subject } : {}),
+        });
+      };
+      const fail = (error: unknown): void => {
+        const message = error instanceof Error ? error.message : String(error);
+        logger.error('Reverse hook execution failed', {
+          feature: feature.name,
+          lifecycle,
+          methodName,
+          message,
+        });
+        console.error(
+          `[HooksRegistry] 执行钩子 ${CoreLifecycle[lifecycle]}#${methodName} 时出错: ${message}`
+        );
+      };
+
+      try {
+        const method = (feature as any)[methodName];
+        if (typeof method !== 'function') {
+          console.warn(
+            `[HooksRegistry] 钩子方法 ${methodName} 在 Feature ${feature.name} 中不存在`
+          );
+          continue;
+        }
+
+        const returned = runWithLogScope({
+          feature: feature.name,
+          lifecycle,
+          hookMethod: methodName,
+          hookKind: kind,
+          sourceFile: source?.file,
+          sourceLine: source?.line,
+          namespace: 'agent.reverse-hook',
+          tags: [
+            'reverse-hook',
+            `feature:${feature.name}`,
+            `hook:${lifecycle}`,
+            `hook-method:${methodName}`,
+          ],
+        }, () => {
+          const startedAt = Date.now();
+          const featureContext = context && typeof context === 'object' && 'context' in context
+            ? { ...context, context: withMessageSource((context as any).context, feature.name) }
+            : context;
+          try {
+            return method.call(feature, featureContext);
+          } finally {
+            // feature 事件流（C 项）：hook.invoked 事件，context 由本 scope 提供
+            logger.info(`${feature.name}.${methodName} invoked (${lifecycle})`, {
+              event: 'hook.invoked',
+              durationMs: Date.now() - startedAt,
+            });
+          }
+        });
+
+        // 同步部分已完成；返回的 promise 不被等待，异步拒绝只记日志。
+        // notifyInvocation 在钩子落定时上报（同步返回立即上报，promise 随其落定）。
+        if (returned && typeof (returned as Promise<unknown>).then === 'function') {
+          void (returned as Promise<unknown>).then(
+            value => settle(value),
+            error => { fail(error); settle(undefined); },
+          );
+        } else {
+          settle(returned);
+        }
+      } catch (error) {
+        fail(error);
+      }
+    }
+  }
+
+  /**
    * 执行数据变换钩子（链式，返回变换后的数据）
    *
    * 每个钩子接收上下文（其中包含当前 result），返回新的 result 替换之。

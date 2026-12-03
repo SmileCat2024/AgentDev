@@ -47,6 +47,9 @@ export class ReActLoopRunner {
       agentId?: string;
       getRuntimeInputIdentity?: () => { threadId?: string; headGeneration?: number; runtimeInstanceId?: string; hostOwnedInput?: boolean };
       getExecutionTurnId?: () => string | null;
+      /** 撤销本轮继续权（ADR-0066）：Feature 在 StepFinish 等位置经 facade 触达本体。 */
+      revokeExecutionTurn?: (turnId: string, cause?: string | null) => unknown;
+      isExecutionTurnRevoked?: (turnId: string) => boolean;
       _currentStep: number;
       _agentId?: string;
       _parentPool?: any;

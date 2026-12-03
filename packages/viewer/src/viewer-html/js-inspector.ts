@@ -13,6 +13,8 @@ export const VIEWER_JS_INSPECTOR = `    function shortenSourcePath(value) {
       'AgentDestroy',
       'CallStart',
       'CallFinish',
+      'TurnInterrupted',
+      'TurnSettled',
       'StepStart',
       'StepFinish',
       'ToolUse',

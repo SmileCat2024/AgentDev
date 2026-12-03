@@ -596,6 +596,11 @@ export interface AgentConfig {
     /** Feature 特定配置 */
     [key: string]: unknown;
   };
+  /**
+   * 整轮收口钩子的等待预算（毫秒，ADR-0066）。正有限数才生效，
+   * 否则取 TURN_SETTLED_HOOK_BUDGET_DEFAULT_MS。
+   */
+  turnSettledHookBudgetMs?: number;
 }
 
 // 上下文中间件 - 用于处理消息数组
@@ -861,6 +866,11 @@ export interface QueuedInput {
   capabilityActivations?: string[];
   /** 随消息流动的自由元数据（user-turn 的 metadata 原样入队；框架只透传不解释） */
   metadata?: Record<string, unknown>;
+  /**
+   * 仅提醒使用：列出产生这条提醒的工作所归属的轮次。任一轮的继续权已被
+   * 撤销时宿主在准入前拒绝它（ADR-0066）。
+   */
+  ownerTurnIds?: string[];
 }
 
 /**
@@ -900,6 +910,11 @@ export interface UserTurnInput {
    * dispatchTurnMetadata 派发 feature.onTurnMetadata。
    */
   metadata?: Record<string, unknown>;
+  /**
+   * 仅提醒使用：列出产生这条提醒的工作所归属的轮次。任一轮的继续权已被
+   * 撤销时宿主在准入前拒绝它（ADR-0066）。
+   */
+  ownerTurnIds?: string[];
 }
 
 export type UserTurnSubmissionResult =
@@ -1397,6 +1412,8 @@ import type {
   StepFinishDecisionContext,
   ToolFinishedDecisionContext,
   ToolResultTransformContext,
+  TurnInterruptedContext,
+  TurnSettledContext,
   ExecutionStatus,
   ExecutionReason,
   ExecutionError,
@@ -1418,6 +1435,8 @@ export type {
   StepFinishDecisionContext,
   ToolFinishedDecisionContext,
   ToolResultTransformContext,
+  TurnInterruptedContext,
+  TurnSettledContext,
   ExecutionStatus,
   ExecutionReason,
   ExecutionError,
@@ -1443,7 +1462,9 @@ export type DecisionContext =
   | ToolResult
   | StepFinishDecisionContext
   | ToolFinishedDecisionContext
-  | ToolResultTransformContext;
+  | ToolResultTransformContext
+  | TurnInterruptedContext
+  | TurnSettledContext;
 
 // ========== UDS 通信类型 ==========
 

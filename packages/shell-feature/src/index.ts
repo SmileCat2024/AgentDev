@@ -22,6 +22,7 @@ import type {
   CallStartContext,
   HookDeclarations,
   StepFinishDecisionContext,
+  TurnSettledContext,
   DecisionResult,
   PendingWorkHost,
 } from '@agentdevjs/core';
@@ -60,6 +61,12 @@ export interface ShellFeatureConfig {
   scopedWakeup?: { getWorkScope: () => string | undefined; deliver: WakeupDeliver };
   /** 自然收尾前要求处理当前执行范围内运行中的后台 Shell 任务。默认关闭。 */
   requireBackgroundDisposition?: boolean;
+  /**
+   * 后台任务归属本轮并随撤销处置（ADR-0066）。开启后：后台任务归属启动它的那一轮；
+   * 该轮继续权被撤销时任务不再唤醒 agent（已排队通知丢弃、在途提醒在准入前被拒绝），
+   * 轮次收口时终止这些进程。默认关闭：任务归属会话、跨轮存活并照常提醒，行为与现状一致。
+   */
+  bindBackgroundTasksToTurn?: boolean;
   /**
    * 建表会话归属（ADR-0019 决策 8）：宿主多会话拓扑下由装配方声明，
    * 随任务登记盖戳、随通知投递。缺省不携带，行为与现状一致。
@@ -104,6 +111,7 @@ export class ShellFeature implements AgentFeature {
     endTurnOnStandby: { lifecycle: CoreLifecycle.StepFinish, kind: 'guard' as const, role: 'advisor' as const },
     requireBackgroundDispositionOnFinish: { lifecycle: CoreLifecycle.StepFinish, kind: 'guard' as const, role: 'advisor' as const },
     registerPendingWorkOnCallStart: { lifecycle: CoreLifecycle.CallStart, kind: 'observe' as const },
+    settleOwnedBackgroundTasks: { lifecycle: CoreLifecycle.TurnSettled, kind: 'observe' as const },
   };
 
   private bashDescription?: string;
@@ -116,6 +124,7 @@ export class ShellFeature implements AgentFeature {
   private readonly bgObserver?: BgObserver;
   private readonly scopedWakeup?: ShellFeatureConfig['scopedWakeup'];
   private readonly requireBackgroundDisposition: boolean;
+  private readonly bindBackgroundTasksToTurn: boolean;
   private backgroundDispositionPrompts = 0;
   private readonly sessionId?: string;
   /** 后台任务登记表（首次 getAsyncTools 时按 agentId::workdir 惰性创建/收养）。 */
@@ -130,6 +139,7 @@ export class ShellFeature implements AgentFeature {
     this.bgObserver = typeof config.bgObserver === 'function' ? config.bgObserver : undefined;
     this.scopedWakeup = config.scopedWakeup;
     this.requireBackgroundDisposition = config.requireBackgroundDisposition === true;
+    this.bindBackgroundTasksToTurn = config.bindBackgroundTasksToTurn === true;
     this.sessionId = typeof config.sessionId === 'string' && config.sessionId ? config.sessionId : undefined;
   }
 
@@ -214,6 +224,18 @@ export class ShellFeature implements AgentFeature {
       throw new Error('[shell] 后台接入要求宿主提供 registerPendingWorkProvider');
     }
     this._access.attachAgent(agent);
+  }
+
+  /** 整轮收口（ADR-0066）：本轮继续权被撤销时，终止归属本轮的后台任务。 */
+  async settleOwnedBackgroundTasks(ctx: TurnSettledContext): Promise<void> {
+    if (!this.bindBackgroundTasksToTurn || !ctx.revoked || !this._registry) return;
+    const owned = this._registry.runningTasksOwnedByTurn(ctx.turnId);
+    if (!owned.length) return;
+    for (const task of owned) this._registry.kill(task.id, { graceful: true });
+    // kill 只发送终止信号并置逻辑终态，进程是否已退出在此不确认。
+    logger.warn('本轮继续权已撤销，已向归属本轮的后台任务发送终止信号（进程退出未在此确认）', {
+      turnId: ctx.turnId, cause: ctx.cause, taskIds: owned.map(task => task.id),
+    });
   }
 
   /**
@@ -333,6 +355,7 @@ export class ShellFeature implements AgentFeature {
         ...(scoped ? { getWorkScope: scoped.getWorkScope } : {}),
         deliver: event => scoped && event.workScope ? scoped.deliver(event) : deliver(event),
         aggregationWindowMs: BG_AGGREGATION_WINDOW_MS,
+        defaultOwner: this.bindBackgroundTasksToTurn ? 'turn' : 'session',
         onWorkRelease: () => registry.trimDone(),
       });
     }

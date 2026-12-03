@@ -629,6 +629,46 @@ describe('ViewerWorker user-turn contract', () => {
     expect(writes).toHaveLength(0);
   });
 
+  it('keeps ownerTurnIds on a reminder through submit and dequeue (ADR-0066)', async () => {
+    const { worker, session, agentId } = createWorker();
+    session.callActive = true;
+    const submitted = worker.submitUserTurn(agentId, {
+      text: '[后台任务 bg-1 已完成]',
+      kind: 'reminder',
+      source: 'shell',
+      sourceRef: 'bg-1',
+      ownerTurnIds: ['turn-1', 'turn-2'],
+    });
+    expect(submitted.success).toBe(true);
+    expect(session.queuedInputs[0]!.ownerTurnIds).toEqual(['turn-1', 'turn-2']);
+
+    const req = new EventEmitter() as any;
+    req.setEncoding = () => {};
+    const chunks: string[] = [];
+    const done = Promise.resolve().then(() => {
+      (worker as any).handleDequeueInput(req, {
+        writeHead() {},
+        end(payload: string) { chunks.push(String(payload)); },
+      } as any, agentId);
+      req.emit('end');
+    });
+    await done;
+    await new Promise((r) => setTimeout(r, 0));
+
+    const result = JSON.parse(chunks[chunks.length - 1]);
+    expect(result.input.kind).toBe('reminder');
+    expect(result.input.ownerTurnIds).toEqual(['turn-1', 'turn-2']);
+  });
+
+  it('omits ownerTurnIds for user turns even when the field is supplied', () => {
+    const { worker, session, agentId } = createWorker();
+    worker.submitUserTurn(agentId, {
+      text: 'hello',
+      ownerTurnIds: ['turn-1'],
+    });
+    expect(session.queuedInputs[0]!.ownerTurnIds).toBeUndefined();
+  });
+
   it('dequeue returns the reminder kind and source for in-call injection', async () => {
     const { worker, session, agentId } = createWorker();
     session.callActive = true;

@@ -35,6 +35,8 @@ import type {
   ToolFinishedDecisionContext,
   StepFinishDecisionContext,
   ToolResultTransformContext,
+  TurnInterruptedContext,
+  TurnSettledContext,
 } from './lifecycle.js';
 import type { AgentFeature } from './feature.js';
 import type { ToolExecResult } from './context.js';
@@ -306,6 +308,10 @@ export type StepStartHook = HookMethod<StepStartContext, void | Promise<void>>;
 export type StepFinishHook = HookMethod<StepFinishDecisionContext, DecisionResult | Promise<DecisionResult>>;
 export type ToolUseHook = HookMethod<ToolContext, DecisionResult | Promise<DecisionResult>>;
 export type ToolFinishedHook = HookMethod<ToolFinishedDecisionContext, void | Promise<void>>;
+/** 整轮接手（ADR-0066）：只保证同步部分先于中止信号完成；返回的 promise 不被等待。 */
+export type TurnInterruptedHook = HookMethod<TurnInterruptedContext, void | Promise<void>>;
+/** 整轮收口（ADR-0066）：在预算内被等待；每轮至多一次。 */
+export type TurnSettledHook = HookMethod<TurnSettledContext, void | Promise<void>>;
 export type ToolResultTransformHook = HookMethod<
   ToolResultTransformContext,
   ToolExecResult | undefined | Promise<ToolExecResult | undefined>

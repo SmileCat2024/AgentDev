@@ -38,6 +38,7 @@
 
 import { randomUUID } from 'node:crypto';
 import type { PendingWakeup } from './lifecycle.js';
+import type { TurnRevocation } from './turn-authority.js';
 
 /**
  * 一次唤醒通知投递事件。
@@ -61,6 +62,8 @@ export interface WakeupDeliveryEvent {
   sessionId?: string | null;
   /** 宿主在工作登记时捕获的不透明作用域；不同作用域不合批。 */
   workScope?: string;
+  /** 与 workIds 对齐的归属轮次；null 表示归属会话。宿主据此在准入前拒绝提醒。 */
+  ownerTurnIds: Array<string | null>;
 }
 
 /**
@@ -78,6 +81,10 @@ export type WakeupDeliver = (event: WakeupDeliveryEvent) => void | Promise<void>
  */
 export interface PendingWorkHost {
   registerPendingWorkProvider(source: string, provider: () => PendingWakeup[]): () => void;
+  /** 当前持有继续权的轮次；无活动轮返回 null。接入实例在登记工作时读取。 */
+  getExecutionTurnId?(): string | null;
+  /** 订阅轮次继续权撤销；返回 identity-safe 注销器。 */
+  onExecutionTurnRevoked?(listener: (revocation: TurnRevocation) => void): () => void;
 }
 
 export interface BackgroundWorkSpec {
@@ -90,6 +97,8 @@ export interface BackgroundWorkSpec {
    * （含 null）以登记方为准——多会话共享底层资源时归属不得被改写。
    */
   sessionId?: string | null;
+  /** 归属轮次（ADR-0066 决策 4）。缺省按接入实例的默认归属在登记时捕获；显式 null 表示归属会话，不随单轮撤销处理。 */
+  ownerTurnId?: string | null;
 }
 
 export interface BackgroundWorkHandle {
@@ -98,6 +107,8 @@ export interface BackgroundWorkHandle {
   readonly sessionId: string | null;
   /** 工作登记时捕获的宿主作用域（不随接收轮次改变）。 */
   readonly workScope?: string;
+  /** 登记时捕获的归属轮次；null 表示归属会话。 */
+  readonly ownerTurnId: string | null;
   /** 释放登记：不再申报 pending-work。业务资源与观察器由领域自行释放。 */
   release(): void;
 }
@@ -136,6 +147,8 @@ export interface BackgroundAccessOptions {
   onWorkRelease?: (workId: string) => void;
   /** 在登记时读取一次；后续轮次或接收方变更不改变该工作归属。 */
   getWorkScope?: () => string | undefined;
+  /** 工作归属缺省（ADR-0066）：'turn' 归属登记时的当前轮（框架默认）；'session' 归属会话。 */
+  defaultOwner?: 'turn' | 'session';
 }
 
 interface WorkRecord {
@@ -143,6 +156,10 @@ interface WorkRecord {
   summary: string;
   sessionId: string | null;
   workScope?: string;
+  /** 登记时捕获的归属轮次；null = 归属会话。 */
+  ownerTurnId: string | null;
+  /** 归属轮次的继续权已被撤销：不再唤醒，剩余通知丢弃。 */
+  revokedOwner: boolean;
   released: boolean;
   /** 已提交终态通知：全部未送达事实交付/补取后释放（不提前判真完成）。 */
   finished: boolean;
@@ -166,6 +183,7 @@ export class BackgroundAccess {
   private readonly _aggregationWindowMs: number;
   private readonly _onWorkRelease: ((workId: string) => void) | null;
   private readonly _getWorkScope?: () => string | undefined;
+  private readonly _defaultOwner: 'turn' | 'session';
   private readonly _works = new Map<string, WorkRecord>();
   private readonly _notices: NoticeRecord[] = [];
   private _flushTimer: ReturnType<typeof setTimeout> | null = null;
@@ -176,6 +194,10 @@ export class BackgroundAccess {
   private readonly _regKey: string;
   /** attachAgent 捕获的注销器（dispose / 重挂时真正移除 provider）。 */
   private _providerDisposer: (() => void) | null = null;
+  /** attachAgent 捕获的宿主（登记工作与撤销订阅的事实源）。 */
+  private _host: PendingWorkHost | null = null;
+  /** attachAgent 捕获的撤销订阅注销器（dispose / 重挂时真正摘除）。 */
+  private _revocationDisposer: (() => void) | null = null;
 
   constructor(opts: BackgroundAccessOptions) {
     if (typeof opts.deliver !== 'function') {
@@ -193,6 +215,7 @@ export class BackgroundAccess {
         : 0;
     this._onWorkRelease = typeof opts.onWorkRelease === 'function' ? opts.onWorkRelease : null;
     this._getWorkScope = opts.getWorkScope;
+    this._defaultOwner = opts.defaultOwner === 'session' ? 'session' : 'turn';
     this._regKey = `${opts.source}#bg-access-${++instanceSeq}`;
   }
 
@@ -211,6 +234,10 @@ export class BackgroundAccess {
       );
     }
     const workScope = this._getWorkScope?.();
+    // 归属轮次（ADR-0066 决策 4）：缺省按接入实例的默认归属在登记时捕获。
+    const ownerTurnId = spec.ownerTurnId === undefined
+      ? (this._defaultOwner === 'turn' ? this._host?.getExecutionTurnId?.() ?? null : null)
+      : spec.ownerTurnId;
     const record: WorkRecord = {
       id: spec.id,
       ...(workScope ? { workScope } : {}),
@@ -218,6 +245,8 @@ export class BackgroundAccess {
       sessionId: spec.sessionId === undefined
         ? this._declaredSessionId
         : (spec.sessionId || null),
+      ownerTurnId: ownerTurnId || null,
+      revokedOwner: false,
       released: false,
       finished: false,
     };
@@ -226,6 +255,7 @@ export class BackgroundAccess {
       id: record.id,
       sessionId: record.sessionId,
       ...(workScope ? { workScope } : {}),
+      ownerTurnId: record.ownerTurnId,
       release: () => {
         this._releaseWork(record);
       },
@@ -281,6 +311,8 @@ export class BackgroundAccess {
         '通知必须挂靠登记工作，否则没有 pending 事实与接收者归属',
       );
     }
+    // 归属轮次的继续权已撤销（ADR-0066）：不再唤醒，通知直接丢弃，不入队。
+    if (work.revokedOwner) return;
     if (spec.terminal) {
       if (work.finished) return; // 终态幂等：同工作只认第一次终态通知
       work.finished = true;
@@ -303,6 +335,25 @@ export class BackgroundAccess {
       state: 'queued',
     });
     this._scheduleFlush();
+  }
+
+  /**
+   * 撤销归属某轮的全部工作（ADR-0066 决策 4）：标记不可唤醒、丢弃它处于
+   * queued 的通知，然后释放登记。已 inflight 的通知撤不回，由宿主准入门禁
+   * 处理；unsent 的滞留通知保留，bg_status 仍可补取。
+   */
+  releaseWorksOwnedByTurn(turnId: string): void {
+    for (const work of this._works.values()) {
+      if (work.ownerTurnId !== turnId || work.released) continue;
+      work.revokedOwner = true;
+      for (let i = this._notices.length - 1; i >= 0; i--) {
+        const n = this._notices[i]!;
+        if (n.workId === work.id && n.state === 'queued') {
+          this._notices.splice(i, 1);
+        }
+      }
+      this._releaseWork(work);
+    }
   }
 
   /**
@@ -377,14 +428,20 @@ export class BackgroundAccess {
     for (const { notices: group, sessionId, workScope } of groups.values()) {
       const text = group.map((n) => n.text).join('\n\n---\n\n');
       // 事件身份按序去重：聚合不丢任何工作引用，也不重复携带。
+      // 归属轮次与 workIds 同循环收集，两者按序对齐（ADR-0066）。
       const workIds: string[] = [];
+      const ownerTurnIds: Array<string | null> = [];
       for (const n of group) {
-        if (!workIds.includes(n.workId)) workIds.push(n.workId);
+        if (!workIds.includes(n.workId)) {
+          workIds.push(n.workId);
+          ownerTurnIds.push(this._works.get(n.workId)?.ownerTurnId ?? null);
+        }
       }
       const event: WakeupDeliveryEvent = {
         eventId: `${this._source}-evt-${randomUUID()}`,
         text,
         workIds,
+        ownerTurnIds,
         sessionId: sessionId || undefined,
         ...(workScope ? { workScope } : {}),
       };
@@ -451,11 +508,26 @@ export class BackgroundAccess {
       throw new Error('[background-access] 实例已销毁，不能再挂接 agent（请创建新实例）');
     }
     this._detachProvider();
+    this._host = agent;
     this._providerDisposer = agent.registerPendingWorkProvider(this._regKey, () => this.pendingWakeups());
+    // 宿主提供撤销订阅时登记：归属轮次的继续权被撤销时，本实例的工作随之处置。
+    if (typeof agent.onExecutionTurnRevoked === 'function') {
+      this._revocationDisposer = agent.onExecutionTurnRevoked(revocation => {
+        this.releaseWorksOwnedByTurn(revocation.turnId);
+      });
+    }
   }
 
-  /** 摘除当前 agent 申报注册（幂等）。 */
+  /** 摘除当前 agent 申报注册与撤销订阅（幂等）。 */
   private _detachProvider(): void {
+    if (this._revocationDisposer) {
+      const revokeDisposer = this._revocationDisposer;
+      this._revocationDisposer = null;
+      try {
+        revokeDisposer();
+      } catch { /* 注销失败不影响事实保留 */ }
+    }
+    this._host = null;
     if (!this._providerDisposer) return;
     const disposer = this._providerDisposer;
     this._providerDisposer = null;

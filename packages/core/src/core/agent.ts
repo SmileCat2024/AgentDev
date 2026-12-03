@@ -59,9 +59,17 @@ import type {
   SubAgentUpdateContext,
   SubAgentDestroyContext,
   SubAgentInterruptContext,
+  TurnInterruptedContext,
+  TurnSettledContext,
   CallOutcome,
   PendingWakeup,
 } from './lifecycle.js';
+import {
+  TurnAuthority,
+  TURN_SETTLED_HOOK_BUDGET_DEFAULT_MS,
+  type TurnAuthorityView,
+  type TurnRevocation,
+} from './turn-authority.js';
 import { TemplateComposer } from '../template/composer.js';
 import { DataSourceRegistry } from '../template/data-source.js';
 import { TemplateLoader } from '../template/loader.js';
@@ -71,6 +79,7 @@ import { existsSync, realpathSync } from 'fs';
 import { dirname, join, relative, sep } from 'path';
 import { serveResourceFetch, type ResourceFetchResult } from './agent/resource-serve.js';
 import { fileURLToPath } from 'url';
+import { randomUUID } from 'node:crypto';
 
 // 导入重构后的模块
 import { HookErrorHandling, executeHook } from './agent/hooks-executor.js';
@@ -220,6 +229,16 @@ class AgentBase {
   // 最近一次 interrupt() 申报的原因标识（per-call 瞬态）：call 开始时清空，
   // outcome 落定时经 CallOutcome.interruptedBy 透传给观察者
   private _interruptCause: string | null = null;
+
+  // ========== 整轮继续权（ADR-0066）==========
+  private _turnAuthority: TurnAuthority | null = null;
+  /** 由宿主经 beginExecutionTurn 开启的轮为 true；无宿主时一次调用自发的轮为 false。 */
+  private _turnExplicit = false;
+  /** 进程内撤销记忆：唤醒门禁要识别迟到的提醒，所以收口后仍保留。条目很小，不设上限。 */
+  private readonly _revokedTurns = new Map<string, TurnRevocation>();
+  private readonly _turnRevokedListeners = new Set<(revocation: TurnRevocation) => void>();
+  private readonly _turnSettledHookBudgetMs: number;
+
   private _lastCallOutcome: CallOutcome | null = null;
   private readonly executionStatus = new ExecutionStatus(
     () => this.debugHub?.publishExecutionStatus(this.agentId),
@@ -235,11 +254,99 @@ class AgentBase {
 
   /** A host that runs multiple segments must publish the enclosing turn's lifecycle. */
   beginExecutionTurn(turnId: string): void {
+    // 同一轮在获准前已被撤销（段前停止）：保留已撤销的继续权，不被新权覆盖。
+    if (!(this._turnAuthority?.turnId === turnId && this._turnAuthority.revoked)) {
+      this._turnAuthority = new TurnAuthority(turnId);
+    }
+    this._turnExplicit = true;
     this.executionStatus.beginTurn(turnId);
   }
 
-  finishExecutionTurn(turnId: string, outcome: CallOutcome): void {
+  /**
+   * 整轮收口（ADR-0066）：先发布整轮终态，再在预算内等待收口钩子。
+   * 只有本轮持有继续权时才触发收口，每轮至多一次；从未开启的轮无事务可收。
+   */
+  async finishExecutionTurn(turnId: string, outcome: CallOutcome): Promise<void> {
+    const authority = this._turnAuthority?.turnId === turnId ? this._turnAuthority : null;
+    if (authority) {
+      this._turnAuthority = null;
+      this._turnExplicit = false;
+    }
     this.executionStatus.finishTurn(turnId, outcome);
+    if (authority) await this._settleTurn(authority, outcome);
+  }
+
+  /** 当前持有继续权的轮次；无活动轮返回 null。后台接入在登记工作时读取。 */
+  getExecutionTurnId(): string | null { return this._turnAuthority?.turnId ?? null; }
+
+  getExecutionTurnAuthority(): TurnAuthorityView | null { return this._turnAuthority; }
+
+  /** 该轮是否曾被撤销。收口后仍为 true，用于拒绝迟到的提醒。 */
+  isExecutionTurnRevoked(turnId: string): boolean { return this._revokedTurns.has(turnId); }
+
+  /** 订阅轮次继续权撤销；返回 identity-safe 注销器。监听器在接手钩子之前同步运行。 */
+  onExecutionTurnRevoked(listener: (revocation: TurnRevocation) => void): () => void {
+    this._turnRevokedListeners.add(listener);
+    return () => this._turnRevokedListeners.delete(listener);
+  }
+
+  /**
+   * 撤销一轮的继续权（ADR-0066）。幂等：每轮只有首次调用生效。
+   * 顺序固定：翻转 → 通知宿主内监听器 → 推送接手钩子（只跑同步部分，不等待）→ 升起中止信号。
+   * 整轮尚未开启（段前）时先建权再撤销，使接手在段前与段间同样可见。
+   * 返回撤销记录；另一轮持有继续权或本轮已撤销时返回 null。
+   */
+  revokeExecutionTurn(turnId: string, cause?: string | null): TurnRevocation | null {
+    if (this._turnAuthority && this._turnAuthority.turnId !== turnId) return null;
+    const authority = this._turnAuthority ?? new TurnAuthority(turnId);
+    this._turnAuthority = authority;
+    const callActive = this.isRunning() && !!this._abortController && !this._abortController.signal.aborted;
+    const revocation = authority.revoke(
+      typeof cause === 'string' && cause.trim() ? cause.trim() : null, callActive);
+    if (!revocation) {
+      // 已撤销：不重复通知，但仍确保在途执行段停下。
+      if (callActive) this._abortController!.abort(new Error('Interrupted by user'));
+      return null;
+    }
+    this._revokedTurns.set(turnId, revocation);
+    if (revocation.cause) this._interruptCause = revocation.cause;
+    this.logger.info('Execution turn revoked', { turnId, cause: revocation.cause ?? undefined, callActive });
+    const context: TurnInterruptedContext = {
+      turnId, runtimeInstanceId: this.readExecutionStatus().runtimeInstanceId,
+      cause: revocation.cause, revokedAt: revocation.revokedAt, callActive, agent: this,
+    };
+    for (const listener of this._turnRevokedListeners) {
+      try { listener(revocation); }
+      catch (error) { this.logger.error('Turn revocation listener failed', { turnId, error: String(error) }); }
+    }
+    this.hooksRegistry.fire(CoreLifecycle.TurnInterrupted, context);
+    if (callActive) this._abortController!.abort(new Error('Interrupted by user'));
+    return revocation;
+  }
+
+  /** 收口：在预算内等待收口钩子；超预算记日志后结束，不阻塞调用方。 */
+  private async _settleTurn(authority: TurnAuthority, outcome: CallOutcome): Promise<void> {
+    const context: TurnSettledContext = {
+      turnId: authority.turnId, runtimeInstanceId: this.readExecutionStatus().runtimeInstanceId,
+      outcome, revoked: authority.revoked, cause: authority.revocation?.cause ?? null, agent: this,
+    };
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        this.hooksRegistry.executeVoid(CoreLifecycle.TurnSettled, context),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(
+            `TurnSettled hooks exceeded budget (${this._turnSettledHookBudgetMs}ms)`)), this._turnSettledHookBudgetMs);
+          timer.unref?.();
+        }),
+      ]);
+    } catch (error) {
+      this.logger.error('TurnSettled hooks did not finish within budget', {
+        turnId: authority.turnId, error: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   // Step 级自动保存配置
@@ -284,6 +391,10 @@ class AgentBase {
     this.llm = config.llm;
     this._modelResolver = config.modelResolver ?? null;
     this.maxTurns = config.maxTurns ?? 10;
+    this._turnSettledHookBudgetMs = typeof config.turnSettledHookBudgetMs === 'number'
+      && Number.isFinite(config.turnSettledHookBudgetMs) && config.turnSettledHookBudgetMs > 0
+      ? config.turnSettledHookBudgetMs
+      : TURN_SETTLED_HOOK_BUDGET_DEFAULT_MS;
     this.systemMessage = config.systemMessage;
     this.templateLoader = new TemplateLoader();
     this.tools = new ToolRegistry();
@@ -545,6 +656,12 @@ class AgentBase {
     const callStartTime = Date.now();
     const callId = Date.now();
 
+    // 无宿主托管时一次框架调用就是一轮：尚无继续权则在本调用上自发一张。
+    if (!this._turnAuthority) {
+      this._turnAuthority = new TurnAuthority(randomUUID());
+      this._turnExplicit = false;
+    }
+
     // 创建 AbortController 用于本次 call 的中断控制
     this._abortController = new AbortController();
 
@@ -720,6 +837,11 @@ class AgentBase {
       // cancelled / continuation 等更强或并行的终态不被覆盖。
       // 陷阱 1：completed 必须同步置 false，否则 createCallOutcome 的
       // status 三元以 result.completed 为第一优先级，会短路回 completed。
+      // 口径一致（ADR-0066）：本轮继续权已撤销时，段不得回报完成。
+      if (this._turnAuthority?.revoked && result.finishReason === 'completed') {
+        result.finishReason = 'cancelled';
+        result.completed = false;
+      }
       const pendingWakeups = this.collectPendingWakeups();
       if (result.finishReason === 'completed' && pendingWakeups.length > 0) {
         result.finishReason = 'suspended';
@@ -884,6 +1006,18 @@ class AgentBase {
         throw error;
 
       } finally {
+         // 自发的轮随调用结束收口。失败路径的 segmentOutcome 已在 catch 内赋值。
+         if (!this._turnExplicit) {
+           const authority = this._turnAuthority;
+           this._turnAuthority = null;
+           if (authority) {
+             void this._settleTurn(authority, segmentOutcome ?? {
+               status: 'failed', reason: 'error', response: '', steps: this._currentStep + 1,
+               startedAt: callStartTime, finishedAt: Date.now(),
+               error: { category: 'exception', message: 'call ended without an outcome' },
+             });
+           }
+         }
          this._callStartTimes.delete(callId);
          this._currentCallInput = undefined;
          this._currentStep = 0;
@@ -1170,13 +1304,11 @@ class AgentBase {
    *   未申报原因，同时清空上一笔残留申报（后到的打断声明覆盖先到）。
    */
   interrupt(cause?: string): boolean {
-    if (this.isRunning() && this._abortController && !this._abortController.signal.aborted) {
-      this._interruptCause = typeof cause === 'string' && cause.trim() ? cause.trim() : null;
-      this._abortController.abort(new Error('Interrupted by user'));
-      this.logger.info('Interrupt triggered', { callIndex: this._callIndex, interruptedBy: this._interruptCause ?? undefined });
-      return true;
-    }
-    return false;
+    const authority = this._turnAuthority;
+    if (!authority) return false;
+    const callActive = this.isRunning() && !!this._abortController && !this._abortController.signal.aborted;
+    this.revokeExecutionTurn(authority.turnId, cause ?? null);
+    return callActive;
   }
 
   /**
@@ -2798,6 +2930,9 @@ class AgentBase {
         agentId: this.agentId,
         getRuntimeInputIdentity: () => this.getRuntimeInputIdentity(),
         getExecutionTurnId: () => this.readExecutionStatus().turnId,
+        // ADR-0066：hook ctx 的 agent 是 facade，StepFinish 等位置的撤销须触达本体。
+        revokeExecutionTurn: (turnId: string, cause?: string | null) => this.revokeExecutionTurn(turnId, cause),
+        isExecutionTurnRevoked: (turnId: string) => this.isExecutionTurnRevoked(turnId),
         _currentStep: this._currentStep,
         _agentId: this._agentId,
         _parentPool: this._parentPool,

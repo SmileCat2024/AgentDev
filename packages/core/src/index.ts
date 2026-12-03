@@ -401,6 +401,8 @@ export type {
   ToolUseHook,
   ToolFinishedHook,
   ToolResultTransformHook,
+  TurnInterruptedHook,
+  TurnSettledHook,
 } from './core/hook-declarations.js';
 export type {
   PreCallStartContext,
@@ -411,7 +413,11 @@ export type {
   StepFinishDecisionContext,
   ToolFinishedDecisionContext,
   ToolResultTransformContext,
+  TurnInterruptedContext,
+  TurnSettledContext,
 } from './core/lifecycle.js';
+export { TurnAuthority, TURN_SETTLED_HOOK_BUDGET_DEFAULT_MS } from './core/turn-authority.js';
+export type { TurnAuthorityView, TurnRevocation } from './core/turn-authority.js';
 export type {
   CallFinishReason,
   ExecutionStatus,

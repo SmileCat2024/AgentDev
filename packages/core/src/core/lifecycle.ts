@@ -48,6 +48,13 @@ export enum CoreLifecycle {
   /** Call 结束 */
   CallFinish = 'CallFinish',
 
+  // ========== 整轮级（ADR-0066）==========
+  /** 整轮接手：本轮继续权被撤销、执行端接手那一刻；每轮至多一次 */
+  TurnInterrupted = 'TurnInterrupted',
+
+  /** 整轮收口：整轮完全退卷后；每轮至多一次 */
+  TurnSettled = 'TurnSettled',
+
   // ========== Step 级 ==========
   /** Step 开始 */
   StepStart = 'StepStart',
@@ -285,6 +292,32 @@ export interface CallFinishContext {
   finishReason: CallFinishReason;
   /** 完整的结构化终态 */
   outcome: CallOutcome;
+}
+
+// ========== 整轮级别（ADR-0066）==========
+
+/** 整轮接手上下文（ADR-0066）：只保证同步部分先于中止信号完成；返回的 promise 不被等待。 */
+export interface TurnInterruptedContext {
+  turnId: string;
+  runtimeInstanceId: string;
+  /** 首次撤销申报的原因；未申报为 null。框架不解释。 */
+  cause: string | null;
+  revokedAt: number;
+  /** 撤销时是否有执行段正在运行。 */
+  callActive: boolean;
+  agent: Agent;
+}
+
+/** 整轮收口上下文（ADR-0066）：在预算内被等待；每轮至多一次。 */
+export interface TurnSettledContext {
+  turnId: string;
+  runtimeInstanceId: string;
+  outcome: CallOutcome;
+  /** 本轮继续权是否被撤销过。 */
+  revoked: boolean;
+  /** 撤销原因；未撤销或未申报为 null。 */
+  cause: string | null;
+  agent: Agent;
 }
 
 // ========== Step 级别 ==========

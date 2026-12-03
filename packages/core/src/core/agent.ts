@@ -705,7 +705,10 @@ class AgentBase {
       this.ensureExecutorsInitialized();
 
       // ========== ReAct 循环 ==========
-      const result = await this.reactRunner!.run(input, context, { isFirstCall, callIndex: this._callIndex, signal: this._abortController?.signal });
+      const result = await this.reactRunner!.run(input, context, {
+        isFirstCall, callIndex: this._callIndex, signal: this._abortController?.signal,
+        consumeQueuedInputs: options?.consumeQueuedInputs,
+      });
       reactResult = result;
 
       // 保存上下文

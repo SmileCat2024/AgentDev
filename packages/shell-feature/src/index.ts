@@ -31,6 +31,7 @@ import { createPowerShellTool, findPowerShellPath } from './powershell.js';
 import { createSafeTrashDeleteTool, createSafeTrashListTool, createSafeTrashRestoreTool } from './tools-trash.js';
 import { BgRegistry, BG_AGGREGATION_WINDOW_MS, FOREGROUND_BUDGET_DEFAULT_MS, createViewerUserTurnDeliver } from './bg-core.js';
 import type { BgObserver, BgTask } from './bg-core.js';
+import type { WakeupDeliver } from '@agentdevjs/core';
 import {
   BASH_BG_INLINE_DESCRIPTION,
   createBashBgTool,
@@ -50,6 +51,8 @@ export interface ShellFeatureConfig {
   resourceRoot?: string;
   /** 宿主集成观察者：任务登记/输出（节流）/汇报/就绪/终态/调速时回调。 */
   bgObserver?: BgObserver;
+  /** 宿主可在登记时捕获工作作用域，并为带作用域的唤醒提供专属投递器。 */
+  scopedWakeup?: { getWorkScope: () => string | undefined; deliver: WakeupDeliver };
   /**
    * 建表会话归属（ADR-0019 决策 8）：宿主多会话拓扑下由装配方声明，
    * 随任务登记盖戳、随通知投递。缺省不携带，行为与现状一致。
@@ -103,6 +106,7 @@ export class ShellFeature implements AgentFeature {
   private readonly workdir: string;
   private readonly resourceRoot: string;
   private readonly bgObserver?: BgObserver;
+  private readonly scopedWakeup?: ShellFeatureConfig['scopedWakeup'];
   private readonly sessionId?: string;
   /** 后台任务登记表（首次 getAsyncTools 时按 agentId::workdir 惰性创建/收养）。 */
   private _registry: BgRegistry | null = null;
@@ -114,6 +118,7 @@ export class ShellFeature implements AgentFeature {
     this.workdir = config.workdir || this.workspaceDir;
     this.resourceRoot = config.resourceRoot || process.cwd();
     this.bgObserver = typeof config.bgObserver === 'function' ? config.bgObserver : undefined;
+    this.scopedWakeup = config.scopedWakeup;
     this.sessionId = typeof config.sessionId === 'string' && config.sessionId ? config.sessionId : undefined;
   }
 
@@ -281,10 +286,13 @@ export class ShellFeature implements AgentFeature {
    */
   private ensureAccess(agentId: string, registry: BgRegistry): BackgroundAccess {
     if (!this._access) {
+      const deliver = createViewerUserTurnDeliver(agentId);
+      const scoped = this.scopedWakeup;
       this._access = new BackgroundAccess({
         source: 'shell',
         ...(this.sessionId ? { sessionId: this.sessionId } : {}),
-        deliver: createViewerUserTurnDeliver(agentId),
+        ...(scoped ? { getWorkScope: scoped.getWorkScope } : {}),
+        deliver: event => scoped && event.workScope ? scoped.deliver(event) : deliver(event),
         aggregationWindowMs: BG_AGGREGATION_WINDOW_MS,
         onWorkRelease: () => registry.trimDone(),
       });

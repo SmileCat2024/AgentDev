@@ -59,14 +59,15 @@ export interface WakeupDeliveryEvent {
   workIds: string[];
   /** 接收者会话（null/undefined = 未声明）。 */
   sessionId?: string | null;
+  /** 宿主在工作登记时捕获的不透明作用域；不同作用域不合批。 */
+  workScope?: string;
 }
 
 /**
- * 唤醒投递器（宿主注入）：把一条已按接收者分组的通知事件投给对应接收者。
- * resolve 即视为送达；reject / 超时 / 非 2xx 由实现侧抛出，接入层据此保留
- * 未送达事实。HTTP 等具体 IO 由领域适配器实现，本模块不做网络。
+ * 唤醒投递器（宿主注入）：把一条已按接收者和工作作用域分组的事件交给接收者。
+ * 同步返回或 resolve 即送达；throw / reject 则保留未送达事实（可经补取释放）。
  */
-export type WakeupDeliver = (event: WakeupDeliveryEvent) => Promise<void>;
+export type WakeupDeliver = (event: WakeupDeliveryEvent) => void | Promise<void>;
 
 /**
  * 挂接目标的最小结构（Agent 满足此形状即可，避免反向依赖具体类）。
@@ -95,6 +96,8 @@ export interface BackgroundWorkHandle {
   readonly id: string;
   /** 登记时捕获的接收者会话（null = 未声明）。 */
   readonly sessionId: string | null;
+  /** 工作登记时捕获的宿主作用域（不随接收轮次改变）。 */
+  readonly workScope?: string;
   /** 释放登记：不再申报 pending-work。业务资源与观察器由领域自行释放。 */
   release(): void;
 }
@@ -131,12 +134,15 @@ export interface BackgroundAccessOptions {
    * Bash 任务表在终态通知成功投递后才具备裁剪条件。回调抛错被吞。
    */
   onWorkRelease?: (workId: string) => void;
+  /** 在登记时读取一次；后续轮次或接收方变更不改变该工作归属。 */
+  getWorkScope?: () => string | undefined;
 }
 
 interface WorkRecord {
   id: string;
   summary: string;
   sessionId: string | null;
+  workScope?: string;
   released: boolean;
   /** 已提交终态通知：全部未送达事实交付/补取后释放（不提前判真完成）。 */
   finished: boolean;
@@ -159,6 +165,7 @@ export class BackgroundAccess {
   private readonly _deliver: WakeupDeliver;
   private readonly _aggregationWindowMs: number;
   private readonly _onWorkRelease: ((workId: string) => void) | null;
+  private readonly _getWorkScope?: () => string | undefined;
   private readonly _works = new Map<string, WorkRecord>();
   private readonly _notices: NoticeRecord[] = [];
   private _flushTimer: ReturnType<typeof setTimeout> | null = null;
@@ -185,6 +192,7 @@ export class BackgroundAccess {
         ? opts.aggregationWindowMs
         : 0;
     this._onWorkRelease = typeof opts.onWorkRelease === 'function' ? opts.onWorkRelease : null;
+    this._getWorkScope = opts.getWorkScope;
     this._regKey = `${opts.source}#bg-access-${++instanceSeq}`;
   }
 
@@ -202,8 +210,10 @@ export class BackgroundAccess {
         '幂等复用请持有既有 handle，不得重复登记覆盖',
       );
     }
+    const workScope = this._getWorkScope?.();
     const record: WorkRecord = {
       id: spec.id,
+      ...(workScope ? { workScope } : {}),
       summary: spec.summary,
       sessionId: spec.sessionId === undefined
         ? this._declaredSessionId
@@ -215,6 +225,7 @@ export class BackgroundAccess {
     return {
       id: record.id,
       sessionId: record.sessionId,
+      ...(workScope ? { workScope } : {}),
       release: () => {
         this._releaseWork(record);
       },
@@ -241,7 +252,8 @@ export class BackgroundAccess {
     const wakeups: PendingWakeup[] = [];
     for (const work of this._works.values()) {
       if (work.released) continue;
-      wakeups.push({ source: this._source, id: work.id, summary: work.summary });
+      wakeups.push({ source: this._source, id: work.id, summary: work.summary,
+        ...(work.workScope ? { workScope: work.workScope } : {}) });
     }
     return wakeups;
   }
@@ -353,16 +365,16 @@ export class BackgroundAccess {
     const batch = this._notices.filter((n) => n.state === 'queued');
     if (batch.length === 0) return;
     for (const n of batch) n.state = 'inflight';
-    // 按实际接收者分组：不同会话不合并为同一次投递（接收者是登记时捕获
-    // 的事实，不是"当前会话"）。未声明会话的归入同一默认组（单 runtime 现状）。
-    const groups = new Map<string, NoticeRecord[]>();
+    // 按登记时捕获的会话与工作作用域分组，不合并不同执行的通知。
+    const groups = new Map<string, { notices: NoticeRecord[]; sessionId: string | null; workScope?: string }>();
     for (const n of batch) {
-      const key = n.sessionId ?? '';
+      const workScope = this._works.get(n.workId)?.workScope;
+      const key = JSON.stringify([n.sessionId, workScope]);
       const group = groups.get(key);
-      if (group) group.push(n);
-      else groups.set(key, [n]);
+      if (group) group.notices.push(n);
+      else groups.set(key, { notices: [n], sessionId: n.sessionId, workScope });
     }
-    for (const [key, group] of groups) {
+    for (const { notices: group, sessionId, workScope } of groups.values()) {
       const text = group.map((n) => n.text).join('\n\n---\n\n');
       // 事件身份按序去重：聚合不丢任何工作引用，也不重复携带。
       const workIds: string[] = [];
@@ -373,10 +385,14 @@ export class BackgroundAccess {
         eventId: `${this._source}-evt-${randomUUID()}`,
         text,
         workIds,
-        sessionId: key === '' ? undefined : key,
+        sessionId: sessionId || undefined,
+        ...(workScope ? { workScope } : {}),
       };
       try {
-        await this._deliver(event);
+        // A local queue can accept synchronously; settle pending work before
+        // the queued turn begins. Asynchronous transports still await receipt.
+        const delivery = this._deliver(event);
+        if (delivery) await delivery;
       } catch {
         // 投递失败：滞留为未送达事实，consumeUndelivered 补取（信任底线：
         // 不把投递失败伪装成已通知）。

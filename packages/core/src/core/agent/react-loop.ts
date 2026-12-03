@@ -172,8 +172,12 @@ export class ReActLoopRunner {
     isFirstCall: boolean;
     callIndex: number;  // 用户交互序号
     signal?: AbortSignal;
+    consumeQueuedInputs?: boolean;
   }): Promise<ReActResult> {
     const { callIndex, signal } = options;
+    const drainQueuedInputs = (label: string) => options.consumeQueuedInputs === false
+      ? { injected: false, sourceRefs: [] }
+      : this._drainAndInjectQueuedInputs(context, callIndex, label);
     logger.debug('ReAct loop started', { callIndex, hasSignal: !!signal, signalAborted: signal?.aborted });
 
     // ========== ReAct 循环 ==========
@@ -744,7 +748,7 @@ export class ReActLoopRunner {
 
       if (stepResult === 'break') {
         // Hook 触发的完成：检查是否有排队消息，如果有则注入并继续循环
-        const drained = await this._drainAndInjectQueuedInputs(context, callIndex, 'Hook 结束后队列检查');
+        const drained = await drainQueuedInputs('Hook 结束后队列检查');
         if (drained.injected) {
           consumedSourceRefs.push(...drained.sourceRefs);
           // hook end 置位的 completed 必须撤销：新输入只是注入，尚未被模型
@@ -756,7 +760,7 @@ export class ReActLoopRunner {
         break;
       }
       if (stepResult === 'continue') {
-        const drained = await this._drainAndInjectQueuedInputs(context, callIndex, 'Step 继续前队列检查');
+        const drained = await drainQueuedInputs('Step 继续前队列检查');
         if (drained.injected) {
           consumedSourceRefs.push(...drained.sourceRefs);
         }
@@ -770,7 +774,7 @@ export class ReActLoopRunner {
       if (typeof stepResult === 'object') {
         // 自然完成：检查是否有排队消息，如果有则注入并继续循环
         // 否则这些消息会永远卡在队列里（因为 return 后不会再有 step 边界检查）
-        const drained = await this._drainAndInjectQueuedInputs(context, callIndex, 'Call 完成后队列检查');
+        const drained = await drainQueuedInputs('Call 完成后队列检查');
         if (drained.injected) {
           consumedSourceRefs.push(...drained.sourceRefs);
           continue outerLoop;
@@ -783,7 +787,7 @@ export class ReActLoopRunner {
 
       // ========== Step 级别队列检查 ==========
       // 在每个 step 结束后检查是否有排队消息，如果有则全部注入并继续循环
-      const stepDrained = await this._drainAndInjectQueuedInputs(context, callIndex, 'Step 级别队列');
+      const stepDrained = await drainQueuedInputs('Step 级别队列');
       if (stepDrained.injected) {
         consumedSourceRefs.push(...stepDrained.sourceRefs);
         continue outerLoop;

@@ -219,6 +219,8 @@ export interface PendingWakeup {
   id: string;
   /** 人可读的一行摘要（如命令行） */
   summary: string;
+  /** 工作登记时捕获的不透明宿主作用域（如声明）。 */
+  workScope?: string;
 }
 
 /**

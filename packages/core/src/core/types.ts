@@ -954,6 +954,8 @@ export type UserTurnSubmissionResult =
  *   悬空工具调用（ADR-0005），凭既有上下文继续。
  */
 export interface CallTurnOptions {
+  /** An owned execution may leave unrelated mailbox input for a separate turn. */
+  consumeQueuedInputs?: boolean;
   kind?: TurnKind;
   /** reminder 落地为 system 消息时的 Message.source（如 'shell'） */
   source?: string;

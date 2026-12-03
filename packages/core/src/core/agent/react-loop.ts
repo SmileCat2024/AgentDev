@@ -45,7 +45,7 @@ export class ReActLoopRunner {
       maxTurns: number;  // 实际是 maxSteps，但保留兼容性
       debugEnabled: boolean;
       agentId?: string;
-      getRuntimeInputIdentity?: () => { threadId?: string; headGeneration?: number; runtimeInstanceId?: string };
+      getRuntimeInputIdentity?: () => { threadId?: string; headGeneration?: number; runtimeInstanceId?: string; hostOwnedInput?: boolean };
       getExecutionTurnId?: () => string | null;
       _currentStep: number;
       _agentId?: string;
@@ -850,7 +850,8 @@ export class ReActLoopRunner {
 
     try {
       const runtimeIdentity = this.agent.getRuntimeInputIdentity?.();
-      const reliableThreadInput = runtimeIdentity?.threadId && Number.isInteger(runtimeIdentity.headGeneration);
+      const hostOwned = runtimeIdentity?.hostOwnedInput === true;
+      const reliableThreadInput = hostOwned || (runtimeIdentity?.threadId && Number.isInteger(runtimeIdentity.headGeneration));
       const headers = {
         'Content-Type': 'application/json',
         ...(internalToken ? { Authorization: `Bearer ${internalToken}` } : {}),
@@ -870,6 +871,7 @@ export class ReActLoopRunner {
       // fallback's payload — reminder / legacy user items legitimately carry no
       // inputLease, and mis-checking them discards an already-dequeued input.
       let usedClaim = Boolean(reliableThreadInput);
+      if (hostOwned && res.status === 204) return null;
       if (reliableThreadInput && res.status === 204) {
         res = await fetch(`${viewerOrigin}/api/agents/${encodeURIComponent(agentId)}/dequeue-input`, {
           method: 'POST',

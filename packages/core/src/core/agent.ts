@@ -144,7 +144,7 @@ class AgentBase {
   protected debugHub?: DebugHub;
   /** Stable process-local identity; Viewer attachment reuses this exact ID. */
   protected readonly agentId: string;
-  private runtimeInputIdentity: { runtimeInstanceId?: string; threadId?: string; headGeneration?: number; sessionId?: string } = {};
+  private runtimeInputIdentity: { runtimeInstanceId?: string; threadId?: string; headGeneration?: number; sessionId?: string; hostOwnedInput?: boolean } = {};
   protected debugEnabled: boolean = false;
 
   // 子代理相关
@@ -906,11 +906,11 @@ class AgentBase {
   /**
    * 启用可视化查看器
    */
-  setRuntimeInputIdentity(identity: { runtimeInstanceId?: string; threadId?: string; headGeneration?: number; sessionId?: string }): void {
+  setRuntimeInputIdentity(identity: { runtimeInstanceId?: string; threadId?: string; headGeneration?: number; sessionId?: string; hostOwnedInput?: boolean }): void {
     this.runtimeInputIdentity = { ...identity };
   }
 
-  getRuntimeInputIdentity(): { runtimeInstanceId?: string; threadId?: string; headGeneration?: number; sessionId?: string } {
+  getRuntimeInputIdentity(): { runtimeInstanceId?: string; threadId?: string; headGeneration?: number; sessionId?: string; hostOwnedInput?: boolean } {
     return { ...this.runtimeInputIdentity };
   }
 

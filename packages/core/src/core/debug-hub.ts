@@ -1133,6 +1133,7 @@ export class DebugHub {
       case 'interrupt-agent': {
         console.log(`[DebugHub] 收到中断信号: agentId=${msg.agentId}, knownAgents=[${[...this.agents.keys()].join(',')}]`);
         const agentData = this.agents.get(msg.agentId);
+        if (agentData?.agent?.getRuntimeInputIdentity?.().hostOwnedInput) break;
         console.log(`[DebugHub] agentData found=${!!agentData}, hasAgent=${!!agentData?.agent}, hasInterrupt=${typeof (agentData?.agent as any)?.interrupt}`);
         let interruptAccepted = false;
         if (agentData?.agent && typeof (agentData.agent as any).interrupt === 'function') {

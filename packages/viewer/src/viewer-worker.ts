@@ -159,11 +159,19 @@ class ViewerWorker {
   private readonly MAX_LOGS = 5000;
 
   private readonly resolveHostInputMailbox?: ResolveHostInputMailbox;
+  private readonly readHostInputSubmission?: (agentId: string, input: UserTurnInput) => UserTurnSubmissionResult | null;
+  private readonly resolveManualStopTarget?: (agentId: string, snapshot: {
+    executionAvailable?: boolean; runtime: AgentRuntimeStateSnapshot;
+  }) => object | null;
 
   constructor(port: number, openBrowser: boolean = true, udsPath?: string, options?: {
     queuedInputStoreDir?: string; resolveHostInputMailbox?: ResolveHostInputMailbox;
+    readHostInputSubmission?: ViewerWorker['readHostInputSubmission'];
+    resolveManualStopTarget?: ViewerWorker['resolveManualStopTarget'];
   }) {
     this.resolveHostInputMailbox = options?.resolveHostInputMailbox;
+    this.readHostInputSubmission = options?.readHostInputSubmission;
+    this.resolveManualStopTarget = options?.resolveManualStopTarget;
     this.port = port;
     this.openBrowser = openBrowser;
     this.udsPath = udsPath || getDefaultUDSPath();
@@ -1145,6 +1153,12 @@ class ViewerWorker {
           text: input,
         };
 
+        if (this.hostMailbox(session) && lease.mode !== 'choices' && normalizedResponse?.kind !== 'action') {
+          res.writeHead(410, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ success: false, code: 'use_user_turn', error: 'Managed user messages must use the durable turn mailbox' }));
+          return;
+        }
+
         // lease 槽位提交同样可以携带 user-turn metadata（前端 slot 路径把它放进
         // response.payload）：与 user-turn 端点共用同一形状防线，避免槽位路径
         // 绕过尺寸约束把超大元数据直推进 runtime
@@ -1196,6 +1210,9 @@ class ViewerWorker {
     if (input.kind !== undefined && input.kind !== 'user' && input.kind !== 'reminder' && input.kind !== 'resume') {
       return { success: false, code: 'invalid_input', error: "kind must be 'user', 'reminder' or 'resume' when provided" };
     }
+    if (input.startOnly !== undefined && input.startOnly !== true) {
+      return { success: false, code: 'invalid_input', error: 'startOnly must be true when provided' };
+    }
     if (input.images !== undefined && !Array.isArray(input.images)) {
       return { success: false, code: 'invalid_input', error: 'images must be an array when provided' };
     }
@@ -1233,6 +1250,18 @@ class ViewerWorker {
       }
     }
 
+    if (input.idempotencyKey !== undefined) {
+      if (typeof input.idempotencyKey !== 'string' || !input.idempotencyKey.trim() || input.idempotencyKey.length > 256) {
+        return { success: false, code: 'invalid_input', error: 'Invalid input idempotency key' };
+      }
+      try {
+        const previous = this.readHostInputSubmission?.(agentId, input);
+        if (previous) return previous;
+      } catch {
+        return { success: false, code: 'persistent_store_unavailable', error: 'Host input authority unavailable', retryable: true };
+      }
+    }
+
     const session = this.agentSessions.get(agentId);
     if (!session) {
       return { success: false, code: 'agent_not_found', error: 'Agent not found' };
@@ -1243,6 +1272,9 @@ class ViewerWorker {
         code: 'runtime_not_accepting_input',
         error: 'Agent runtime is not connected',
       };
+    }
+    if (input.sessionId !== undefined && session.workSessionId !== undefined && input.sessionId !== session.workSessionId) {
+      return { success: false, code: 'runtime_not_accepting_input', error: 'Input does not target the bound session' };
     }
 
     // reminder（机器通报）与 resume（空消息续跑）都不冒充用户：跳过输入
@@ -1410,13 +1442,15 @@ class ViewerWorker {
     req.on('data', (chunk) => { body += chunk; });
     req.on('end', () => {
       try {
-        const result = this.submitUserTurn(agentId, JSON.parse(body) as UserTurnInput);
+        const input = JSON.parse(body) as UserTurnInput;
+        const key = req.headers['x-idempotency-key'];
+        const result = this.submitUserTurn(agentId, typeof key === 'string' ? { ...input, idempotencyKey: key } : input);
         const status = result.success
           ? 200
           : result.code === 'agent_not_found'
             ? 404
             : result.code === 'input_mode_conflict' || result.code === 'runtime_not_accepting_input'
-                || result.code === 'command_cancelled'
+                || result.code === 'command_cancelled' || result.code === 'input_conflict'
               ? 409
               : result.code === 'persistent_store_unavailable'
                 ? 503
@@ -1566,15 +1600,17 @@ class ViewerWorker {
   public acknowledgeCommandInput(agentId: string, receipt: QueuedInput['inputLease']): boolean {
     if (!receipt) return false;
     const session = this.agentSessions.get(agentId);
-    if (!session || session.runtimeInstanceId !== receipt.runtimeInstanceId
-      || session.threadId !== receipt.threadId || session.headGeneration !== receipt.headGeneration) return false;
+    if (!session || session.runtimeInstanceId !== receipt.runtimeInstanceId) return false;
     const mailbox = this.hostMailbox(session);
     if (mailbox || receipt.hostTurn) {
+      // For a non-thread session the host receipt carries a session scope, not
+      // a Viewer WorkThread ID. The host validates that scope and generation.
       if (!mailbox || !receipt.hostTurn || !this.isSessionConnected(session) || session.workSessionId !== receipt.sessionId) return false;
       const confirmed = mailbox.confirm(receipt);
       if (confirmed) this.emitSessionEvent({ kind: 'queued-inputs', agentId });
       return confirmed;
     }
+    if (session.threadId !== receipt.threadId || session.headGeneration !== receipt.headGeneration) return false;
     const index = session.queuedInputs.findIndex((item) => item.commandIdentity?.commandId === receipt.commandId
       && item.inputLease?.leaseId === receipt.leaseId
       && item.inputLease?.sessionId === receipt.sessionId
@@ -1905,7 +1941,14 @@ class ViewerWorker {
       return;
     }
 
-    // 通过 UDS 发送中断消息到 Agent 进程
+    if (this.hostMailbox(session)) {
+      req.resume();
+      res.writeHead(410, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ success: false, code: 'manual_stop_requires_target' }));
+      return;
+    }
+
+    // Standalone Viewer runtimes without a Claw input authority retain their protocol.
     let durableCancelled: Array<NonNullable<QueuedInput['commandIdentity']>> = [];
     const targetClientId = session.clientId;
     console.log(`[VW.handleInterrupt] session.clientId=${targetClientId}, udsClientKeys=[${[...this.udsClients.keys()].join(',')}]`);
@@ -2258,17 +2301,20 @@ class ViewerWorker {
     callActive: boolean;
     executionAvailable?: boolean;
     executionBinding?: number;
+    stopTarget?: object;
   } | null {
     const session = this.agentSessions.get(agentId);
     if (!session) return null;
     const copy = this.executionCopies.get(session);
-    return {
+    const snapshot = {
       ...(copy ? { executionAvailable: !!copy.snapshot && (!session.clientId || this.isSessionConnected(session)), executionBinding: copy.binding } : {}),
       state: session.currentState,
       event: session.events.length > 0 ? session.events[session.events.length - 1] : null,
       runtime: this.cloneRuntimeState(this.getSessionRuntimeState(session)),
       callActive: session.callActive === true,
     };
+    const stopTarget = this.resolveManualStopTarget?.(agentId, snapshot);
+    return stopTarget ? { ...snapshot, stopTarget } : snapshot;
   }
 
   /** 与 GET /overview 响应体同构。 */

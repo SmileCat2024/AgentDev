@@ -227,8 +227,7 @@ describe('ViewerWorker user-turn contract', () => {
   it('exposes the same delivery contract through the HTTP handler', () => {
     const { worker, session, agentId } = createWorker();
     session.inputLease = { requestId: 'http-input', prompt: '请输入', timestamp: Date.now() };
-    const req = new EventEmitter() as EventEmitter & { setEncoding: (encoding: BufferEncoding) => void };
-    req.setEncoding = () => {};
+    const req = Object.assign(new EventEmitter(), { headers: {}, setEncoding: () => {} });
     let status = 0;
     let body = '';
     const res = {

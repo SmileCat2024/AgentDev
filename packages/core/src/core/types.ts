@@ -878,6 +878,10 @@ export interface UserTurnInput {
   images?: ImageInput[];
   source?: string;
   sourceRef?: string;
+  /** Stable submission identity for a host-owned mailbox, independent of event provenance. */
+  idempotencyKey?: string;
+  /** Host mailbox input must start its own turn rather than join an active turn. */
+  startOnly?: true;
   /** Stable WorkThread command identity; receipt lease is assigned by ViewerWorker. */
   commandIdentity?: WorkThreadCommandIdentity;
   /**
@@ -926,14 +930,16 @@ export type UserTurnSubmissionResult =
        */
       success: true;
       delivery: 'consumed';
+      id?: string;
       duplicate: true;
       source?: string;
       sourceRef?: string;
     }
   | {
       success: false;
-      code: 'agent_not_found' | 'invalid_input' | 'input_mode_conflict' | 'runtime_not_accepting_input' | 'persistent_store_unavailable' | 'command_cancelled';
+      code: 'agent_not_found' | 'invalid_input' | 'input_mode_conflict' | 'runtime_not_accepting_input' | 'persistent_store_unavailable' | 'command_cancelled' | 'input_conflict';
       error: string;
+      id?: string;
       pendingMode?: UserInputRequestMode;
       /**
        * 接收边界收敛（ADR-0047 阶段 3a）：持久接管写盘失败时为 true——

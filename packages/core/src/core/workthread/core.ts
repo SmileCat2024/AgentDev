@@ -104,7 +104,9 @@ export interface WorkThreadOptions {
   bridge?: WorkThreadBridge;
   /** Optional host command journal. The Inbox is a recoverable projection of admitted commands. */
   commandJournal?: {
-    admit(command: WorkThreadCommand): { command: WorkThreadCommand; duplicate: boolean };
+    admit(command: WorkThreadCommand, options?: { preserveId?: boolean }): { command: WorkThreadCommand; duplicate: boolean };
+    state?(threadId: string, commandId: string): string | undefined;
+    needsReoffer?(threadId: string, commandId: string): boolean;
     pending(threadId: string): WorkThreadCommand[];
     isCancelled(threadId: string, commandId: string): boolean;
   };
@@ -426,11 +428,21 @@ export class WorkThread {
     if (!journal) return;
     const ids = new Set(record.commands.map(command => command.commandId));
     for (const command of record.commands) {
-      if ((command.status === WorkThreadCommandStatus.PENDING || command.status === WorkThreadCommandStatus.DELIVERED)
-        && journal.isCancelled(record.threadId, command.commandId)) {
+      if (command.status !== WorkThreadCommandStatus.PENDING && command.status !== WorkThreadCommandStatus.DELIVERED) continue;
+      let state = journal.state?.(record.threadId, command.commandId);
+      // Old pending commands, generated continuation notices, and explicit
+      // reissues already have a stable ID. Never migrate a legacy delivered
+      // command: delivery alone cannot prove that re-execution is safe.
+      if (!state && journal.state && command.status === WorkThreadCommandStatus.PENDING) {
+        state = journal.admit(command, { preserveId: true }).command.status;
+      }
+      if (state === 'cancelled' || journal.isCancelled(record.threadId, command.commandId)) {
         command.status = WorkThreadCommandStatus.CANCELLED;
         command.lastReason = 'cancelled_by_interrupt';
         command.updatedAt = Date.now();
+      } else if (command.status === WorkThreadCommandStatus.DELIVERED
+        && journal.needsReoffer?.(record.threadId, command.commandId)) {
+        command.status = WorkThreadCommandStatus.PENDING;
       }
     }
     for (const command of journal.pending(record.threadId)) {
@@ -1276,6 +1288,7 @@ export class WorkThread {
     endKind?: string;
     evidence?: SuccessionEvidence;
     composeNotice?: (unresolved: WorkThreadUnresolvedCommand[]) => { text: string } | null;
+    fenceRetiringHead?: (identity: { threadId: string; sessionId: string; headGeneration: number }) => void;
   }): Promise<{
     record: WorkThreadRecord;
     unresolved: WorkThreadUnresolvedCommand[];
@@ -1307,6 +1320,7 @@ export class WorkThread {
     const { record } = await this.store.update(
       threadId,
       async (draft) => {
+        const retiringGeneration = this.headGeneration(draft);
         // 换头守卫与效果：与 advanceHead 完全同源（hold / head CAS /
         // already_head / duplicate_session / 终态保护 + chain 收口清挡板）。
         const result = reduce(
@@ -1366,8 +1380,22 @@ export class WorkThread {
         // T001 身份连续性不变量（与 advanceHead 共用实现）。
         await this.assertSuccessorIdentity(draft, normalizedTo);
 
-        // 退役棒指令消费分类：无法判定 → unresolved 一等事实（同事务持久）。
-        const classification = classifyRetiredCommands(draft, normalizedFrom, evidence);
+        // Close the retiring head's admission before saving the successor.
+        opts.fenceRetiringHead?.({ threadId, sessionId: normalizedFrom, headGeneration: retiringGeneration });
+        this.reconcileCommandJournal(draft);
+        // Journalled commands have authoritative consumption evidence; only
+        // legacy delivered commands need historical inference from snapshots.
+        const journalState = this._commandJournal?.state;
+        const classification = classifyRetiredCommands(journalState ? {
+          ...draft, commands: draft.commands.filter(command => !journalState(threadId, command.commandId)),
+        } : draft, normalizedFrom, evidence);
+        if (journalState) {
+          for (const command of draft.commands) {
+            if (command.status === WorkThreadCommandStatus.DELIVERED && journalState(threadId, command.commandId) === 'consumed') {
+              classification.consumedCommandIds.push(command.commandId);
+            }
+          }
+        }
         consumedCommandIds.push(...classification.consumedCommandIds);
         if (classification.undecidable.length > 0) {
           const reasons = [...new Set(classification.undecidable.map((entry) => entry.reason))];

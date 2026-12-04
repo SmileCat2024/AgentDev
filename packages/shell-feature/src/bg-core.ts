@@ -45,6 +45,7 @@ import {
   makeKillChild,
   processOutputWithPersistence,
 } from './shell-core.js';
+import { spawnHostedProcess } from './bg-process-host.js';
 
 // ---------------------------------------------------------------------------
 // 契约常量
@@ -263,16 +264,14 @@ export function spawnBackgroundProcess(
   opts: BgSpawnOptions,
 ): ChildProcess {
   const inv = (opts.buildInvocation ?? buildBashInvocation)(command, opts);
-  const child = spawn(inv.execPath, inv.args, {
+  if (process.platform === 'win32') return spawnHostedProcess(inv, opts.workdir);
+  return spawn(inv.execPath, inv.args, {
     cwd: opts.workdir,
     env: inv.env,
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
-    // POSIX 后台任务脱离控制组但不脱离会话：kill 仍可用进程组（detached 同
-    // runCollectedProcess 语义）；Windows 经 taskkill /T 树杀。
-    ...(process.platform !== 'win32' ? { detached: true } : {}),
+    detached: true,
   });
-  return child;
 }
 
 // ---------------------------------------------------------------------------

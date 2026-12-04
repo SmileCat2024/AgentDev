@@ -65,6 +65,9 @@ interface DevServerTask {
   taskId: string;
 }
 
+const live: DevServerTask[] = [];
+const failedDirs = new Set<string>();
+
 /** 经真实的 bash_bg 工具启动 npm run dev，返回登记的任务与记录服务进程 PID 的文件。 */
 async function startDevServerTask(bindToTurn: boolean, turnId: string): Promise<DevServerTask> {
   const dir = mkdtempSync(join(tmpdir(), 'agentdev-shell-host-'));
@@ -96,16 +99,18 @@ async function startDevServerTask(bindToTurn: boolean, turnId: string): Promise<
   const tool = createBashBgTool('test bg', { workdir: dir, bashPath, resourceRoot: process.cwd(), registry, access });
   const started = await tool.execute!({ command: 'npm run dev' } as never, {} as never);
   const running = registry.list().filter((snapshot) => snapshot.status === 'running');
-  if (running.length !== 1) throw new Error(`npm run dev 没有留在后台运行：${String(started)}`);
+  if (running.length !== 1) {
+    failedDirs.add(dir);
+    throw new Error(`npm run dev 没有留在后台运行。保留临时目录以便诊断：${dir}。工具结果：${JSON.stringify(started)}`);
+  }
   const task: DevServerTask = { dir, pidFile, feature, registry, host, taskId: running[0]!.id };
   live.push(task);
   if (!await waitUntil(() => existsSync(pidFile), 15_000, 100)) {
-    throw new Error(`服务进程 15 秒内没有写出 PID 文件。任务输出：${registry.tail(registry.get(task.taskId)!, 2_000)}`);
+    failedDirs.add(dir);
+    throw new Error(`服务进程 15 秒内没有写出 PID 文件。保留临时目录以便诊断：${dir}。任务输出：${registry.tail(registry.get(task.taskId)!, 2_000)}`);
   }
   return task;
 }
-
-const live: DevServerTask[] = [];
 
 afterEach(async () => {
   for (const t of live.splice(0)) {
@@ -114,13 +119,18 @@ afterEach(async () => {
     // 服务进程的工作目录在这里：它还活着时目录删不掉，留给自毁时限处理。
     try { rmSync(t.dir, { recursive: true, force: true }); } catch { /* 目录仍被占用 */ }
   }
+  for (const dir of failedDirs) {
+    try { rmSync(dir, { recursive: true, force: true }); } catch { /* 失败目录保留供失败报告读取 */ }
+  }
+  failedDirs.clear();
 });
 
 describe.skipIf(process.platform !== 'win32')('Windows 进程托管（真实进程）', () => {
-  it('终止后台任务时，npm run dev 起的服务进程一起退出', async () => {
+  it('配置开启时，终止后台任务会结束 npm run dev 的服务进程', async () => {
     const t = await startDevServerTask(true, 'turn-a');
     const devServerPid = Number(readFileSync(t.pidFile, 'utf8'));
     expect(pidExists(devServerPid)).toBe(true);
+    expect(isDevServer(devServerPid)).toBe(true);
 
     t.host.revoke('turn-a');
     await t.feature.settleOwnedBackgroundTasks(settledTurn('turn-a', true));
@@ -128,5 +138,19 @@ describe.skipIf(process.platform !== 'win32')('Windows 进程托管（真实进�
     expect(t.registry.snapshot(t.registry.get(t.taskId)!).status).toBe('killed');
     const gone = await waitUntil(() => !pidExists(devServerPid), EXIT_BUDGET_MS, 100);
     expect(gone || !isDevServer(devServerPid)).toBe(true);
+  }, 30_000);
+
+  it('配置关闭时，撤销和收口不会结束后台任务或服务进程', async () => {
+    const t = await startDevServerTask(false, 'turn-a');
+    const devServerPid = Number(readFileSync(t.pidFile, 'utf8'));
+    expect(pidExists(devServerPid)).toBe(true);
+    expect(isDevServer(devServerPid)).toBe(true);
+
+    t.host.revoke('turn-a');
+    await t.feature.settleOwnedBackgroundTasks(settledTurn('turn-a', true));
+
+    expect(t.registry.snapshot(t.registry.get(t.taskId)!).status).toBe('running');
+    expect(pidExists(devServerPid)).toBe(true);
+    expect(isDevServer(devServerPid)).toBe(true);
   }, 30_000);
 });

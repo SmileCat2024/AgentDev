@@ -154,11 +154,20 @@ export async function processOutputWithPersistence(
 // kill 工具（Windows taskkill 进程树 / POSIX 进程组）
 // ---------------------------------------------------------------------------
 
+import { terminateHosted } from './bg-process-host.js';
+
 type ChildTerminator = (child: import('child_process').ChildProcess) => void;
 
 function terminateChildByPlatform(child: import('child_process').ChildProcess): void {
   try {
     if (process.platform === 'win32') {
+      const hostedKill = terminateHosted(child);
+      if (hostedKill) {
+        void hostedKill.then((confirmed) => {
+          if (!confirmed) console.warn(`[shell] Job Object termination could not confirm exit for PID=${child.pid}`);
+        });
+        return;
+      }
       const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
       killer.once('error', (error) => {
         console.warn(`[shell] taskkill failed for PID=${child.pid}:`, error);

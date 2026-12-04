@@ -94,14 +94,18 @@ export function spawnHostedProcess(
     hosted.delete(child);
     // 没有终止请求的结束：解散 Job 而不终止其中的进程，命令留下的后台进程照旧存活。
     // 终止请求在途时由终止指令关闭句柄，这里不能再动它。
-    if (state.kind === 'job' && state.jobId !== null) void holder.dissolve(state.jobId);
+    if (state.kind === 'job' && state.jobId !== null) {
+      // The holder can exit between the child closing and this cleanup command.
+      // This is best-effort resource cleanup and must never become an unhandled rejection.
+      void holder.dissolve(state.jobId).catch(() => undefined);
+    }
   });
   void host(child, state);
   return child;
 }
 
 async function host(child: ChildProcess, state: HostedChild): Promise<void> {
-  let jobId: number | null = null;
+  let jobId: string | null = null;
   let inJob = false;
   try {
     if (process.env[DISABLE_ENV] === 'off') throw new Error(`${DISABLE_ENV}=off`);
@@ -247,6 +251,7 @@ function startHolder(onClosed: () => void): Promise<HolderCommand> {
     }
 
     const exited = (err: Error) => {
+      if (!alive) return;
       alive = false;
       onClosed();
       failStart(err);
@@ -258,7 +263,11 @@ function startHolder(onClosed: () => void): Promise<HolderCommand> {
 
     proc.stdin?.on('error', () => { /* 托管进程已退出 */ });
     proc.on('error', exited);
-    proc.on('exit', (code) => exited(new Error(`托管进程已退出（退出码 ${code}）。${stderrTail}`)));
+    // Wait for stdio to drain before reading stderr: PowerShell reports script
+    // errors as CLIXML and can write the useful payload after the `exit` event.
+    proc.on('close', (code, signal) => exited(new Error(
+      `托管进程已退出（退出码 ${code}，信号 ${signal ?? 'none'}）。${stderrTail}`,
+    )));
 
     proc.stdout?.setEncoding('utf8');
     proc.stdout?.on('data', (chunk: string) => {
@@ -280,7 +289,7 @@ function startHolder(onClosed: () => void): Promise<HolderCommand> {
     });
     proc.stderr?.setEncoding('utf8');
     proc.stderr?.on('data', (chunk: string) => {
-      stderrTail = (stderrTail + chunk).slice(-400);
+      stderrTail = (stderrTail + chunk).slice(-4_000);
     });
 
     request = (line, timeoutMs = COMMAND_TIMEOUT_MS) => {

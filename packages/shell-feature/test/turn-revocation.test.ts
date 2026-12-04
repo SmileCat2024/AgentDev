@@ -18,6 +18,7 @@ import type { TurnSettledContext, WakeupDeliver } from '@agentdevjs/core';
 import { BgRegistry, createViewerUserTurnDeliver } from '../src/bg-core.js';
 import type { BgRegisterOptions } from '../src/bg-core.js';
 import { ShellFeature } from '../src/index.js';
+import { setChildTerminatorForTests } from '../src/shell-core.js';
 
 const workdir = mkdtempSync(join(tmpdir(), 'agentdev-shell-revoke-'));
 
@@ -75,11 +76,17 @@ function settledCtx(turnId: string, revoked: boolean): TurnSettledContext {
   };
 }
 
+/** 收到终止调用的子进程。测试终止实现不向操作系统发起终止。 */
+const terminated: unknown[] = [];
+
 beforeEach(() => {
   vi.useFakeTimers();
+  terminated.length = 0;
+  setChildTerminatorForTests((child) => { terminated.push(child); });
 });
 
 afterEach(() => {
+  setChildTerminatorForTests(null);
   vi.useRealTimers();
 });
 
@@ -124,6 +131,7 @@ describe('bindBackgroundTasksToTurn 开启：归属本轮并随撤销处置', ()
     // 收口：归属本轮的任务进入 killed。
     await feature.settleOwnedBackgroundTasks(settledCtx('turn-a', true));
     expect(registry.list().find(s => s.id === task.id)?.status).toBe('killed');
+    expect(terminated).toEqual([child]);
 
     await vi.advanceTimersByTimeAsync(0);
     registry.dispose();
@@ -148,7 +156,8 @@ describe('bindBackgroundTasksToTurn 开启：归属本轮并随撤销处置', ()
     if (!registry || !access) return;
     feature.registerPendingWorkOnCallStart({ agent: host } as never);
 
-    const taskA = registry.register(makeFakeChild() as never, {
+    const childA = makeFakeChild();
+    const taskA = registry.register(childA as never, {
       command: 'task-of-a', workdir, access, intervalMs: 60_000, quietAfterMs: 30_000,
     } satisfies Partial<BgRegisterOptions> as BgRegisterOptions);
     currentTurn = 'turn-b';
@@ -162,6 +171,7 @@ describe('bindBackgroundTasksToTurn 开启：归属本轮并随撤销处置', ()
     const byId = new Map(registry.list().map(s => [s.id, s.status]));
     expect(byId.get(taskA.id)).toBe('killed');
     expect(byId.get(taskB.id)).toBe('running');
+    expect(terminated).toEqual([childA]);
 
     registry.dispose();
     await feature.onDestroy();
@@ -198,6 +208,7 @@ describe('bindBackgroundTasksToTurn 关闭：任务归属会话，跨轮存活',
 
     await feature.settleOwnedBackgroundTasks(settledCtx('turn-a', true));
     expect(registry.list().find(s => s.id === task.id)?.status).toBe('running');
+    expect(terminated).toEqual([]);
 
     // 照常提醒：新提交通知入队（会被投递）。
     access.submitNotice({ workId: task.id, text: 'still running' });

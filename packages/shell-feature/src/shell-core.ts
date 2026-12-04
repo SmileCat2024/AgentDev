@@ -154,28 +154,44 @@ export async function processOutputWithPersistence(
 // kill 工具（Windows taskkill 进程树 / POSIX 进程组）
 // ---------------------------------------------------------------------------
 
-export function makeKillChild(child: import('child_process').ChildProcess): () => void {
-  return () => {
-    try {
-      if (process.platform === 'win32') {
-        const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
-        killer.once('error', (error) => {
-          console.warn(`[shell] taskkill failed for PID=${child.pid}:`, error);
+type ChildTerminator = (child: import('child_process').ChildProcess) => void;
+
+function terminateChildByPlatform(child: import('child_process').ChildProcess): void {
+  try {
+    if (process.platform === 'win32') {
+      const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
+      killer.once('error', (error) => {
+        console.warn(`[shell] taskkill failed for PID=${child.pid}:`, error);
+        child.kill('SIGKILL');
+      });
+      killer.once('close', (code) => {
+        if (code !== 0) {
+          console.warn(`[shell] taskkill exited with code ${code} for PID=${child.pid}; killing the direct child`);
           child.kill('SIGKILL');
-        });
-        killer.once('close', (code) => {
-          if (code !== 0) {
-            console.warn(`[shell] taskkill exited with code ${code} for PID=${child.pid}; killing the direct child`);
-            child.kill('SIGKILL');
-          }
-        });
-      } else {
-        process.kill(-child.pid!, 'SIGKILL');
-      }
-    } catch {
-      // 进程可能已经退出
+        }
+      });
+    } else {
+      process.kill(-child.pid!, 'SIGKILL');
     }
-  };
+  } catch {
+    // 进程可能已经退出
+  }
+}
+
+let terminateChild: ChildTerminator = terminateChildByPlatform;
+
+/**
+ * 替换子进程终止实现，传 null 恢复默认。
+ *
+ * 测试用假进程驱动登记表时必须替换：默认实现按 PID 向操作系统发起真实的
+ * 进程树终止，假 PID 可能恰好是本机无关进程的 PID。
+ */
+export function setChildTerminatorForTests(terminator: ChildTerminator | null): void {
+  terminateChild = terminator ?? terminateChildByPlatform;
+}
+
+export function makeKillChild(child: import('child_process').ChildProcess): () => void {
+  return () => terminateChild(child);
 }
 
 /** kill 后等待管道 EOF：正常在 close 触发，孙进程继承 pipe 句柄时以超时兜底。 */

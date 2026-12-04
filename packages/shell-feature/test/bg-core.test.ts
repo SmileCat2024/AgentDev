@@ -32,6 +32,7 @@ import {
 } from '../src/bg-core.js';
 import { createBashBgTool, createBgKillTool, createBgStatusTool, createBgTuneTool, createBgWatchTool, createBgWriteTool, createShellCommandTool } from '../src/index.js';
 import { findGitBashPath } from '../src/tools.js';
+import { setChildTerminatorForTests } from '../src/shell-core.js';
 import { isWithDisplayResult } from '@agentdevjs/core';
 
 /**
@@ -119,9 +120,11 @@ async function flushAggregation() {
 
 beforeEach(() => {
   vi.useFakeTimers();
+  setChildTerminatorForTests(() => {});
 });
 
 afterEach(() => {
+  setChildTerminatorForTests(null);
   vi.useRealTimers();
 });
 
@@ -891,6 +894,9 @@ describe('bg_watch 关键词监控', () => {
 // ---------------------------------------------------------------------------
 
 describe('前台语义（真实子进程）', () => {
+  beforeEach(() => {
+    setChildTerminatorForTests(null);
+  });
   it('超时转后台：进程不被打断，收养进 registry', async () => {
     vi.useRealTimers();
     const h = makeHarness();
@@ -958,6 +964,9 @@ describe('前台语义（真实子进程）', () => {
 });
 
 describe('工具集成（真实子进程）', () => {
+  beforeEach(() => {
+    setChildTerminatorForTests(null);
+  });
   it('bash_bg 捕获窗内完成 → 直返结果与退出码', async () => {
     vi.useRealTimers();
     const h = makeHarness();

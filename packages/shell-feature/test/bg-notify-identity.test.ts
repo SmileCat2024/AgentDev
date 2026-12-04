@@ -24,6 +24,7 @@ import type { WakeupDeliveryEvent, WakeupDeliver } from '@agentdevjs/core';
 import { BgRegistry, BG_KEEP_DONE } from '../src/bg-core.js';
 import type { BgRegisterOptions } from '../src/bg-core.js';
 import { createBgTuneTool } from '../src/index.js';
+import { setChildTerminatorForTests } from '../src/shell-core.js';
 
 const workdir = mkdtempSync(join(tmpdir(), 'agentdev-shell-notify-id-'));
 
@@ -87,13 +88,15 @@ async function flushAggregation(): Promise<void> {
 
 beforeEach(() => {
   vi.useFakeTimers();
+  setChildTerminatorForTests(() => {});
 });
 
 afterEach(() => {
-  // 假 child 的 kill 是 vi.fn（非真实 tree kill，不碰系统进程）；dispose 走
+  // 终止实现已在 beforeEach 换成空操作（不碰系统进程）；dispose 走
   // 非 graceful 路径同步终止全部任务并 end 日志流，无定时器/流残留。
   h?.registry.dispose();
   h = null;
+  setChildTerminatorForTests(null);
   vi.useRealTimers(); // 丢弃未触发的 fake 定时器（flush/quiet 均不跨用例泄漏）
 });
 

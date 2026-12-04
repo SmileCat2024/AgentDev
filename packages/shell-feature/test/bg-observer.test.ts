@@ -21,6 +21,7 @@ import {
   type BgRegisterOptions,
 } from '../src/bg-core.js';
 import { ShellFeature, findGitBashPath } from '../src/index.js';
+import { setChildTerminatorForTests } from '../src/shell-core.js';
 
 const workdir = mkdtempSync(join(tmpdir(), 'agentdev-shell-bg-obs-'));
 
@@ -81,9 +82,11 @@ function makeObservedHarness(onEvent?: (event: BgObserverEvent) => void): Observ
 
 beforeEach(() => {
   vi.useFakeTimers();
+  setChildTerminatorForTests(() => {});
 });
 
 afterEach(() => {
+  setChildTerminatorForTests(null);
   vi.useRealTimers();
 });
 

@@ -19,7 +19,7 @@
  * runtime 事件（thread_closed）；宿主在锚点关闭时经 closeBoard 将看板置为终态。
  */
 
-import { copyFile, mkdir, readFile, rename, stat, unlink, writeFile } from 'fs/promises';
+import { copyFile, mkdir, readdir, readFile, rename, stat, unlink, writeFile } from 'fs/promises';
 import { join } from 'path';
 import type { WorkThread } from './core.js';
 import { sanitizeWorkThreadFragment } from './store.js';
@@ -169,6 +169,49 @@ export class WorkThreadBoard {
       this._stateCache.delete(filePath);
       return null;
     }
+  }
+
+  /**
+   * 批量读态：对每个 id 返回与 `getState` 相同的结果，但先读一次看板目录，
+   * 跳过没有看板文件的线程的逐文件 stat。
+   *
+   * 列表类读路径（宿主线程列表对全部线程合成生命状态）会对每条线程调用
+   * getState，而多数线程从未产生看板文件（惰性创建）——这些查询的结果必然
+   * 是 null，却各自发起一次 stat（系统线程池 + 主线程回调），成本随线程数
+   * 线性放大。惰性创建下一条线程至多创建一次看板文件，所以「文件名不在
+   * 目录列表里」与「文件不存在」等价；目录列举之后才创建的极窄窗口内，
+   * 结果延后到下一次读取，与读缓存 mtime/size 校验的陈旧上界同口径。
+   *
+   * 目录列举失败（目录不存在 / 不可读）时回退逐线程 getState，不猜。
+   * 返回值含入参的全部 id（去重）。
+   */
+  async getStates(workThreadIds: string[]): Promise<Map<string, WorkThreadBoardState | null>> {
+    const out = new Map<string, WorkThreadBoardState | null>();
+    const ids = Array.from(new Set(workThreadIds || []));
+    if (ids.length === 0) return out;
+
+    let present: Set<string> | null = null;
+    try {
+      present = new Set(await readdir(this.boardsDir));
+    } catch {
+      present = null;
+    }
+
+    const toRead: string[] = [];
+    for (const id of ids) {
+      if (!present || present.has(`${sanitizeWorkThreadFragment(id)}.board.json`)) {
+        toRead.push(id);
+        continue;
+      }
+      // 与 getState 的 stat 失败分支一致：摘掉可能残留的缓存条目，避免
+      // 已删除的看板在缓存里长期占位。
+      this._stateCache.delete(this.boardFilePath(id));
+      out.set(id, null);
+    }
+    await Promise.all(toRead.map(async (id) => {
+      out.set(id, await this.getState(id).catch(() => null));
+    }));
+    return out;
   }
 
   /**

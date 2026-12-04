@@ -371,6 +371,51 @@ describe('WorkThreadBoard', () => {
     await expect(() => board.setMode(wt.threadId, 'bogus' as never)).rejects.toMatchObject({ code: 'invalid_board_mode' });
   });
 
+  it('getStates matches getState per id, including threads with no board file', async () => {
+    const { core, board } = makeBoardFixtures(root);
+    const withBoard = await core.start({ sessionRef: { agentId: 'bulk', sessionId: 'bulk-has' } });
+    const withoutBoard = await core.start({ sessionRef: { agentId: 'bulk', sessionId: 'bulk-none' } });
+    await core.start({ sessionRef: { agentId: 'bulk', sessionId: 'bulk-none-2' } });
+    await board.recordRuntimeEvent({
+      agentId: 'bulk', sessionId: 'bulk-has', runtimeInstanceId: 'runtime-1',
+      event: { type: 'turn.started', turn: 7 },
+    });
+
+    const ids = [withBoard.threadId, withoutBoard.threadId, 'wt-unknown', withBoard.threadId];
+    const bulk = await board.getStates(ids);
+    // 入参去重后全覆盖
+    expect([...bulk.keys()].sort()).toEqual([withBoard.threadId, withoutBoard.threadId, 'wt-unknown'].sort());
+    for (const id of bulk.keys()) {
+      expect(bulk.get(id)).toEqual(await board.getState(id));
+    }
+    expect(bulk.get(withBoard.threadId)?.status).toBe('running');
+    expect(bulk.get(withoutBoard.threadId)).toBeNull();
+    expect(bulk.get('wt-unknown')).toBeNull();
+
+    // 空入参不读目录
+    expect((await board.getStates([])).size).toBe(0);
+
+    // 目录不可读（rootDir 下没有 boards/）时回退逐线程 getState，结果不猜
+    const { board: bareBoard } = makeBoardFixtures(join(root, 'no-boards-dir'));
+    expect(await bareBoard.getStates([withBoard.threadId])).toEqual(
+      new Map([[withBoard.threadId, null]]),
+    );
+  });
+
+  it('getStates drops a stale cache entry for a board file that disappeared', async () => {
+    const { core, board } = makeBoardFixtures(root);
+    const wt = await core.start({ sessionRef: { agentId: 'bulk', sessionId: 'bulk-gone' } });
+    await board.recordRuntimeEvent({
+      agentId: 'bulk', sessionId: 'bulk-gone', runtimeInstanceId: 'runtime-1',
+      event: { type: 'turn.started', turn: 1 },
+    });
+    expect(await board.getState(wt.threadId)).not.toBeNull();
+
+    await rm(join(board.boardsDir, `${wt.threadId}.board.json`));
+    expect(await board.getStates([wt.threadId])).toEqual(new Map([[wt.threadId, null]]));
+    expect(await board.getState(wt.threadId)).toBeNull();
+  });
+
   it('board never writes back to anchor state', async () => {
     const { core, board } = makeBoardFixtures(root);
     const wt = await core.start({ sessionRef: { agentId: 'a', sessionId: 'nb-1' } });

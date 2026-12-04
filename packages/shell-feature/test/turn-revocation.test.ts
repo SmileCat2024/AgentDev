@@ -14,11 +14,12 @@ import { EventEmitter } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { TurnSettledContext, WakeupDeliver } from '@agentdevjs/core';
+import type { WakeupDeliver } from '@agentdevjs/core';
 import { BgRegistry, createViewerUserTurnDeliver } from '../src/bg-core.js';
 import type { BgRegisterOptions } from '../src/bg-core.js';
 import { ShellFeature } from '../src/index.js';
 import { setChildTerminatorForTests } from '../src/shell-core.js';
+import { makeRevocationHost as makeHost, settledTurn as settledCtx } from './helpers/revocation-host.js';
 
 const workdir = mkdtempSync(join(tmpdir(), 'agentdev-shell-revoke-'));
 
@@ -38,42 +39,6 @@ function makeFakeChild(): FakeChild {
   child.kill = vi.fn(() => true);
   child.pid = 4321;
   return child;
-}
-
-/** 宿主桩：提供登记时的当前轮并把撤销分发给订阅者。 */
-function makeHost(currentTurn: () => string | null) {
-  const providers = new Map<string, () => unknown[]>();
-  const listeners = new Set<(revocation: { turnId: string }) => void>();
-  return {
-    providers,
-    listeners,
-    registerPendingWorkProvider(source: string, provider: () => unknown[]) {
-      providers.set(source, provider);
-      return () => { providers.delete(source); };
-    },
-    getExecutionTurnId: () => currentTurn(),
-    onExecutionTurnRevoked(listener: (revocation: { turnId: string }) => void) {
-      listeners.add(listener);
-      return () => { listeners.delete(listener); };
-    },
-    revoke(turnId: string) {
-      for (const listener of [...listeners]) listener({ turnId });
-    },
-  };
-}
-
-function settledCtx(turnId: string, revoked: boolean): TurnSettledContext {
-  return {
-    turnId,
-    runtimeInstanceId: 'runtime-test',
-    outcome: {
-      status: 'cancelled', reason: 'cancelled', response: '', steps: 1,
-      startedAt: Date.now(), finishedAt: Date.now(),
-    },
-    revoked,
-    cause: revoked ? 'user' : null,
-    agent: {} as never,
-  };
 }
 
 /** 收到终止调用的子进程。测试终止实现不向操作系统发起终止。 */

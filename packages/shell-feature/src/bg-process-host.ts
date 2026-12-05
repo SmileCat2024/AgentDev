@@ -59,10 +59,76 @@ const KILL_WAIT_MS = 2_000;
 
 const hosted = new WeakMap<ChildProcess, HostedChild>();
 
+/**
+ * 托管进程退出时被强制结束的命令。
+ *
+ * 与 hosted 分开存放：托管层自己的 close 监听会 `hosted.delete(child)`，而命令
+ * 的 close 事件可能晚于它被处理——标记必须在那之后仍查得到。用 WeakSet 而不是
+ * 字段，还顺带让被标记的进程在不再被引用时自然回收。
+ */
+const terminatedByHostExit = new WeakSet<ChildProcess>();
+
 export function processHostOf(child: ChildProcess | null | undefined): ProcessHost | null {
   const state = child ? hosted.get(child) : undefined;
   if (!state) return null;
   return state.kind === 'terminating' ? 'job' : state.kind;
+}
+
+/**
+ * 命令由哪个托管进程登记进 Job。用于在命令的 close 早于托管进程 exit 回调被
+ * 处理时补判死因（见 wasTerminatedByHostExit）。
+ */
+const hostedBy = new WeakMap<ChildProcess, ChildProcess>();
+
+/**
+ * 这条命令是否因托管进程退出而被强制结束（未正常跑完）。
+ *
+ * 退出码在这里不可信：Job 随句柄关闭而终止进程树时，启动层的 close 带的是 0。
+ * 消费方命中本标记时必须按失败上报，而不是看退出码。
+ *
+ * 三层判定，按可靠性递减：
+ * 1. 托管进程 stdout/stderr 的 `end` 与 `exit` 上打下的标记（`terminatedByHostExit`）。
+ *    EOF 最早，是常态命中来源。
+ * 2. 补判定：登记该命令的托管进程已退出（`killed` / `exitCode` / `signalCode`
+ *    非空）。托管进程就是杀死命令的那一方，事实等价。
+ * 3. 都不命中时返回 false。
+ *
+ * 补判定的覆盖面取决于 `killed` 何时置位：`kill()` 会同步置位，所以 `kill` 路径
+ * 即使 EOF 与 `exit` 都还没来得及处理也能命中；**自行退出（stdin EOF）时
+ * `killed` 保持 false、`exitCode` 要等 `exit` 回调被处理才有值**，这条补判定覆盖
+ * 不了——这正是必须靠第 1 层 EOF 标记兜住的情形。
+ */
+export function wasTerminatedByHostExit(child: ChildProcess | null | undefined): boolean {
+  if (!child) return false;
+  if (terminatedByHostExit.has(child)) return true;
+  const hostProc = hostedBy.get(child);
+  if (hostProc && (hostProc.killed || hostProc.exitCode !== null || hostProc.signalCode !== null)) {
+    terminatedByHostExit.add(child);
+    return true;
+  }
+  return false;
+}
+
+/**
+ * 已登记进 Job 且尚未关闭的托管命令。托管进程退出时按它逐个打标记。
+ *
+ * 只在命令的 close 事件里移除：那时 Job 要么已经随托管进程消失，要么已经解散。
+ */
+const jobMembers = new Set<ChildProcess>();
+
+/**
+ * 托管进程退出：它持有的 Job 句柄随之关闭，带 KILL_ON_JOB_CLOSE 的 Job 会终止
+ * 其中所有进程。这些命令的死因是托管进程，而不是它们自己的退出码。
+ *
+ * 由 stdout/stderr 的 `end` 和 `exit` 共同驱动，因为没有一个在所有情况下都足够早：
+ * - stdio 的 `end`（EOF）在托管进程句柄表被拆除时发出，与 Job 句柄关闭同一时刻，
+ *   实测 16/16 早于命令的 `close`（早 3–19ms），是最早且稳定的信号。
+ * - `exit` 要等托管进程全部线程结束，实测 16 次里 9 次晚于命令的 `close`——那时
+ *   命令的退出码已是 0，看起来像正常完成。
+ * - 命令自己的 `close`/`exit` 永远在成员死亡之后，不能用来判定死因。
+ */
+function markJobMembersTerminated(): void {
+  for (const child of jobMembers) terminatedByHostExit.add(child);
 }
 
 /**
@@ -91,7 +157,12 @@ export function spawnHostedProcess(
   const state: HostedChild = { kind: 'pending', jobId: null, terminateRequested: false };
   hosted.set(child, state);
   child.once('close', () => {
+    const terminated = wasTerminatedByHostExit(child);
     hosted.delete(child);
+    jobMembers.delete(child);
+    // 因托管进程退出而结束的命令不必再发 dissolve：Job 已随句柄关闭而消失，
+    // 现在的写法会为此白起一个新的托管进程。
+    if (terminated) return;
     // 没有终止请求的结束：解散 Job 而不终止其中的进程，命令留下的后台进程照旧存活。
     // 终止请求在途时由终止指令关闭句柄，这里不能再动它。
     if (state.kind === 'job' && state.jobId !== null) {
@@ -110,12 +181,18 @@ async function host(child: ChildProcess, state: HostedChild): Promise<void> {
   try {
     if (process.env[DISABLE_ENV] === 'off') throw new Error(`${DISABLE_ENV}=off`);
     jobId = await holder.create();
+    // create 与 assign 串行在同一条连接上，中间不会换托管进程；记下创建 Job 的
+    // 那一个。命令的 close 可能早于托管进程的 exit 回调被处理，那时只能靠这条
+    // 关联判定死因。
+    const owner = holderProc;
     await holder.assign(jobId, child.pid);
     if (child.exitCode !== null || child.signalCode !== null) {
       throw new Error('启动层在登记期间已退出');
     }
     state.kind = 'job';
     state.jobId = jobId;
+    jobMembers.add(child);
+    if (owner) hostedBy.set(child, owner);
     inJob = true;
   } catch (err) {
     state.kind = 'tree';
@@ -151,8 +228,20 @@ export function terminateHosted(child: ChildProcess): Promise<boolean> | null {
 
 let holderProc: ChildProcess | null = null;
 
-/** 测试用：结束托管进程，用来验证它退出时登记过的进程随之终止。 */
-export function stopJobHolderForTests(): void {
+/**
+ * 测试用：结束托管进程，用来验证它退出时登记过的进程随之终止。
+ *
+ * 两种结束方式对应运行时的两条真实退出路径：
+ * - `kill`：主动结束托管进程（看门狗超时、外部结束）。`kill()` 同步把 `killed`
+ *   置为 true。
+ * - `eof`：关掉托管进程的 stdin。它脚本里的 `ReadLine()` 读到 `$null` 后结束
+ *   循环、自行退出——这是本进程退出后托管进程的退出路径。`killed` 保持 false。
+ */
+export function stopJobHolderForTests(mode: 'kill' | 'eof' = 'kill'): void {
+  if (mode === 'eof') {
+    holderProc?.stdin?.end();
+    return;
+  }
   holderProc?.kill();
 }
 
@@ -263,6 +352,16 @@ function startHolder(onClosed: () => void): Promise<HolderCommand> {
 
     proc.stdin?.on('error', () => { /* 托管进程已退出 */ });
     proc.on('error', exited);
+    // 托管进程退出 = 它的 Job 句柄关闭 = 登记过的命令被杀。标记打在三处，互为补充：
+    // - stdout/stderr 的 `end`（EOF）最早且稳定：托管进程的句柄表被拆除时发出，与
+    //   Job 句柄关闭是同一时刻，必然早于成员死亡（实测 16/16 早 3–19ms）。
+    // - `exit` 可作后备，但它要等托管进程全部线程结束才发出，可能晚于因它而死的
+    //   命令进程的 `close` 被处理（实测 16 次里 9 次如此）——那时的退出码是 0，
+    //   看起来像正常完成。
+    // - `close` 更晚（还要等 stdio 排空），不足以承担这个判定。
+    proc.stdout?.on('end', markJobMembersTerminated);
+    proc.stderr?.on('end', markJobMembersTerminated);
+    proc.on('exit', markJobMembersTerminated);
     // Wait for stdio to drain before reading stderr: PowerShell reports script
     // errors as CLIXML and can write the useful payload after the `exit` event.
     proc.on('close', (code, signal) => exited(new Error(
@@ -284,7 +383,13 @@ function startHolder(onClosed: () => void): Promise<HolderCommand> {
           }
           continue;
         }
-        waiters.shift()?.resolve(line);
+        // 回执到了：先撤掉这条指令的看门狗。留着它会在 timeoutMs 后杀掉托管进程，
+        // 连带结束它登记的全部命令（模块级单例，同进程的命令互相牵连）。
+        const waiter = waiters.shift();
+        if (waiter) {
+          clearTimeout(waiter.timer);
+          waiter.resolve(line);
+        }
       }
     });
     proc.stderr?.setEncoding('utf8');

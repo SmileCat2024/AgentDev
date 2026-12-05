@@ -45,7 +45,7 @@ import {
   makeKillChild,
   processOutputWithPersistence,
 } from './shell-core.js';
-import { spawnHostedProcess } from './bg-process-host.js';
+import { spawnHostedProcess, wasTerminatedByHostExit } from './bg-process-host.js';
 
 // ---------------------------------------------------------------------------
 // 契约常量
@@ -75,6 +75,11 @@ export const BG_WATCH_MAX_CHARS = 20;
 export const FOREGROUND_BUDGET_DEFAULT_MS = 20_000;
 /** 投递 HTTP 超时（createViewerUserTurnDeliver 适配器用）。 */
 const DELIVER_TIMEOUT_MS = 5_000;
+/**
+ * 托管进程退出导致命令被强制结束时的原因行。命令的退出码在此时不可信（Job 关闭
+ * 杀掉进程树时启动层带的是 0），前台与后台都按这条原因如实上报失败。
+ */
+export const HOST_EXIT_TERMINATION_REASON = '托管进程已退出，命令被强制结束（未正常跑完）';
 
 // ---------------------------------------------------------------------------
 // 类型
@@ -566,6 +571,13 @@ export class BgRegistry {
       this._finalize(task, 'done', null);
     });
     child.on('close', (code) => {
+      // 托管进程退出时 Job 被关闭，命令进程树的退出码是 0（不可信）：按异常终止上报。
+      // 已终态（主动 kill 等）时不改结果，与上面 error 分支的 exit 赢语义一致。
+      if (task.status === 'running' && wasTerminatedByHostExit(child)) {
+        this._appendOutput(task, `${HOST_EXIT_TERMINATION_REASON}\n`);
+        this._finalize(task, 'done', null, { terminatedReason: HOST_EXIT_TERMINATION_REASON });
+        return;
+      }
       this._finalize(task, 'done', code);
     });
   }
@@ -723,11 +735,16 @@ export class BgRegistry {
 
   // -- 终态 -----------------------------------------------------------------
 
+  /**
+   * 收尾任务。`opts.terminatedReason` 用于命令被外力强制结束（如托管进程退出）：
+   * 退出码不可信，任务标为 done + exitCode null，通知标签改「已异常终止」并把
+   * 原因写进通知正文——否则一次没跑完的命令会被报成「已完成」。
+   */
   private _finalize(
     task: BgTask,
     status: BgTaskStatus,
     exitCode: number | null,
-    opts: { manualNotice?: boolean } = {},
+    opts: { manualNotice?: boolean; terminatedReason?: string } = {},
   ): void {
     if (task.status !== 'running') return; // 幂等 + exit 赢（kill 预置 killed）
     task.status = status;
@@ -749,12 +766,15 @@ export class BgRegistry {
     // 用户手动打断（面板路径 kill manual）由发起方差异补发通知。
     if (status !== 'killed') {
       const tail = this.tail(task, BG_NOTIFY_TAIL_CHARS);
-      const label = exitCode === 0 ? '已完成' : '已失败';
+      const terminatedReason = opts.terminatedReason;
+      // 被强制结束的任务不能按退出码判「已完成」：标签与原因都如实说明。
+      const label = terminatedReason ? '已异常终止' : exitCode === 0 ? '已完成' : '已失败';
       // 终态通知（terminal）：入队时替换同工作待发的周期通知（exit 赢）；
       // 成功投递后由 access 自动释放工作登记，投递排队中/失败则登记保留
       // ——不提前判真完成，bg_status 补取完成后才释放。
       this._notify(task, [
         `[后台任务 ${task.id} ${label}]`,
+        ...(terminatedReason ? [terminatedReason] : []),
         `命令: ${task.command}`,
         `退出码: ${exitCode === null ? 'null' : exitCode} · 运行时长 ${fmtDur(task.endedAt - task.startedAt)}`,
         this.logHint(task),
@@ -1153,6 +1173,12 @@ export function runForegroundWithBudget(
     });
     child.on('close', (code) => {
       if (terminating) return; // kill 后的 close 由终止收集路径消费
+      // 托管进程退出时 Job 关闭，命令的退出码是 0（不可信）：按失败返回。
+      if (wasTerminatedByHostExit(child)) {
+        stderr += `\n${HOST_EXIT_TERMINATION_REASON}`;
+        finish({ kind: 'completed', code: -1, stdout, stderr }, null);
+        return;
+      }
       finish({ kind: 'completed', code: code ?? -1, stdout, stderr }, null);
     });
   });

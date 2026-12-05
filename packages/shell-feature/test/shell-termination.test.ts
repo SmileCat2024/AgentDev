@@ -12,7 +12,7 @@
  *   outputBytes / truncated / logPath（终止态无条件落盘）
  */
 
-import { describe, it, expect, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { mkdtempSync, existsSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -105,6 +105,15 @@ class ShellIntegrationLLM implements LLMClient {
 // ===========================================================================
 
 describe.skipIf(BASH_SKIP)('bash 终止收集与元数据（ticket 024）', () => {
+  // 每个进程的第一条托管命令要等托管进程冷启动（PowerShell + Add-Type，本机实测
+  // 约 0.3–0.4 秒）：这段耗时落在被测命令 300ms 预算里，首行输出就赶不上预算。
+  // 先跑一条 trivial 命令把托管进程拉起来，被测命令只需承担自己的启动开销。
+  beforeAll(async () => {
+    const warmup = createShellCommandTool('warm-up bash', { workdir, bashPath });
+    const output = await warmup.execute({ command: 'echo warm-up' }, makeContext()) as string;
+    expect(output).toContain('warm-up');
+  }, 30_000);
+
   it('经 Agent executor：模型收到部分输出、shell_metadata 与 timeout reason', async () => {
     const llm = new ShellIntegrationLLM();
     const bash = createShellCommandTool('test bash', {
@@ -331,7 +340,11 @@ describe('powershell 与 bash 的前台/后台语义对齐', () => {
 
   it.skipIf(PS_SKIP)('用户打断：kill 后 resolve（reason=user），与 bash 同构', async () => {
     const tool = createPowerShellTool('test ps', { workdir });
-    const ctx = makeContext({ terminateAfterMs: 200, reason: 'user' });
+    // 打断时机要落在首行输出到达之后：托管路径下 PowerShell 的首行输出实测约
+    // 200–400ms（启动层 + Job 登记 + pwsh 启动），固定 200ms 会赶在输出之前
+    // （interrupt 后 outputBytes=0）。对齐同文件 bash 变体的做法，用固定等待并
+    // 留出高负载余量。
+    const ctx = makeContext({ terminateAfterMs: 1_200, reason: 'user' });
     const result = await tool.execute(
       { command: `"before-stop"; Start-Sleep -Seconds 30` },
       ctx,

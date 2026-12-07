@@ -45,7 +45,7 @@ import {
   makeKillChild,
   processOutputWithPersistence,
 } from './shell-core.js';
-import { spawnHostedProcess, wasTerminatedByHostExit } from './bg-process-host.js';
+import { canWriteHostedStdin, hasHostedProcessDrained, spawnHostedProcess, wasTerminatedByHostExit } from './bg-process-host.js';
 
 // ---------------------------------------------------------------------------
 // 契约常量
@@ -121,6 +121,7 @@ export interface BgSpawnOptions {
   resourceRoot: string;
   /** 非 Bash 后端提供自己的命令到 argv 映射。 */
   buildInvocation?: (command: string, opts: BgSpawnOptions) => BgInvocation;
+  getProcessTracker?: () => ((process: { hasExited(): boolean; stop(): void }) => void) | undefined;
 }
 
 export interface BgTaskSnapshot {
@@ -269,14 +270,31 @@ export function spawnBackgroundProcess(
   opts: BgSpawnOptions,
 ): ChildProcess {
   const inv = (opts.buildInvocation ?? buildBashInvocation)(command, opts);
-  if (process.platform === 'win32') return spawnHostedProcess(inv, opts.workdir);
-  return spawn(inv.execPath, inv.args, {
-    cwd: opts.workdir,
-    env: inv.env,
-    stdio: ['pipe', 'pipe', 'pipe'],
-    windowsHide: true,
-    detached: true,
-  });
+  const track = opts.getProcessTracker?.();
+  const child = process.platform === 'win32' ? spawnHostedProcess(inv, opts.workdir, Boolean(track))
+    : spawn(inv.execPath, inv.args, {
+      cwd: opts.workdir,
+      env: inv.env,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+      detached: true,
+    });
+  if (track) {
+    let exited = false;
+    const hasExited = () => {
+      if (exited) return true;
+      if (process.platform === 'win32') return exited = hasHostedProcessDrained(child);
+      if (child.pid === undefined) return true; // spawn failed
+      if (child.exitCode === null && child.signalCode === null) return false;
+      // Members of the managed process group may outlive the leader.
+      try { process.kill(-child.pid, 0); } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ESRCH') exited = true;
+      }
+      return exited;
+    };
+    track({ hasExited, stop: () => { if (!hasExited()) makeKillChild(child)(); } });
+  }
+  return child;
 }
 
 // ---------------------------------------------------------------------------
@@ -870,7 +888,7 @@ export class BgRegistry {
 
   writeStdin(taskId: string, data: string): boolean {
     const task = this._tasks.get(taskId);
-    if (!task || task.status !== 'running' || !task.child?.stdin) return false;
+    if (!task || task.status !== 'running' || !task.child?.stdin || !canWriteHostedStdin(task.child)) return false;
     try {
       task.child.stdin.write(data);
     } catch {

@@ -109,6 +109,7 @@ export interface PowerShellToolOptions {
   /** PowerShell 超时转后台时使用的任务归属接入。 */
   access?: BackgroundAccess;
   backgroundFinishGuidance?: string;
+  getProcessTracker?: import('./bg-core.js').BgSpawnOptions['getProcessTracker'];
 }
 
 /**
@@ -182,6 +183,7 @@ export function createPowerShellTool(
           workdir,
           resourceRoot: options.resourceRoot || process.cwd(),
           budgetMs: effectiveBudgetMs,
+          getProcessTracker: options.getProcessTracker,
           signal: context?.signal,
           ...(context?.termination ? { termination: context.termination as () => string | null } : {}),
           ...(context?.terminationDeadline ? { terminationDeadline: context.terminationDeadline as () => number | null } : {}),

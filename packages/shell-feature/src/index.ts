@@ -58,7 +58,8 @@ export interface ShellFeatureConfig {
   /** 宿主集成观察者：任务登记/输出（节流）/汇报/就绪/终态/调速时回调。 */
   bgObserver?: BgObserver;
   /** 宿主可在登记时捕获工作作用域，并为带作用域的唤醒提供专属投递器。 */
-  scopedWakeup?: { getWorkScope: () => string | undefined; deliver: WakeupDeliver };
+  scopedWakeup?: { getWorkScope: () => string | undefined; deliver: WakeupDeliver;
+    getProcessTracker?: import('./bg-core.js').BgSpawnOptions['getProcessTracker'] };
   /** 自然收尾前要求处理当前执行范围内运行中的后台 Shell 任务。默认关闭。 */
   requireBackgroundDisposition?: boolean;
   /**
@@ -142,6 +143,9 @@ export class ShellFeature implements AgentFeature {
     this.bindBackgroundTasksToTurn = config.bindBackgroundTasksToTurn === true;
     this.sessionId = typeof config.sessionId === 'string' && config.sessionId ? config.sessionId : undefined;
   }
+
+  /** Whether the installed Shell tracks subprocesses at spawn, not at logical settlement. */
+  supportsProcessTracking(): boolean { return typeof this.scopedWakeup?.getProcessTracker === 'function'; }
 
   /** 后台任务登记表（惰性创建前为 null）。宿主集成面：状态镜像 / 面板请求转发。 */
   getBgRegistry(): BgRegistry | null {
@@ -397,6 +401,7 @@ export class ShellFeature implements AgentFeature {
           registry,
           access,
           backgroundFinishGuidance,
+          getProcessTracker: this.scopedWakeup?.getProcessTracker,
         }));
         // Opt-in 使用匹配门禁的描述，旧描述文件可能会建议直接结束。
         // 未启用门禁时仍优先使用描述文件。
@@ -415,6 +420,7 @@ export class ShellFeature implements AgentFeature {
           registry,
           access,
           backgroundFinishGuidance,
+          getProcessTracker: this.scopedWakeup?.getProcessTracker,
         };
         tools.push(createBashBgTool(this.bashBgDescription ?? describeBashBg(backgroundFinishGuidance), spawnOpts));
         tools.push(createBgListTool(registry));
@@ -452,6 +458,7 @@ export class ShellFeature implements AgentFeature {
           registry,
           access,
           backgroundFinishGuidance,
+          getProcessTracker: this.scopedWakeup?.getProcessTracker,
         }));
         if (!backgroundToolsAdded) {
           tools.push(createBgListTool(registry));

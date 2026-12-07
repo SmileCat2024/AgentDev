@@ -61,6 +61,7 @@ export interface ShellCommandToolOptions {
   /** 任务归属接入实例（registry 转后台时必配：登记 / 通知衔接的事实源）。 */
   access?: BackgroundAccess;
   backgroundFinishGuidance?: string;
+  getProcessTracker?: import('./bg-core.js').BgSpawnOptions['getProcessTracker'];
 }
 
 export interface ShellExecutionResult {
@@ -251,6 +252,7 @@ export function createShellCommandTool(
           bashPath: options.bashPath || findGitBashPath() || '',
           resourceRoot: options.resourceRoot || process.cwd(),
           budgetMs: effectiveBudgetMs,
+          getProcessTracker: options.getProcessTracker,
           signal: context?.signal,
           ...(context?.termination ? { termination: context.termination as () => string | null } : {}),
           ...(context?.terminationDeadline ? { terminationDeadline: context.terminationDeadline as () => number | null } : {}),

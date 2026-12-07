@@ -46,6 +46,10 @@ interface HostedChild {
   kind: ProcessHost | 'terminating';
   jobId: string | null;
   terminateRequested: boolean;
+  termination?: Promise<boolean>;
+  verifyExit: boolean;
+  drained: boolean;
+  released: boolean;
 }
 
 /** 关掉托管的开关值。 */
@@ -138,6 +142,7 @@ function markJobMembersTerminated(): void {
 export function spawnHostedProcess(
   inv: { execPath: string; args: string[]; env: NodeJS.ProcessEnv },
   cwd: string,
+  verifyExit = false,
 ): ChildProcess {
   const { NODE_OPTIONS, ...env } = inv.env;
   const child = spawn(
@@ -154,12 +159,18 @@ export function spawnHostedProcess(
   );
   // 放行前启动层被终止时，写 stdin 会报 EPIPE，没有人接会崩掉本进程。
   child.stdin?.on('error', () => { /* 启动层已退出 */ });
-  const state: HostedChild = { kind: 'pending', jobId: null, terminateRequested: false };
+  const state: HostedChild = { kind: 'pending', jobId: null, terminateRequested: false, verifyExit, drained: false, released: false };
+  if (verifyExit) {
+    // Even if the shell closes its pipes, descendants can still be alive.
+    // For a tracked execution keep containment until the Job is empty.
+    child.once('close', () => { void terminateHosted(child); });
+  }
   hosted.set(child, state);
   child.once('close', () => {
     const terminated = wasTerminatedByHostExit(child);
-    hosted.delete(child);
+    if (!verifyExit) hosted.delete(child);
     jobMembers.delete(child);
+    if (verifyExit) return;
     // 因托管进程退出而结束的命令不必再发 dissolve：Job 已随句柄关闭而消失，
     // 现在的写法会为此白起一个新的托管进程。
     if (terminated) return;
@@ -196,6 +207,12 @@ async function host(child: ChildProcess, state: HostedChild): Promise<void> {
     inJob = true;
   } catch (err) {
     state.kind = 'tree';
+    if (state.verifyExit) {
+      // No release byte was sent: the launcher cannot have started the command.
+      state.drained = true;
+      child.kill();
+      return;
+    }
     if (err instanceof Error) console.warn(`[shell-bg] 后台命令未纳入进程托管，终止时按进程树处理：${err.message}`);
   } finally {
     // 没有成为托管任务的 Job 一律解散：空 Job 不留句柄；启动层在登记期间退出的
@@ -207,6 +224,7 @@ async function host(child: ChildProcess, state: HostedChild): Promise<void> {
     return;
   }
   child.stdin?.write(RELEASE_BYTE);
+  state.released = true;
 }
 
 /**
@@ -221,9 +239,24 @@ export function terminateHosted(child: ChildProcess): Promise<boolean> | null {
   // 还在等放行的启动层没有子进程，调用方现在按进程树终止就是完整的；登记完成后
   // host() 再结束一次 Job。
   if (state.kind === 'pending') return null;
-  if (state.kind === 'terminating') return Promise.resolve(true);
+  if (state.termination) return state.termination;
   state.kind = 'terminating';
-  return holder.kill(state.jobId!);
+  state.termination = holder.kill(state.jobId!).then(confirmed => {
+    state.drained = confirmed;
+    return confirmed;
+  });
+  return state.termination;
+}
+
+/** Only an empty Job (or a launcher that was never released) proves exit. */
+export function hasHostedProcessDrained(child: ChildProcess): boolean {
+  return hosted.get(child)?.drained === true;
+}
+
+export function canWriteHostedStdin(child: ChildProcess): boolean {
+  const state = hosted.get(child);
+  // Do not let a caller's input become the launcher's release byte.
+  return !state || (state.released && !state.terminateRequested);
 }
 
 let holderProc: ChildProcess | null = null;
@@ -522,7 +555,7 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
     switch ($parts[0]) {
       'create'   { $id = $parts[1]; $jobs[$id] = [BgJobApi]::Create(); Reply ('ok ' + $id) }
       'assign'   { $id = $parts[1]; if (-not $jobs.ContainsKey($id)) { throw 'Job not found' }; [BgJobApi]::Assign($jobs[$id], [int]$parts[2]); Reply 'ok' }
-      'kill'     { $id = $parts[1]; if (-not $jobs.ContainsKey($id)) { Reply 'ok 0'; break }; $job = $jobs[$id]; $active = [BgJobApi]::TerminateAndWait($job, ${KILL_WAIT_MS}); $jobs.Remove($id) > $null; [void][BgJobApi]::CloseHandle($job); Reply ('ok ' + $active) }
+      'kill'     { $id = $parts[1]; if (-not $jobs.ContainsKey($id)) { throw 'Job not found' }; $job = $jobs[$id]; $active = [BgJobApi]::TerminateAndWait($job, ${KILL_WAIT_MS}); $jobs.Remove($id) > $null; [void][BgJobApi]::CloseHandle($job); Reply ('ok ' + $active) }
       'dissolve' { $id = $parts[1]; if (-not $jobs.ContainsKey($id)) { Reply 'ok'; break }; $job = $jobs[$id]; [BgJobApi]::Dissolve($job); $jobs.Remove($id) > $null; [void][BgJobApi]::CloseHandle($job); Reply 'ok' }
       default    { Reply ('err unknown command: ' + $parts[0]) }
     }

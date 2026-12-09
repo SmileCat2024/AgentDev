@@ -16,7 +16,7 @@
  */
 
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -24,6 +24,7 @@ import { WorkThreadStore } from '../../src/core/workthread/store.js';
 import { WorkThread } from '../../src/core/workthread/core.js';
 import { WorkThreadRuntimeBridge } from '../../src/core/workthread/bridge.js';
 import { WorkThreadBoard } from '../../src/core/workthread/board.js';
+import type { WorkThreadBoardState } from '../../src/core/workthread/board.js';
 
 async function makeTempRoot(): Promise<string> {
   return mkdtemp(join(tmpdir(), 'agentdev-board-'));
@@ -414,6 +415,87 @@ describe('WorkThreadBoard', () => {
     await rm(join(board.boardsDir, `${wt.threadId}.board.json`));
     expect(await board.getStates([wt.threadId])).toEqual(new Map([[wt.threadId, null]]));
     expect(await board.getState(wt.threadId)).toBeNull();
+  });
+
+  it('getSummaries returns current board scalars for threads with a board, null otherwise, and retains no event bodies', async () => {
+    const { core, board } = makeBoardFixtures(root);
+    const withBoard = await core.start({ sessionRef: { agentId: 'summary', sessionId: 'summary-has' } });
+    const withoutBoard = await core.start({ sessionRef: { agentId: 'summary', sessionId: 'summary-none' } });
+    await board.recordRuntimeEvent({
+      agentId: 'summary', sessionId: 'summary-has', runtimeInstanceId: 'runtime-1',
+      event: { type: 'turn.started', turn: 5 },
+    });
+    await board.recordRuntimeEvent({
+      agentId: 'summary', sessionId: 'summary-has', runtimeInstanceId: 'runtime-1',
+      event: { type: 'item.completed', item: { id: 'i1', type: 'agent_message', text: 'x'.repeat(8192) } },
+    });
+    const scalarsOf = (state: WorkThreadBoardState) => ({
+      workThreadId: state.workThreadId, mode: state.mode, status: state.status,
+      revision: state.revision, createdAt: state.createdAt, updatedAt: state.updatedAt,
+    });
+    // 完整状态读缓存是私有实现细节，这里直接窥视：断言的是「读摘要不常驻
+    // 事件体」这一内存契约，从公开返回值上观察不到。
+    const stateCache = board as unknown as { _stateCache: Map<string, unknown> };
+
+    // 写入运行时事件（recordRuntimeEvent）会在读出变更前的完整状态后写盘：
+    // 这份旧状态不得留在读缓存里。每个执行过的线程都走这条路径。
+    expect(stateCache._stateCache.size).toBe(0);
+
+    const ids = [withBoard.threadId, withoutBoard.threadId, 'wt-unknown', withBoard.threadId];
+    const summaries = await board.getSummaries(ids);
+    // 入参去重后全覆盖；没有看板文件的线程为 null，与 getStates 同语义
+    expect([...summaries.keys()].sort()).toEqual([withBoard.threadId, withoutBoard.threadId, 'wt-unknown'].sort());
+    expect(summaries.get(withoutBoard.threadId)).toBeNull();
+    expect(summaries.get('wt-unknown')).toBeNull();
+    // 状态来自看板状态机：turn.started 之后是 running
+    expect(summaries.get(withBoard.threadId)).toMatchObject({ workThreadId: withBoard.threadId, status: 'running' });
+    // 读摘要之后完整状态缓存仍是空的
+    expect(stateCache._stateCache.size).toBe(0);
+    // 空入参返回空结果
+    expect((await board.getSummaries([])).size).toBe(0);
+    // 标量字段与 getState 读到的完整状态一致
+    expect(summaries.get(withBoard.threadId)).toEqual(scalarsOf((await board.getState(withBoard.threadId))!));
+
+    // 看板变更后摘要随文件失效，不返回旧状态
+    await board.recordRuntimeEvent({
+      agentId: 'summary', sessionId: 'summary-has', runtimeInstanceId: 'runtime-1',
+      event: { type: 'turn.completed', turn: 5 },
+    });
+    expect((await board.getSummaries([withBoard.threadId])).get(withBoard.threadId)?.status).toBe('idle');
+
+    // 看板文件消失后为 null
+    await rm(join(board.boardsDir, `${withBoard.threadId}.board.json`));
+    expect(await board.getSummaries([withBoard.threadId])).toEqual(new Map([[withBoard.threadId, null]]));
+
+    // 目录不可读（rootDir 下没有 boards/）时不预筛，逐文件读取的结果同样是 null
+    const { board: bareBoard } = makeBoardFixtures(join(root, 'no-boards-dir'));
+    expect(await bareBoard.getSummaries(['wt-unknown'])).toEqual(new Map([['wt-unknown', null]]));
+  });
+
+  it('getSummaries reflects a board file changed on disk after its full state was read', async () => {
+    const { core, board } = makeBoardFixtures(root);
+    const wt = await core.start({ sessionRef: { agentId: 'summary', sessionId: 'summary-external' } });
+    await board.recordRuntimeEvent({
+      agentId: 'summary', sessionId: 'summary-external', runtimeInstanceId: 'runtime-1',
+      event: { type: 'turn.started', turn: 1 },
+    });
+    expect((await board.getSummaries([wt.threadId])).get(wt.threadId)?.status).toBe('running');
+    // 完整状态被读过一次：读缓存里现在有一份 status=running 的完整状态
+    expect((await board.getState(wt.threadId))?.status).toBe('running');
+
+    // 另一个进程直接改写了看板文件（同一数据根被多个进程共享是常态）
+    const filePath = join(board.boardsDir, `${wt.threadId}.board.json`);
+    const onDisk = JSON.parse(await readFile(filePath, 'utf8')) as WorkThreadBoardState;
+    const externallyWritten: WorkThreadBoardState = {
+      ...onDisk, status: 'idle', revision: onDisk.revision + 1, updatedAt: onDisk.updatedAt + 1,
+    };
+    await writeFile(filePath, JSON.stringify(externallyWritten), 'utf8');
+
+    // 摘要必须反映磁盘上的新内容，不能停在缓存里的 running
+    expect((await board.getSummaries([wt.threadId])).get(wt.threadId)).toMatchObject({
+      status: 'idle', revision: externallyWritten.revision, updatedAt: externallyWritten.updatedAt,
+    });
+    expect((await board.getState(wt.threadId))?.status).toBe('idle');
   });
 
   it('board never writes back to anchor state', async () => {

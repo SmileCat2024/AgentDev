@@ -30,6 +30,7 @@ export type {
   WorkThreadBoardMode,
   WorkThreadBoardExecutionEvent,
   WorkThreadBoardState,
+  WorkThreadBoardSummary,
   WorkThreadBoardOptions,
 } from './board.js';
 

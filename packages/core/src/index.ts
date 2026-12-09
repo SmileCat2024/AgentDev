@@ -320,6 +320,7 @@ export type {
   WorkThreadBoardStatus,
   WorkThreadBoardMode,
   WorkThreadBoardState,
+  WorkThreadBoardSummary,
   WorkThreadBridge,
   WorkThreadDeliveryOutcome,
 } from './core/workthread/index.js';

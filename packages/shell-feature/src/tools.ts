@@ -81,10 +81,9 @@ let cachedBashPath: string | null = null;
  *
  * 查找顺序：
  * 1. configuredPath 参数（来自 manifest 配置）
- * 2. 环境变量 AGENTDEV_GIT_BASH_PATH
- * 3. 环境变量 SHELL（如果包含 bash）
- * 4. where bash（Windows）
- * 5. 常见安装位置
+ * 2. 非 Windows：$SHELL 或 /bin/bash
+ * 3. Windows：AGENTDEV_GIT_BASH_PATH、常见安装位置、where bash、由 where git 推导
+ * Windows 路径按优先级命中即返回，不启动不必要的查找进程。
  *
  * 返回 null 表示未找到（调用方应据此决定是否注册工具）。
  */
@@ -102,21 +101,19 @@ export function findGitBashPath(configuredPath?: string): string | null {
     return cachedBashPath;
   }
 
-  const candidates: string[] = [];
-
-  if (process.env.AGENTDEV_GIT_BASH_PATH) {
-    candidates.push(process.env.AGENTDEV_GIT_BASH_PATH);
+  const knownPaths = [
+    process.env.AGENTDEV_GIT_BASH_PATH,
+    'C:\\Program Files\\Git\\bin\\bash.exe',
+    'C:\\Program Files (x86)\\Git\\bin\\bash.exe',
+  ];
+  for (const candidate of knownPaths) {
+    if (candidate && existsSync(candidate)) return (cachedBashPath = candidate);
   }
-
-  candidates.push('C:\\Program Files\\Git\\bin\\bash.exe');
-  candidates.push('C:\\Program Files (x86)\\Git\\bin\\bash.exe');
 
   try {
     const result = execSync('where bash', { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
-    for (const line of result.split('\n').map(l => l.trim()).filter(Boolean)) {
-      if (line.toLowerCase().includes('git')) {
-        candidates.push(line);
-      }
+    for (const line of result.split('\n').map(l => l.trim())) {
+      if (line.toLowerCase().includes('git') && existsSync(line)) return (cachedBashPath = line);
     }
   } catch {
     // where 命令可能不可用
@@ -126,20 +123,12 @@ export function findGitBashPath(configuredPath?: string): string | null {
     const gitPath = execSync('where git', { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).split('\n')[0]?.trim();
     if (gitPath) {
       const derived = path.join(path.dirname(path.dirname(gitPath)), 'bin', 'bash.exe');
-      candidates.push(derived);
+      if (existsSync(derived)) return (cachedBashPath = derived);
     }
   } catch {
     // git 可能不在 PATH
   }
 
-  for (const candidate of candidates) {
-    if (candidate && existsSync(candidate)) {
-      cachedBashPath = candidate;
-      return cachedBashPath;
-    }
-  }
-
-  cachedBashPath = null;
   return null;
 }
 

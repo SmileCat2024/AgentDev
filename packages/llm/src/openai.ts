@@ -219,27 +219,29 @@ export class OpenAILLM implements LLMClient {
     this.client = new OpenAI({
       apiKey,
       baseURL: normalizeApiBaseUrl(baseUrl),
-      // 通过自定义 fetch 注入动态请求头，使 uuid / random 模式在每次请求时重新生成
-      ...(customHeaders && customHeaders.length > 0
-        ? {
-            fetch: (input: any, init: any) => {
-              init = init || {};
-              const headers = new Headers(init.headers);
-              for (const [k, v] of Object.entries(resolveCustomHeaders(customHeaders))) {
-                headers.set(k, v);
-              }
-              // The OpenAI SDK has already serialized the body and sets its
-              // own Content-Length.  Once a custom fetch forwards that header
-              // through Undici's ProxyAgent, Undici 7 rejects it before the
-              // request reaches the proxy (UND_ERR_INVALID_ARG).  Let the
-              // final fetch implementation calculate it after header
-              // injection instead.
-              headers.delete('content-length');
-              init.headers = headers;
-              return globalThis.fetch(input, init);
-            },
-          }
-        : {}),
+      // Always route through globalThis.fetch. The SDK's default transport on
+      // Node (openai v4: node-fetch + agentkeepalive) never touches Undici's
+      // global dispatcher, so a host-level proxy installed via
+      // setGlobalDispatcher is silently bypassed and the request goes direct.
+      // globalThis.fetch is the only path that honors the host dispatcher
+      // (proxy / timeouts / NO_PROXY). The wrapper also injects dynamic
+      // request headers so uuid / random modes resolve per request.
+      fetch: (input: any, init: any) => {
+        init = init || {};
+        const headers = new Headers(init.headers);
+        for (const [k, v] of Object.entries(resolveCustomHeaders(customHeaders))) {
+          headers.set(k, v);
+        }
+        // The OpenAI SDK has already serialized the body and sets its
+        // own Content-Length.  Once a custom fetch forwards that header
+        // through Undici's ProxyAgent, Undici 7 rejects it before the
+        // request reaches the proxy (UND_ERR_INVALID_ARG).  Let the
+        // final fetch implementation calculate it after header
+        // injection instead.
+        headers.delete('content-length');
+        init.headers = headers;
+        return globalThis.fetch(input, init);
+      },
     });
     this._modelName = modelName;
     this.maxTokens = maxTokens;

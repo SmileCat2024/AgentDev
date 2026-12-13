@@ -146,30 +146,31 @@ export class OpenAIResponsesLLM implements LLMClient {
     this.client = new OpenAI({
       apiKey,
       baseURL: normalizeApiBaseUrl(baseUrl),
-      ...(resolvedCustomHeaders.length > 0 || responsesProfile === 'codex'
-        ? {
-            fetch: (input: any, init: any) => {
-              init = init || {};
-              const headers = new Headers(init.headers);
-              for (const [k, v] of Object.entries(resolveCustomHeaders(resolvedCustomHeaders))) {
-                headers.set(k, v);
-              }
-              const routingHint = this.responsesProfile === 'codex'
-                ? readCodexRoutingHint(init.body)
-                : null;
-              if (routingHint) headers.set('x-codex-routing-hint', routingHint);
-              // The OpenAI SDK has already serialized the body and sets its
-              // own Content-Length.  Once a custom fetch forwards that header
-              // through Undici's ProxyAgent, Undici 7 rejects it before the
-              // request reaches the proxy (UND_ERR_INVALID_ARG).  Let the
-              // final fetch implementation calculate it after header
-              // injection instead.
-              headers.delete('content-length');
-              init.headers = headers;
-              return globalThis.fetch(input, init);
-            },
-          }
-        : {}),
+      // Always route through globalThis.fetch (see OpenAILLM for the reason:
+      // the SDK's default node-fetch transport bypasses the host dispatcher
+      // and therefore the proxy). Previously this was limited to presets with
+      // custom headers or the codex profile, which made every other
+      // OpenAI-protocol preset connect direct.
+      fetch: (input: any, init: any) => {
+        init = init || {};
+        const headers = new Headers(init.headers);
+        for (const [k, v] of Object.entries(resolveCustomHeaders(resolvedCustomHeaders))) {
+          headers.set(k, v);
+        }
+        const routingHint = this.responsesProfile === 'codex'
+          ? readCodexRoutingHint(init.body)
+          : null;
+        if (routingHint) headers.set('x-codex-routing-hint', routingHint);
+        // The OpenAI SDK has already serialized the body and sets its
+        // own Content-Length.  Once a custom fetch forwards that header
+        // through Undici's ProxyAgent, Undici 7 rejects it before the
+        // request reaches the proxy (UND_ERR_INVALID_ARG).  Let the
+        // final fetch implementation calculate it after header
+        // injection instead.
+        headers.delete('content-length');
+        init.headers = headers;
+        return globalThis.fetch(input, init);
+      },
     });
     this._modelName = modelName;
     this.maxTokens = maxTokens;

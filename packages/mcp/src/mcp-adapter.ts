@@ -4,11 +4,9 @@
  * 将 MCP 工具适配为现有 Tool 接口，保持架构一致性
  */
 
-import { createHash } from 'crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
 import { homedir } from 'os';
 import { join, resolve } from 'path';
-import { withImages } from '@agentdevjs/core';
+import { withImages, persistImageSnapshot } from '@agentdevjs/core';
 import type { Tool, ToolExecutionContext, ToolResultValue } from '@agentdevjs/core';
 
 const IMAGE_EXTENSIONS: Record<string, string> = {
@@ -139,17 +137,15 @@ export class MCPToolAdapter implements Tool {
     if (images.length > 0) {
       const storageDir = resolve(this.config.storageDir || join(homedir(), '.agentdev', 'images'));
       const attachments = images.map((c: any, index: number) => {
-        const ext = IMAGE_EXTENSIONS[c.mimeType];
         if (!Object.hasOwn(IMAGE_EXTENSIONS, c.mimeType)) {
           throw new Error(`Unsupported MCP image MIME type: ${c.mimeType}`);
         }
-        const data = Buffer.from(c.data, 'base64');
-        const hash = createHash('sha256').update(c.data).digest('hex').slice(0, 32);
-        const snapshotPath = join(storageDir, `${hash}.${ext}`);
-        mkdirSync(storageDir, { recursive: true });
-        if (!existsSync(snapshotPath) || !readFileSync(snapshotPath).equals(data)) {
-          writeFileSync(snapshotPath, data);
-        }
+        // 与宿主上传、read_image 共用入库函数：按内容哈希命名，字节一致不重写。
+        const { path: snapshotPath } = persistImageSnapshot({
+          storageDir,
+          data: Buffer.from(c.data, 'base64'),
+          mediaType: c.mimeType,
+        });
         return {
           path: snapshotPath,
           mediaType: c.mimeType,

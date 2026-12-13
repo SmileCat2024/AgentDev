@@ -102,8 +102,8 @@ export { HooksRegistry } from './core/hooks-registry.js';
 export { system, user, assistant, toolResult, createMessage } from './core/message.js';
 
 // 工具图片注入
-export { withImages, isWithImagesResult } from './core/tool-result-images.js';
-export type { WithImagesResult } from './core/tool-result-images.js';
+export { withImages, isWithImagesResult, persistImageSnapshot } from './core/tool-result-images.js';
+export type { WithImagesResult, ImageSnapshot, ImageSnapshotInput } from './core/tool-result-images.js';
 
 // 工具 display 分离（文本给 LLM，富数据给前端渲染）
 export { withDisplay, isWithDisplayResult } from './core/tool-result-display.js';

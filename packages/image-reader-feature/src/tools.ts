@@ -5,11 +5,10 @@
  * 支持常见图片格式：PNG、JPEG、GIF、WebP、BMP。
  */
 
-import { createHash } from 'crypto';
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'fs';
+import { existsSync, readFileSync, statSync } from 'fs';
 import { homedir } from 'os';
 import { join, resolve } from 'path';
-import { createTool, withImages } from '@agentdevjs/core';
+import { createTool, withImages, persistImageSnapshot } from '@agentdevjs/core';
 import type { Tool } from '@agentdevjs/core';
 
 /** 扩展名 → MIME 类型映射（不含 SVG：视觉模型服务商不支持 image/svg+xml，上传即报错） */
@@ -92,17 +91,10 @@ export function createReadImageTool(options: ReadImageToolOptions = {}): Tool {
         return `错误：不支持的图片格式 .${ext}，支持的格式：${SUPPORTED_EXTS.map(e => '.' + e).join(', ')}`;
       }
 
-      // 调用时固化内容快照：与 Claw 用户上传一致，使用 base64 内容哈希命名。
-      // 消息只引用受管副本，因此原文件后续移动、删除或覆盖不会改变历史上下文。
-      const data = readFileSync(absPath);
-      const base64 = data.toString('base64');
-      const hash = createHash('sha256').update(base64).digest('hex').slice(0, 32);
-      const storageExt = mediaType === 'image/jpeg' ? 'jpg' : ext;
-      const snapshotPath = resolve(storageDir, `${hash}.${storageExt}`);
-      mkdirSync(storageDir, { recursive: true });
-      if (!existsSync(snapshotPath) || !readFileSync(snapshotPath).equals(data)) {
-        writeFileSync(snapshotPath, data);
-      }
+      // 调用时固化内容快照：与其他产图方（宿主上传、MCP 图片）共用入库函数，
+      // 字节相同的图片落到同一个文件。消息只引用受管副本，因此原文件后续
+      // 移动、删除或覆盖不会改变历史上下文。
+      const snapshotPath = persistImageSnapshot({ storageDir, data: readFileSync(absPath), mediaType }).path;
 
       return withImages(
         `已读取图片文件: ${absPath}（${(stat.size / 1024).toFixed(0)} KB, ${mediaType}）`,

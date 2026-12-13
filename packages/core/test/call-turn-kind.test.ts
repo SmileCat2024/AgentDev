@@ -76,6 +76,29 @@ describe('onCall turn identity (kind: user | reminder)', () => {
     expect(probe.captured[0]!.input).toBe('[后台任务 bg-1 运行中]');
   });
 
+  it('exposes the turn identity (kind) to CallStart hooks', async () => {
+    const probe = new CallStartProbeFeature();
+    const agent = new Agent({ llm: new ImmediateLLM(), maxTurns: 1 });
+    agent.use(probe as any);
+
+    await agent.onCall('hello', undefined, undefined, undefined, { kind: 'user' });
+    await agent.onCall('[后台任务 bg-1 运行中]', undefined, undefined, undefined, { kind: 'reminder', source: 'shell' });
+    await agent.onCallDetailed('', [], [], undefined, { kind: 'resume' });
+
+    // feature 据此区分"这一轮是不是用户在说话"，不必从 metadata 的命名空间反推
+    expect(probe.captured.map(ctx => ctx!.turnKind)).toEqual(['user', 'reminder', 'resume']);
+  });
+
+  it('reports an unmarked turn as a user turn', async () => {
+    const probe = new CallStartProbeFeature();
+    const agent = new Agent({ llm: new ImmediateLLM(), maxTurns: 1 });
+    agent.use(probe as any);
+
+    await agent.onCall('hello');
+
+    expect(probe.captured[0]!.turnKind).toBe('user');
+  });
+
   it('round-trips the reminder message through context serialization', async () => {
     const agent = new Agent({ llm: new ImmediateLLM(), maxTurns: 1 });
     await agent.onCall('[后台任务 bg-1 已完成]', undefined, undefined, undefined, { kind: 'reminder', source: 'shell' });

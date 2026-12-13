@@ -3,7 +3,7 @@
  * 定义 Agent 生命周期钩子相关的类型
  */
 
-import type { ToolCall, Tool, LLMResponse, CallTurnOptions } from './types.js';
+import type { ToolCall, Tool, LLMResponse, CallTurnOptions, TurnKind } from './types.js';
 import { type Context, type ToolExecResult } from './context.js';
 import type { Agent } from './agent.js';
 import type { AgentFeature } from './feature.js';
@@ -172,6 +172,19 @@ export interface CallStartContext {
    * 两个入口互斥，消费方不会重复收到同一条消息的 metadata。
    */
   metadata?: Record<string, unknown>;
+  /**
+   * 本条输入的身份，即 onCall 的 options.kind：'user' 用户输入、'reminder'
+   * 机器通报唤醒、'resume' 空消息续跑。
+   *
+   * 判断"这一轮是不是用户在说话"只看这个字段，不要从 metadata 的某个命名
+   * 空间反推：那是按触发源逐个枚举的黑名单，每多一种机器触发源（网络错误
+   * 重试段、非 shell 的唤醒）就漏一种。
+   *
+   * 可选只为兼容手工构造本上下文的旧宿主与测试；onCall 路径总是携带
+   * （未声明 kind 的输入为 'user'）。字段缺席按用户输入理解。新会话落盘
+   * 前的 preInjectCallStart 没有输入，不携带该字段。
+   */
+  turnKind?: TurnKind;
 }
 
 /**

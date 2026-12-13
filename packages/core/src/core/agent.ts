@@ -10,7 +10,7 @@
  * - ReAct 循环移至 agent/react-loop.ts
  */
 
-import type { AgentConfig, Message, HookInspectorSnapshot, UsageInfo, ModelUsageKey, AgentOverviewSnapshot, ImageInput, LLMMeta, ModelPresetResolver, CallTurnOptions, InputReceiptIdentity } from './types.js';
+import type { AgentConfig, Message, HookInspectorSnapshot, UsageInfo, ModelUsageKey, AgentOverviewSnapshot, ImageInput, LLMMeta, ModelPresetResolver, CallTurnOptions, TurnKind, InputReceiptIdentity } from './types.js';
 import { getPackageInfoFromSource, type AgentFeature, type FeatureInitContext, type ContextInjector, type RestoreOrigin } from './feature.js';
 import type { TemplateSource, PlaceholderContext } from '../template/types.js';
 import { ToolRegistry } from './tool.js';
@@ -684,6 +684,9 @@ class AgentBase {
     this.persistentContext = context;
     const nextCallIndex = this._callIndex + 1;
     const isFirstCall = nextCallIndex === 0;
+    // 输入身份随 CallStart 两个入口（正向钩子与反向钩子）透传给 feature：
+    // 未声明 kind 的输入即用户输入。落地形态在下方按同一值分流。
+    const turnKind: TurnKind = options?.kind ?? 'user';
     const callStartTime = Date.now();
     const callId = Date.now();
 
@@ -731,7 +734,7 @@ class AgentBase {
       // 触发 onCallStart（正向钩子）
       await executeHook(
         this,
-        () => (this as any).onCallStart({ input, context, isFirstCall, ...(metadata ? { metadata } : {}) }),
+        () => (this as any).onCallStart({ input, context, isFirstCall, turnKind, ...(metadata ? { metadata } : {}) }),
         { hookName: 'onCallStart', input }
       );
 
@@ -778,7 +781,7 @@ class AgentBase {
       }
 
       // 执行反向钩子，Feature 可以在此期间修改 _pendingInput
-      await this.hooksRegistry.executeVoid(CoreLifecycle.CallStart, { input, context, isFirstCall, agent: this, ...(metadata ? { metadata } : {}) });
+      await this.hooksRegistry.executeVoid(CoreLifecycle.CallStart, { input, context, isFirstCall, turnKind, agent: this, ...(metadata ? { metadata } : {}) });
       this.syncRegisteredToolsToDebug();
       this.pushInspectorSnapshot();
 

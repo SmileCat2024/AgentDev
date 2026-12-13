@@ -245,25 +245,31 @@ export class TodoFeature implements AgentFeature {
   /**
    * Call 开始时注入完整任务计划
    *
-   * 触发时机：每次用户发送新消息、Agent 开始处理时
+   * 触发时机：用户发送新消息、Agent 开始处理时
    * 处理逻辑：
    * 1. 首次调用跳过（还没有任务）
-   * 2. 无待执行任务时跳过
-   * 3. 有待执行任务时注入完整任务列表（与写操作后的注入同构，
+   * 2. 非用户输入开启的 call 跳过（机器通报唤醒、空消息续跑）
+   * 3. 无待执行任务时跳过
+   * 4. 有待执行任务时注入完整任务列表（与写操作后的注入同构，
    *    保证被跳过或搁置的任务对模型持续可见）
-   * 4. 重置 no-todo 计数器（新一轮用户交互）
+   * 5. 重置 no-todo 计数器（新一轮用户交互）
    */
   async onCallStart(ctx: CallStartContext): Promise<void> {
-    // 每个新 call 都开启新的提醒周期；即使后续因首次调用、后台唤醒或无任务而跳过注入，也要重置计数。
+    // 每个新 call 都开启新的提醒周期；即使后续因首次调用、非用户输入或无任务而跳过注入，也要重置计数。
     this.consecutiveNoTodoTurns = 0;
     this.reminderCount = 0;
 
     // 首次调用不注入
     if (ctx.isFirstCall) return;
 
-    // bg reminder 唤醒的 call（user-turn metadata 带 shell 命名空间）跳过注入：
-    // 后台汇报自带全部信息，唤醒的 call 不该被催"继续推进任务计划"（ADR-0019）。
-    if (ctx.metadata?.shell !== undefined) return;
+    // 只在用户输入开启的 call 注入。机器触发的 call 不带新的用户意图：
+    // 后台汇报唤醒（reminder）自带全部信息，唤醒的 call 不该被催"继续推进
+    // 任务计划"（ADR-0019）；空消息续跑（resume，如网络错误后的重试段）凭
+    // 既有上下文继续，上一份计划还在，重复注入同一份只是噪声（历史缺陷：
+    // 重试预算内每段各注入一次）。判定依据是输入身份 turnKind，而不是
+    // metadata 里的某个命名空间——按触发源枚举是黑名单，漏一种就多注一种。
+    // turnKind 缺席（手工构造上下文的旧宿主）按用户输入处理。
+    if (ctx.turnKind !== undefined && ctx.turnKind !== 'user') return;
 
     // 检查是否有待执行任务
     const hasActiveTasks = Array.from(this.tasks.values()).some(

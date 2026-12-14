@@ -36,7 +36,7 @@ describe('OpenAI Responses compilation', () => {
     expect(compiled.max_output_tokens).toBe(512);
   });
 
-  it('should compile tool calls and assistant history with reasoning', () => {
+  it('should compile tool calls and assistant history without replaying local reasoning', () => {
     const messages: Message[] = [
       { role: 'user', content: '查天气' },
       {
@@ -55,11 +55,40 @@ describe('OpenAI Responses compilation', () => {
 
     expect(functionCallOutput).toBeDefined();
     expect(functionCallOutput.call_id).toBe('tool_1');
-    expect(compiled.input.some((item) => item.type === 'reasoning')).toBe(true);
+    expect(compiled.input.some((item) => item.type === 'reasoning')).toBe(false);
     expect(functionCall).toBeDefined();
     expect(functionCall.call_id).toBe('tool_1');
     expect('id' in functionCall).toBe(false);
     expect('status' in functionCall).toBe(false);
+  });
+
+  it('should not replay synthetic reasoning items on the standard profile', () => {
+    const compiled = compileContextForOpenAIResponses(
+      [
+        { role: 'user', content: 'First turn' },
+        {
+          role: 'assistant',
+          content: 'First answer',
+          reasoning: 'Local reasoning summary',
+          thinkingBlocks: [
+            { signature: 'rs_abc123', thinking: 'Local thinking block' },
+            { signature: 'rs_def456', thinking: 'Another thinking block' },
+          ],
+        },
+        { role: 'user', content: 'Second turn' },
+      ],
+      [],
+      { modelName: 'gpt-5.6' },
+    );
+
+    expect(compiled.input.some((item) => item.type === 'reasoning')).toBe(false);
+    expect(JSON.stringify(compiled.input)).not.toContain('reasoning-0');
+    expect(compiled.input[1]).toEqual({
+      type: 'message',
+      role: 'assistant',
+      content: [{ type: 'output_text', text: 'First answer', annotations: [] }],
+    });
+    expect('id' in compiled.input[1]).toBe(false);
   });
 
   it('should not invent output item ids for assistant text history', () => {

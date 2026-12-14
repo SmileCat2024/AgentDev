@@ -711,35 +711,16 @@ function compileAssistantMessageToResponsesItems(
   responsesProfile: OpenAIResponsesProfile,
 ): any[] {
   const items: any[] = [];
-  const reasoningParts: string[] = [];
 
-  if (typeof message.reasoning === 'string' && message.reasoning.trim()) {
-    reasoningParts.push(message.reasoning.trim());
-  }
-
-  if (Array.isArray(message.thinkingBlocks)) {
-    for (const block of message.thinkingBlocks) {
-      if (block?.thinking?.trim()) {
-        reasoningParts.push(block.thinking.trim());
-      }
-    }
-  }
-
-  // Codex reasoning summaries are output-only display data. Without the
-  // server-issued encrypted_content they cannot be replayed as input items;
-  // synthetic id/status fields cause a 400 on the next turn.
-  if (reasoningParts.length > 0 && responsesProfile !== 'codex') {
-    items.push({
-      type: 'reasoning',
-      id: `reasoning-${items.length}`,
-      summary: reasoningParts.map((text) => ({
-        type: 'summary_text',
-        text,
-      })),
-      status: 'completed',
-    });
-  }
-
+  // Reasoning summaries (message.reasoning / thinkingBlocks text) are display
+  // data, not replayable input items, so neither profile emits a reasoning item
+  // here. A valid replay needs the server-issued `rs_...` id together with its
+  // `encrypted_content`; a synthetic id such as `reasoning-N` is rejected with
+  // a 400 as soon as `store` is enabled (the default). Assistant messages below
+  // also carry no `msg_...` id, which is what makes omitting the reasoning item
+  // legal: if an assistant message ever gains an id, the matching reasoning item
+  // must be replayed with it, otherwise OpenAI answers with
+  // "message was provided without its required reasoning item".
   if (typeof message.content === 'string' && message.content.trim()) {
     items.push({
       type: 'message',

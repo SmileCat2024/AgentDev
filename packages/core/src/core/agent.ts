@@ -49,7 +49,6 @@ import {
 } from './session-store.js';
 import { convertLegacyRollbackEntry, SESSION_SNAPSHOT_FORMAT_VERSION } from './session-format.js';
 import type { RollbackConversionAnchor } from './session-format.js';
-import type { ContextBoundaryV2 } from './context.js';
 import { UsageStats } from './usage.js';
 import type {
   ToolContext,
@@ -758,6 +757,20 @@ class AgentBase {
         inputPreview: input.slice(0, 160),
       });
 
+      // ADR-0074 D6：checkpoint 边界与运行态快照在本轮任何写入之前捕获
+      // （激活派发、CallStart 钩子、输入落位都属于本轮内容）。回退截到
+      // 该边界即整轮连同本轮注入一起消失，下一次调用的 CallStart 重新
+      // 产出本轮投影。边界与运行态必须一起前移：只移边界会让一次性
+      // 状态变更留在快照里，回退后不再重注。
+      // runtimeState.callIndex 记上一轮编号（N-1），与本 checkpoint 的
+      // callIndex（N）配对：此刻本轮尚未开始。
+      const preCallBoundary = context.captureBoundary();
+      const preCallRuntimeState = await this.captureRuntimeStateWithoutContext(this._callIndex - 1);
+      let finalInput: string | undefined;
+      // ReAct 循环结果提级：catch 路径（钩子抛错等）仍需读取已消费的
+      // busy 排队输入身份，保证异常回退时关联不丢（ADR-0031 步骤一）
+      let reactResult: ReActResult | undefined;
+
       // 触发 onCallStart（正向钩子）
       await executeHook(
         this,
@@ -765,12 +778,6 @@ class AgentBase {
         { hookName: 'onCallStart', input }
       );
 
-      let preCallBoundary: ContextBoundaryV2 | undefined;
-      let preCallRuntimeState: RuntimeStateWithoutContext | undefined;
-      let finalInput: string | undefined;
-      // ReAct 循环结果提级：catch 路径（钩子抛错等）仍需读取已消费的
-      // busy 排队输入身份，保证异常回退时关联不丢（ADR-0031 步骤一）
-      let reactResult: ReActResult | undefined;
       try {
       // ========== CallStart 反向钩子 ==========
       // 在系统提示词之后、用户输入之前调用，确保 Feature 可以正确注入消息
@@ -788,11 +795,6 @@ class AgentBase {
       await this.hooksRegistry.executeVoid(CoreLifecycle.CallStart, { input, context, isFirstCall, turnKind, agent: this, ...(metadata ? { metadata } : {}) });
       this.syncRegisteredToolsToDebug();
       this.pushInspectorSnapshot();
-
-      // 在 CallStart 钩子之后、用户消息之前捕获边界，
-      // 确保 checkpoint 包含 Feature 注入的内容（CLAUDE.md、交接摘要等）。
-      preCallBoundary = context.captureBoundary();
-      preCallRuntimeState = await this.captureRuntimeStateWithoutContext(this._callIndex - 1);
 
       // 发送 call.start 通知（供前端消费 agent 运行状态）
       try {
@@ -1591,13 +1593,17 @@ class AgentBase {
 
   private async consumeQueuedInput(context: Context, input: StagedInputReceipt, acknowledge: NonNullable<CallTurnOptions['acknowledgeInputReceipt']>): Promise<boolean> {
     if (!await this.confirmStagedInput(input, acknowledge)) return false;
+    // ADR-0074 D6：插话锚点先于本轮派发（激活 / metadata），边界不含本轮注入行。
+    let interjectionTurn: number | undefined;
+    if (input.kind !== 'reminder' && input.kind !== 'resume') {
+      interjectionTurn = await this.captureInterjectionCheckpoint(input.text, context);
+    }
     if (input.activations?.length) await this.dispatchTurnActivations(input.activations, context);
     if (input.metadata && Object.keys(input.metadata).length) await this.dispatchTurnMetadata(input.metadata, context);
     if (input.kind === 'reminder') {
       context.addSystemMessage(input.text, this._callIndex, input.source, undefined, input.timestamp, input.receipt);
     } else if (input.kind !== 'resume') {
-      const turn = await this.captureInterjectionCheckpoint(input.text, context);
-      context.addUserMessage(input.text, turn, input.images, input.timestamp, undefined, undefined, input.receipt);
+      context.addUserMessage(input.text, interjectionTurn!, input.images, input.timestamp, undefined, undefined, input.receipt);
     }
     await this.persistPublishedInput(input.receipt);
     return input.kind !== 'resume';

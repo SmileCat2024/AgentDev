@@ -999,6 +999,16 @@ export class ReActLoopRunner {
           // 排队消息在 call 内注入（不触发新 onCall），其携带的能力激活
           // 通知与自由元数据在此消息落地点派发给对应 feature（与 call
           // 边界的 CallStartContext 入口互斥：一条消息只走其一）
+          // ADR-0074 D6：插话锚点在本轮派发（激活 / metadata）之前捕获，
+          // 锚点边界不包含本轮注入行；回退到锚点时这些行随本轮一起消失。
+          let interjectionTurn: number | undefined;
+          if (qi.kind !== 'reminder' && qi.kind !== 'resume') {
+            // 插话锚点：同轮内排队消息注入前建 checkpoint（callIndex 取
+            // N+1-2^-k 二分序列），否则「回退到插话」只能落到轮边界 =
+            // 整轮从头回退。消息 turn 用锚点 callIndex，与 lease 的
+            // availableCallIndices 同源，前端可直接寻址。
+            interjectionTurn = await this.agent.captureInterjectionCheckpoint(qi.text, context);
+          }
           if (qi.capabilityActivations?.length) {
             await this.agent.dispatchTurnActivations(qi.capabilityActivations, context);
           }
@@ -1015,14 +1025,9 @@ export class ReActLoopRunner {
           if (qi.kind === 'reminder') {
             context.addSystemMessage(qi.text, callIndex, qi.source, undefined, qi.timestamp);
           } else {
-            // 插话锚点：同轮内排队消息注入前建 checkpoint（callIndex 取
-            // N+1-2^-k 二分序列），否则「回退到插话」只能落到轮边界 =
-            // 整轮从头回退。消息 turn 用锚点 callIndex，与 lease 的
-            // availableCallIndices 同源，前端可直接寻址。
-            const interjectionTurn = await this.agent.captureInterjectionCheckpoint(qi.text, context);
             // 用户消息盖入队时刻（真实发送时刻）：busy 排队等待消费期间的
             // Date.now() 偏晚，不能作为"输入发生时间"。
-            context.addUserMessage(qi.text, interjectionTurn, qi.images, qi.timestamp);
+            context.addUserMessage(qi.text, interjectionTurn!, qi.images, qi.timestamp);
           }
           if (qi.sourceRef) {
             consumedSourceRefs.push(qi.sourceRef);

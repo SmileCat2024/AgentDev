@@ -11,6 +11,7 @@
  */
 import { test } from 'vitest';
 import assert from 'node:assert/strict';
+import { CONTINUITY_PACKAGE_SCHEMA_VERSION } from '../src/index.js';
 import type {
   // 001：usage 类型族
   UsageInfo,
@@ -33,10 +34,11 @@ import type {
   SessionTransformation,
   TransformInput,
   TransformContext,
+  ContinuityPackage,
   SuccessorSeed,
   SessionSeedMessage,
   SessionContinuityEntry,
-} from '../index.js';
+} from '../src/index.js';
 
 test('001: usage 类型族可从入口解析', () => {
   const usage: UsageInfo = { inputTokens: 1, outputTokens: 2, totalTokens: 3 };
@@ -115,29 +117,36 @@ test('003-fix: EnrichedMessage 引用闭包可从入口解析', () => {
 });
 
 test('005: Session Continuity 契约类型可从入口解析', () => {
-  // 最小 SuccessorSeed：schemaVersion 必填，seedMessages 为种子消息。
+  // 最小 SuccessorSeed（= ContinuityPackage）：schemaVersion 必填，content/states/identity 三段。
   const seed: SuccessorSeed = {
-    schemaVersion: 1,
-    seedMessages: [{ role: 'system', content: 'continuation' }],
+    schemaVersion: CONTINUITY_PACKAGE_SCHEMA_VERSION,
+    content: { seedMessages: [{ role: 'system', content: 'continuation' }] },
+    states: [],
+    identity: {},
   };
-  assert.equal(seed.schemaVersion, 1);
-  assert.equal(seed.seedMessages[0].content, 'continuation');
+  assert.equal(seed.schemaVersion, CONTINUITY_PACKAGE_SCHEMA_VERSION);
+  assert.equal(seed.content.seedMessages[0].content, 'continuation');
 
-  // 完整 SuccessorSeed：按 handoff JSON v1 蓝本框架化的全部可选载荷。
-  const fullSeed: SuccessorSeed = {
-    schemaVersion: 1,
-    seedMessages: [{ role: 'assistant', content: 'ok', turn: 3 }],
-    featureContinuity: [
+  // 完整 ContinuityPackage：对话内容 + feature 状态 + 身份连续 + 宿主簿记独立段。
+  const fullSeed: ContinuityPackage = {
+    schemaVersion: CONTINUITY_PACKAGE_SCHEMA_VERSION,
+    content: {
+      seedMessages: [{ role: 'assistant', content: 'ok', turn: 3 }],
+      importantFiles: ['src/core/continuity/index.ts'],
+      importantSkills: ['implement'],
+      fileRanges: { 'src/core/continuity/index.ts': '1-160' },
+      sourceSummary: 'summary',
+    },
+    states: [
       { featureName: 'todo', protocol: 'example.feature-continuity.v1', state: { tasks: [] } },
     ],
-    importantFiles: ['src/core/continuity/index.ts'],
-    importantSkills: ['implement'],
-    fileRanges: { 'src/core/continuity/index.ts': '1-160' },
-    meta: { sourceSessionId: 's1' },
+    identity: { packageId: 'pkg-1', sourceSessionId: 's1', mode: 'summary-message', sourceCallIndex: 3 },
+    bookkeeping: { policy: { strategy: 'summarized-nine-section' }, stats: {} },
   };
-  assert.equal(fullSeed.importantFiles!.length, 1);
-  assert.equal(fullSeed.featureContinuity?.[0].protocol, 'example.feature-continuity.v1');
-  assert.equal(fullSeed.fileRanges?.['src/core/continuity/index.ts'], '1-160');
+  assert.equal(fullSeed.content.importantFiles!.length, 1);
+  assert.equal(fullSeed.states[0].protocol, 'example.feature-continuity.v1');
+  assert.equal(fullSeed.content.fileRanges?.['src/core/continuity/index.ts'], '1-160');
+  assert.equal(fullSeed.identity.sourceSessionId, 's1');
 
   // 窄契约输入：sourceSnapshot 复用 session-store 快照，policy 为自由策略面。
   const input: TransformInput = {
@@ -161,6 +170,7 @@ test('005: Session Continuity 契约类型可从入口解析', () => {
       },
     },
   };
+  assert.ok(ctx.llm);
 
   // 变换窄契约：id + transform(input, ctx) → Promise<SuccessorSeed>。
   const transformation: SessionTransformation = {
@@ -171,13 +181,13 @@ test('005: Session Continuity 契约类型可从入口解析', () => {
   };
   assert.equal(transformation.id, 'agentdev.summary');
 
-  // 契约-级检查：SuccessorSeed / SessionSeedMessage 的键集合不包含任何 Claw 私有概念。
-  const seedKeys = new Set(['schemaVersion', 'seedMessages', 'featureContinuity', 'importantFiles', 'importantSkills', 'fileRanges', 'meta']);
+  // 契约-级检查：接续包顶层键集合不包含任何 Claw 私有概念。
+  const seedKeys = new Set(['schemaVersion', 'content', 'states', 'identity', 'bookkeeping']);
   for (const key of Object.keys(seed)) {
-    assert.ok(seedKeys.has(key), `unexpected SuccessorSeed key: ${key}`);
+    assert.ok(seedKeys.has(key), `unexpected ContinuityPackage key: ${key}`);
   }
   const messageKeys = new Set(['role', 'content', 'turn', 'toolCallId', 'toolCalls', 'reasoning', 'thinkingBlocks', 'images', 'tag']);
-  for (const key of Object.keys(seed.seedMessages[0])) {
+  for (const key of Object.keys(seed.content.seedMessages[0])) {
     assert.ok(messageKeys.has(key), `unexpected SessionSeedMessage key: ${key}`);
   }
   // 窄契约输入/输出类型均为 framework 中性概念；显式引用种子消息承载类型以防改名遗漏。

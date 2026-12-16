@@ -169,9 +169,11 @@ describe('ADR-0074 D6 checkpoint boundary precedes turn injections', () => {
 
     await agent.constructContext({
       seed: {
-        handoff: {
-          packageId: 'pkg-boundary-base',
-          seedMessages: [{ role: 'user', content: 'SEED_BASE' }],
+        package: {
+          schemaVersion: 2,
+          content: { seedMessages: [{ role: 'user', content: 'SEED_BASE' }] },
+          states: [],
+          identity: { packageId: 'pkg-boundary-base' },
         },
       },
     });

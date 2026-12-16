@@ -4,11 +4,11 @@
 
 export type {
   ContextSeedMessage as HandoffSeedMessage,
-  ContextSeedPayload as HandoffSeedPayload,
   ContextSeedAppendix as HandoffSeedAppendix,
   ContextSeedConfig as HandoffSeedFeatureConfig,
   ContextSeedInjectionFacts as HandoffSeedInjectionFacts,
 } from '../../core/context-seed.js';
+export type { ContinuityPackage as HandoffSeedPayload } from '../../core/continuity/package.js';
 
 /**
  * 注入事实快照（ADR-0024 PR-3 marker 注入侧）。

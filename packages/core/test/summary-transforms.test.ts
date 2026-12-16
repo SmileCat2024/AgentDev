@@ -18,6 +18,7 @@ import {
   TrimTranscriptWithSummaryTransformation,
 } from '../src/core/continuity/transforms/index.js';
 import type { TransformContext } from '../src/core/continuity/index.js';
+import { CONTINUITY_PACKAGE_SCHEMA_VERSION } from '../src/core/continuity/package.js';
 
 function makeSnapshot(messages: any[]): AgentSessionSnapshot {
   return {
@@ -254,14 +255,15 @@ describe('SummaryTransformation', () => {
     ]);
     const seed = await t.transform({ sourceSnapshot: snapshot }, { llm: makeLLM('summary of work') });
 
-    assert.equal(seed.schemaVersion, 1);
-    assert.equal(seed.seedMessages.length, 1);
-    assert.equal(seed.seedMessages[0].role, 'system');
-    assert.ok(seed.seedMessages[0].content.includes('summary of work'));
-    assert.deepEqual(seed.importantFiles, ['a.ts']);
-    assert.equal((seed.meta as any).mode, 'summarized-nine-section');
-    assert.equal((seed.meta as any).summaryShape, 'claude-nine-section-v2');
-    assert.equal((seed.meta as any).compilerVersion, 'summarized-nine-section-v2');
+    assert.equal(seed.schemaVersion, CONTINUITY_PACKAGE_SCHEMA_VERSION);
+    assert.equal(seed.content.seedMessages.length, 1);
+    assert.equal(seed.content.seedMessages[0].role, 'system');
+    assert.ok(seed.content.seedMessages[0].content.includes('summary of work'));
+    assert.equal(seed.content.sourceSummary, 'summary of work');
+    assert.deepEqual(seed.content.importantFiles, ['a.ts']);
+    assert.equal(seed.identity.mode, 'summarized-nine-section');
+    assert.equal((seed.bookkeeping as any).summaryShape, 'claude-nine-section-v2');
+    assert.equal((seed.bookkeeping as any).compilerVersion, 'summarized-nine-section-v2');
   });
 
   it('declares seedBoundary: 全部产物为单一 summary 注入', async () => {
@@ -269,12 +271,12 @@ describe('SummaryTransformation', () => {
     const snapshot = makeSnapshot([{ role: 'user', content: 'task', turn: 0 }]);
     const seed = await t.transform({ sourceSnapshot: snapshot }, { llm: makeLLM('summary body') });
 
-    const boundary = seed.seedBoundary!;
-    assert.equal(boundary.seedMessageCount, seed.seedMessages.length, 'seedMessageCount 必须等于 seedMessages.length');
+    const boundary = seed.content.seedBoundary!;
+    assert.equal(boundary.seedMessageCount, seed.content.seedMessages.length, 'seedMessageCount 必须等于 seedMessages.length');
     assert.deepEqual(boundary.appendedInjection, [{ kind: 'summary', messageIndex: 0 }]);
-    assert.equal(seed.seedMessages[boundary.appendedInjection[0].messageIndex].role, 'system');
+    assert.equal(seed.content.seedMessages[boundary.appendedInjection[0].messageIndex].role, 'system');
     assert.ok(
-      seed.seedMessages[boundary.appendedInjection[0].messageIndex].content.includes('summary body'),
+      seed.content.seedMessages[boundary.appendedInjection[0].messageIndex].content.includes('summary body'),
       'messageIndex 必须指向摘要注入消息',
     );
   });
@@ -293,11 +295,12 @@ describe('TrimTranscriptWithSummaryTransformation', () => {
     const seed = await t.transform({ sourceSnapshot: snapshot }, { llm: makeLLM('appended summary') });
 
     // trimmed history + 1 appended summary seed
-    assert.ok(seed.seedMessages.length >= 2, 'should have trim messages plus appended summary');
-    const last = seed.seedMessages[seed.seedMessages.length - 1];
+    assert.ok(seed.content.seedMessages.length >= 2, 'should have trim messages plus appended summary');
+    const last = seed.content.seedMessages[seed.content.seedMessages.length - 1];
     assert.equal(last.role, 'system');
     assert.ok(last.content.includes('appended summary'));
-    assert.equal((seed.meta as any).mode, 'trim-transcript-with-summary');
+    assert.equal(seed.identity.mode, 'trim-transcript-with-summary');
+    assert.equal(seed.content.sourceSummary, 'appended summary');
   });
 
   it('declares seedBoundary: 保留 + 折叠注 + 1 条尾部摘要注入，账目自洽', async () => {
@@ -311,10 +314,10 @@ describe('TrimTranscriptWithSummaryTransformation', () => {
     ]);
     const seed = await t.transform({ sourceSnapshot: snapshot }, { llm: makeLLM('appended summary') });
 
-    const boundary = seed.seedBoundary!;
-    const stats = (seed.meta as any).trimStats;
+    const boundary = seed.content.seedBoundary!;
+    const stats = (seed.bookkeeping as any).trimStats;
     // 总数 = 实际 seedMessages 长度 = trim 账目（保留 + 折叠注）+ 1 条摘要注入
-    assert.equal(boundary.seedMessageCount, seed.seedMessages.length);
+    assert.equal(boundary.seedMessageCount, seed.content.seedMessages.length);
     assert.equal(
       boundary.seedMessageCount,
       stats.keptSeedMessageCount + stats.foldedToolNoteCount + 1,
@@ -324,8 +327,8 @@ describe('TrimTranscriptWithSummaryTransformation', () => {
     assert.equal(boundary.appendedInjection.length, 1);
     const [injection] = boundary.appendedInjection;
     assert.equal(injection.kind, 'summary');
-    assert.equal(injection.messageIndex, seed.seedMessages.length - 1, '摘要注入指向末位');
-    const target = seed.seedMessages[injection.messageIndex];
+    assert.equal(injection.messageIndex, seed.content.seedMessages.length - 1, '摘要注入指向末位');
+    const target = seed.content.seedMessages[injection.messageIndex];
     assert.equal(target.role, 'system');
     assert.ok(target.content.includes('appended summary'));
   });

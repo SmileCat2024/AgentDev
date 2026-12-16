@@ -1,18 +1,25 @@
 /**
- * Context Seed 安放（ADR-0074 D2/D3）。
+ * Context Seed 安放（ADR-0074 D2/D3/D7）。
  *
  * 种子是连续性边界交给新代的载荷，属于框架对构造包的消费，因此安放逻辑
- * 归框架构造步骤持有，不由 feature 在 CallStart 里注入。本模块从原
- * HandoffSeedFeature 抽出：seedMessages 重放、sourceSummary 标签、
- * importantFiles / importantSkills 重载块、appendix、注入事实与轮次号起点推进。
+ * 归框架构造步骤持有，不由 feature 在 CallStart 里注入。消费面是规范接续包
+ * `ContinuityPackage`：content（种子、摘要、重要文件/技能、附录）与
+ * identity（源会话 id、接续形态、轮次编号起点）。
  */
 
 import { existsSync, readFileSync } from 'fs';
 import { join, resolve, normalize, dirname } from 'path';
 import type { Context } from './context.js';
 import type { JsonValue } from './types.js';
-import type { ReplayableMessage } from './message.js';
 import { scanFilesAndSkills } from './continuity/transforms/summary.js';
+import {
+  validateContinuityPackage,
+  type ContinuityAppendix,
+  type ContinuityContent,
+  type ContinuityIdentity,
+  type ContinuityPackage,
+  type SessionSeedMessage,
+} from './continuity/package.js';
 import type { SkillFeature } from '../features/skill/index.js';
 
 const MAX_FILE_CHARS = 8000;
@@ -20,36 +27,17 @@ const MAX_TOTAL_FILE_CHARS = 30000;
 const MAX_SKILL_CHARS = 5000;
 const MAX_TOTAL_SKILL_CHARS = 15000;
 
-export type ContextSeedMessage = ReplayableMessage;
-
-export interface ContextSeedPayload {
-  packageId?: string;
-  sourceSessionId?: string;
-  sourceSummary?: string;
-  mode?: string;
-  seedMessages?: ContextSeedMessage[];
-  importantFiles?: string[];
-  importantSkills?: string[];
-  fileRanges?: Record<string, string>;
-  featureContinuity?: unknown;
-}
-
-/**
- * seed 注入事务末尾追加的宿主消息（如接续校准提醒）。
- *
- * 注入与 seed 同事务确定性发生，不依赖任何运行时探测；无 seed 内容的
- * runtime 不走注入路径，appendix 自然不触发。内容归属（如 [工程素养]
- * 前缀）由正文自表达。
- */
-export interface ContextSeedAppendix {
-  /** 注入正文（完整文本，含任何体系前缀，由宿主组装）。 */
-  content: string;
-}
+export type ContextSeedMessage = SessionSeedMessage;
+export type ContextSeedAppendix = ContinuityAppendix;
 
 export interface ContextSeedConfig {
-  handoff: ContextSeedPayload;
-  /** seed 与重要文件/技能重载注入完成后，末尾追加一条 system 消息（tag='reminder'）。 */
-  appendix?: ContextSeedAppendix;
+  /**
+   * 规范接续包（连续性边界产物）。
+   *
+   * `content` 与 `identity` 用于种子安放与轮次起点推进；`states` 由
+   * constructContext 的 `continuity` 导入路径消费（同一包，不重复造形状）。
+   */
+  package: ContinuityPackage;
 }
 
 /**
@@ -85,68 +73,43 @@ function cleanValue(value: unknown): string {
   return typeof value === 'string' ? value.trim() : '';
 }
 
-function buildTrimContextLabel(handoff: ContextSeedPayload): string {
+function buildTrimContextLabel(identity: ContinuityIdentity, sourceSummary: string): string {
   const lines = [
     '## 会话续接元信息',
     '',
     '当前会话是从更早的对话裁剪续接而来。上方已注入裁剪后的完整对话历史。',
     '以下仅为该会话的任务元信息，不需要重新执行这些任务。',
   ];
-  const sourceSessionId = cleanValue(handoff.sourceSessionId);
+  const sourceSessionId = cleanValue(identity.sourceSessionId);
   if (sourceSessionId) {
     lines.push('', `来源会话：${sourceSessionId}`);
   }
-  const sourceSummary = cleanValue(handoff.sourceSummary);
   if (sourceSummary) {
     lines.push('', sourceSummary);
   }
   return lines.join('\n');
 }
 
-function buildSummarySeedMessage(handoff: ContextSeedPayload): string {
+function buildSummarySeedMessage(identity: ContinuityIdentity, sourceSummary: string): string {
   const lines = [
     '## 上下文交接摘要',
     '',
     '以下压缩上下文来自更早的一次会话导出，用于让当前运行时继续同一个任务。',
   ];
-  const sourceSessionId = cleanValue(handoff.sourceSessionId);
+  const sourceSessionId = cleanValue(identity.sourceSessionId);
   if (sourceSessionId) {
     lines.push('', `来源会话：${sourceSessionId}`);
   }
-  const sourceSummary = cleanValue(handoff.sourceSummary);
   if (sourceSummary) {
     lines.push('', sourceSummary);
   }
   return lines.join('\n');
 }
 
-/** 归一化种子配置（剥离非法字段、修剪空白）。 */
+/** 归一化种子配置（校验规范包 schema；版本不符直接抛出）。 */
 export function normalizeContextSeedConfig(config?: ContextSeedConfig | null): ContextSeedConfig {
-  const rawSeedMessages = Array.isArray(config?.handoff?.seedMessages)
-    ? config.handoff.seedMessages
-    : [];
-  const handoff: ContextSeedPayload = {
-    packageId: cleanValue(config?.handoff?.packageId),
-    sourceSessionId: cleanValue(config?.handoff?.sourceSessionId),
-    sourceSummary: cleanValue(config?.handoff?.sourceSummary),
-    mode: cleanValue(config?.handoff?.mode),
-    seedMessages: rawSeedMessages,
-    importantFiles: Array.isArray(config?.handoff?.importantFiles)
-      ? config.handoff.importantFiles.filter(f => typeof f === 'string')
-      : [],
-    importantSkills: Array.isArray(config?.handoff?.importantSkills)
-      ? config.handoff.importantSkills.filter(s => typeof s === 'string')
-      : [],
-    fileRanges: typeof config?.handoff?.fileRanges === 'object' && config.handoff.fileRanges !== null
-      ? config.handoff.fileRanges
-      : {},
-    featureContinuity: config?.handoff?.featureContinuity,
-  };
-  const appendixContent = cleanValue(config?.appendix?.content);
-  return {
-    handoff,
-    ...(appendixContent ? { appendix: { content: appendixContent } } : {}),
-  };
+  const pkg = (config as { package?: unknown } | null | undefined)?.package;
+  return { package: validateContinuityPackage(pkg) };
 }
 
 /**
@@ -157,14 +120,27 @@ export function placeContextSeed(
   config: ContextSeedConfig,
   options: PlaceContextSeedOptions = {},
 ): ContextSeedPlacementResult {
-  const normalized = normalizeContextSeedConfig(config);
-  const handoff = normalized.handoff;
+  const { package: pkg } = normalizeContextSeedConfig(config);
+  const content = pkg.content;
+  const identity = pkg.identity;
   const sourceName = options.sourceName ?? 'handoff-seed';
   const fallbackTurn = typeof options.callIndex === 'number' ? options.callIndex : 0;
+
+  const sourceCallIndex = typeof identity.sourceCallIndex === 'number' && Number.isFinite(identity.sourceCallIndex)
+    ? identity.sourceCallIndex
+    : undefined;
+
+  let injectionTurn = fallbackTurn;
   let nextCallIndex = fallbackTurn;
 
-  const seedMessages: ContextSeedMessage[] = Array.isArray(handoff.seedMessages) ? handoff.seedMessages : [];
-  let injectionTurn = fallbackTurn;
+  // 身份连续：新代轮次起点须大于源会话最后一个轮次号（避免轮次号冲突）。
+  if (sourceCallIndex !== undefined) {
+    const floor = sourceCallIndex + 1;
+    injectionTurn = Math.max(injectionTurn, floor);
+    nextCallIndex = Math.max(nextCallIndex, floor);
+  }
+
+  const seedMessages: ContextSeedMessage[] = content.seedMessages;
 
   // 注入前 enriched 基线：seed 段的 seq 区间由此计算（注入侧 marker）。
   const enrichedBefore = context.getAllEnriched().length;
@@ -187,15 +163,16 @@ export function placeContextSeed(
     }
   }
 
-  if (handoff.sourceSummary && seedMessages.length === 0) {
-    const isTrim = cleanValue(handoff.mode).startsWith('trim');
+  const sourceSummary = cleanValue(content.sourceSummary);
+  if (sourceSummary && seedMessages.length === 0) {
+    const isTrim = cleanValue(identity.mode).startsWith('trim');
     const label = isTrim
-      ? buildTrimContextLabel(handoff)
-      : buildSummarySeedMessage(handoff);
+      ? buildTrimContextLabel(identity, sourceSummary)
+      : buildSummarySeedMessage(identity, sourceSummary);
     context.addSystemMessage(label, injectionTurn, sourceName);
   }
 
-  if (seedMessages.length === 0 && !handoff.sourceSummary) {
+  if (seedMessages.length === 0 && !sourceSummary) {
     return { placed: false, callIndex: nextCallIndex };
   }
 
@@ -203,15 +180,16 @@ export function placeContextSeed(
     context,
     enrichedBefore,
     seedMessages.length > 0 ? seedMessages.length : 1,
-    handoff.packageId || '',
+    identity.packageId || '',
   );
 
-  const finalTurn = injectImportantContext(context, handoff, injectionTurn, options, sourceName);
+  const finalTurn = injectImportantContext(context, content, injectionTurn, options, sourceName);
 
   // appendix 与 seed 同事务注入：配置存在即追加，无需运行时探测；与
   // importantFiles/Skills 一样不计入 seed 段的注入账目（seedCount/seq 区间）。
-  if (normalized.appendix) {
-    context.addSystemMessage(normalized.appendix.content, finalTurn + 1, sourceName, 'reminder');
+  const appendixContent = content.appendix ? cleanValue(content.appendix.content) : '';
+  if (appendixContent) {
+    context.addSystemMessage(appendixContent, finalTurn + 1, sourceName, 'reminder');
   }
 
   return { placed: true, callIndex: nextCallIndex, facts };
@@ -238,7 +216,7 @@ function recordInjectionFacts(
 /** 注入重要文件/技能重载块，返回消耗完的 turn（供 appendix 等后续注入衔接）。 */
 function injectImportantContext(
   context: Context,
-  handoff: ContextSeedPayload,
+  content: ContinuityContent,
   baseTurn: number,
   options: PlaceContextSeedOptions,
   sourceName: string,
@@ -250,15 +228,15 @@ function injectImportantContext(
 
   let injectionTurn = baseTurn + 1;
 
-  const fileBlocks = buildFileBlocks(handoff, projectRoot);
+  const fileBlocks = buildFileBlocks(content, projectRoot);
   for (const block of fileBlocks) {
     context.addSystemMessage(block, injectionTurn, sourceName);
     injectionTurn += 1;
   }
 
   const skillFeature = options.getFeature?.('skill') as SkillFeature | undefined;
-  const retainedSkills = new Set(scanFilesAndSkills(handoff.seedMessages ?? []).skills);
-  const skillBlocks = buildSkillBlocks(handoff, projectRoot, skillFeature?.getSkills() ?? [], retainedSkills);
+  const retainedSkills = new Set(scanFilesAndSkills(content.seedMessages ?? []).skills);
+  const skillBlocks = buildSkillBlocks(content, projectRoot, skillFeature?.getSkills() ?? [], retainedSkills);
   for (const block of skillBlocks) {
     context.addSystemMessage(block.content, injectionTurn, sourceName, block.tag);
     injectionTurn += 1;
@@ -274,34 +252,34 @@ function resolveFilePath(filePath: string, projectRoot: string): string {
   return filePath;
 }
 
-function buildFileBlocks(handoff: ContextSeedPayload, projectRoot: string): string[] {
-  const files = handoff.importantFiles || [];
+function buildFileBlocks(content: ContinuityContent, projectRoot: string): string[] {
+  const files = content.importantFiles || [];
   if (files.length === 0) return [];
 
-  const ranges = handoff.fileRanges || {};
+  const ranges = content.fileRanges || {};
   const blocks: string[] = [];
   const nameOnlyList: string[] = [];
   let totalChars = 0;
 
   for (const filePath of files) {
     const resolved = resolveFilePath(filePath, projectRoot);
-    const content = tryReadFile(resolved);
+    const fileContent = tryReadFile(resolved);
     const range = ranges[filePath];
     const rangeLabel = range ? `（上次阅读行 ${range}）` : '';
 
-    if (content === null) {
+    if (fileContent === null) {
       nameOnlyList.push(`${filePath} ${rangeLabel}（文件未找到）`);
       continue;
     }
     const budget = Math.max(0, MAX_TOTAL_FILE_CHARS - totalChars);
-    if (content.length <= budget && content.length <= MAX_FILE_CHARS) {
+    if (fileContent.length <= budget && fileContent.length <= MAX_FILE_CHARS) {
       blocks.push([
         `以下文件在此会话的前一轮中被标记为重要，内容已重新加载（行号为参考值，文件可能已变更）：`,
         '',
         `### ${filePath} ${rangeLabel}`,
-        content,
+        fileContent,
       ].join('\n'));
-      totalChars += content.length;
+      totalChars += fileContent.length;
     } else {
       nameOnlyList.push(`${filePath} ${rangeLabel}`);
     }
@@ -320,12 +298,12 @@ function buildFileBlocks(handoff: ContextSeedPayload, projectRoot: string): stri
 }
 
 function buildSkillBlocks(
-  handoff: ContextSeedPayload,
+  content: ContinuityContent,
   projectRoot: string,
   discoveredSkills: ReturnType<SkillFeature['getSkills']>,
   retainedSkills: Set<string>,
 ): Array<{ content: string; tag?: JsonValue }> {
-  const skills = [...new Set(handoff.importantSkills || [])].filter(skill => !retainedSkills.has(skill));
+  const skills = [...new Set(content.importantSkills || [])].filter(skill => !retainedSkills.has(skill));
   if (skills.length === 0) return [];
 
   const blocks: Array<{ content: string; tag?: JsonValue }> = [];
@@ -338,15 +316,15 @@ function buildSkillBlocks(
     const discovered = discoveredSkills.find(skill => skill.name === skillName);
     const skillMdPath = discovered?.path ?? join(projectRoot, '.agentdev', 'skills', skillName, 'SKILL.md');
     const skillDir = dirname(skillMdPath);
-    const content = tryReadFile(skillMdPath);
+    const skillContent = tryReadFile(skillMdPath);
     const basePath = normalize(skillDir);
 
-    if (content === null) {
+    if (skillContent === null) {
       nameOnlyList.push(`${skillName}（技能定义未找到，目录：${basePath}）`);
       continue;
     }
 
-    const parsed = parseSkillMd(content);
+    const parsed = parseSkillMd(skillContent);
     const header = [
       `**技能名称**：${parsed.name || skillName}`,
       parsed.description ? `**技能描述**：${parsed.description}` : '',

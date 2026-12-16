@@ -139,8 +139,8 @@ describe('trim transformation timestamp passthrough', () => {
     };
 
     const seed = await transformation.transform({ sourceSnapshot } as any, {} as any);
-    assert.equal((seed.seedMessages[0] as any).timestamp, 1700000000001);
-    assert.equal((seed.seedMessages[1] as any).timestamp, 1700000000002);
+    assert.equal((seed.content.seedMessages[0] as any).timestamp, 1700000000001);
+    assert.equal((seed.content.seedMessages[1] as any).timestamp, 1700000000002);
   });
 
   it('degrades to no timestamps when snapshot enriched side is missing', async () => {
@@ -154,6 +154,6 @@ describe('trim transformation timestamp passthrough', () => {
     };
 
     const seed = await transformation.transform({ sourceSnapshot } as any, {} as any);
-    assert.equal('timestamp' in (seed.seedMessages[0] as any), false);
+    assert.equal('timestamp' in (seed.content.seedMessages[0] as any), false);
   });
 });

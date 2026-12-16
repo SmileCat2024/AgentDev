@@ -39,7 +39,9 @@ import { UserInputFeature } from '../src/features/user-input/index.js';
 const ROUNDTRIP_FACTORIES: Record<string, () => AgentFeature> = {
   'example-feature': () => new ExampleFeature(),
   'file-history': () => new FileHistoryFeature(),
-  'handoff-seed': () => new HandoffSeedFeature({ handoff: {} }),
+  'handoff-seed': () => new HandoffSeedFeature({
+    package: { schemaVersion: 2, content: { seedMessages: [] }, states: [], identity: {} },
+  }),
   lsp: () => new LspFeature(),
   'opencode-basic': () => new OpencodeBasicFeature(),
   'output-guard': () => new OutputGuardFeature(),

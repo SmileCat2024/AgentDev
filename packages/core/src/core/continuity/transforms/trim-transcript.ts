@@ -22,10 +22,13 @@ import type {
   SeedBoundary,
   SessionSeedMessage,
 } from '../index.js';
+import { CONTINUITY_PACKAGE_SCHEMA_VERSION } from '../package.js';
+import { exportContinuityStates } from '../protocol.js';
 
 // ============ 常量与默认策略 ============
 
-export const HANDOFF_SCHEMA_VERSION = 1;
+/** 历史名保留：当前变换产出的接续包 schema 版本。 */
+export const HANDOFF_SCHEMA_VERSION = CONTINUITY_PACKAGE_SCHEMA_VERSION;
 export const HANDOFF_COMPILER_VERSION = 'trim-transcript-v1';
 
 export const DEFAULT_EXPORT_POLICY = {
@@ -837,15 +840,31 @@ export class TrimTranscriptTransformation implements SessionTransformation {
       seedMessageCount: seedMessages.length,
       appendedInjection: [],
     };
+    const sourceSessionId = typeof snapshot?.sessionId === 'string' ? snapshot.sessionId.trim() : '';
+    const sourceCallIndex = typeof snapshot?.runtime?.callIndex === 'number'
+      && Number.isFinite(snapshot.runtime.callIndex)
+      ? snapshot.runtime.callIndex
+      : undefined;
 
     return {
-      schemaVersion: HANDOFF_SCHEMA_VERSION,
-      seedMessages,
-      seedBoundary,
-      meta: {
+      schemaVersion: CONTINUITY_PACKAGE_SCHEMA_VERSION,
+      content: {
+        seedMessages,
+        seedBoundary,
+        sourceSummary: '',
+        importantFiles: [],
+        importantSkills: [],
+        fileRanges: {},
+      },
+      states: exportContinuityStates(snapshot, { mode: policy.strategy }),
+      identity: {
+        ...(sourceSessionId ? { sourceSessionId } : {}),
+        mode: policy.strategy,
+        ...(sourceCallIndex !== undefined ? { sourceCallIndex } : {}),
+      },
+      bookkeeping: {
         compilerVersion: HANDOFF_COMPILER_VERSION,
         seedKind: 'message-replay',
-        mode: policy.strategy,
         policy,
         stats,
       },

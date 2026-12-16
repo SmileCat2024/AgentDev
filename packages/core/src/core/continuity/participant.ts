@@ -48,21 +48,35 @@ export const OPENCODE_BASIC_CONTINUITY_PROTOCOL = 'agentdev.opencode-basic-conti
  * protocol    —— 协议标识符。协议层维护一张 protocol → adapter 的开放命名空间，
  *                未登记的 protocol 走透传（无 adapter）。只有需要特化清理
  *                （如 schema 规范化）的协议才在协议层登记 adapter。
- * importMode  —— 导入时的合并语义。当前仅 'replace'（直接覆盖 feature 内存状态）。
+ * importMode  —— 导入时的合并语义。当前仅 'replace' / 'merge'。
  */
 export interface AgentdevContinuityDescriptor {
   protocol: string;
   importMode?: 'replace' | 'merge';
 }
 
-/** 从 snapshot 读取 continuity descriptor。无声明返回 null。 */
+/**
+ * 协议描述符校验：protocol 必须为非空字符串；importMode 若出现只能是
+ * 'replace' / 'merge'。返回归一化副本，非法输入返回 null。
+ */
+export function validateContinuityDescriptor(raw: unknown): AgentdevContinuityDescriptor | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const record = raw as Record<string, unknown>;
+  const protocol = typeof record.protocol === 'string' ? record.protocol.trim() : '';
+  if (!protocol) return null;
+  if (record.importMode !== undefined && record.importMode !== 'replace' && record.importMode !== 'merge') {
+    return null;
+  }
+  return {
+    protocol,
+    importMode: record.importMode === 'merge' ? 'merge' : 'replace',
+  };
+}
+
+/** 从 snapshot 读取并校验 continuity descriptor。无声明或非法返回 null。 */
 export function readContinuityDescriptor(snapshot: unknown): AgentdevContinuityDescriptor | null {
-  if (!snapshot || typeof snapshot !== 'object') return null;
-  const descriptor = (snapshot as Record<string, unknown>)[CONTINUITY_FIELD_KEY];
-  if (!descriptor || typeof descriptor !== 'object') return null;
-  const protocol = (descriptor as { protocol?: unknown }).protocol;
-  if (typeof protocol !== 'string' || !protocol.trim()) return null;
-  return descriptor as AgentdevContinuityDescriptor;
+  if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) return null;
+  return validateContinuityDescriptor((snapshot as Record<string, unknown>)[CONTINUITY_FIELD_KEY]);
 }
 
 /** 从 snapshot 剥离 continuity 字段，返回纯 state。 */
@@ -105,10 +119,10 @@ export function declareContinuity<T extends AnyFeatureConstructor>(
   Base: T,
   descriptor: AgentdevContinuityDescriptor,
 ): T {
-  const normalizedDescriptor: AgentdevContinuityDescriptor = {
-    protocol: descriptor.protocol,
-    importMode: descriptor.importMode === 'merge' ? 'merge' : 'replace',
-  };
+  const normalizedDescriptor = validateContinuityDescriptor(descriptor);
+  if (!normalizedDescriptor) {
+    throw new Error('Invalid continuity descriptor: protocol must be a non-empty string and importMode must be replace or merge');
+  }
 
   return class ContinuityAware extends Base {
     /**

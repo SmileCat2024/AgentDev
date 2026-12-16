@@ -52,12 +52,13 @@ export class HandoffSeedFeature implements AgentFeature {
 
   async onInitiate(ctx: FeatureInitContext): Promise<void> {
     this.logger = ctx.logger;
+    const { content, identity } = this.seed.package;
     this.logger?.info('Handoff seed feature initiated', {
-      packageId: this.seed.handoff.packageId || null,
-      sourceSessionId: this.seed.handoff.sourceSessionId || null,
-      mode: this.seed.handoff.mode || null,
-      seedMessageCount: this.seed.handoff.seedMessages?.length || 0,
-      hasSourceSummary: Boolean(this.seed.handoff.sourceSummary),
+      packageId: identity.packageId || null,
+      sourceSessionId: identity.sourceSessionId || null,
+      mode: identity.mode || null,
+      seedMessageCount: content.seedMessages.length,
+      hasSourceSummary: Boolean(content.sourceSummary),
     });
   }
 
@@ -110,10 +111,11 @@ export class HandoffSeedFeature implements AgentFeature {
     }
     if (result.placed && result.facts) {
       this.recordContextSeedFacts(result.facts);
+      const { content, identity } = this.seed.package;
       this.logger?.info('Injected handoff seed', {
-        packageId: this.seed.handoff.packageId || null,
-        sourceSessionId: this.seed.handoff.sourceSessionId || null,
-        seedMessageCount: this.seed.handoff.seedMessages?.length || 0,
+        packageId: identity.packageId || null,
+        sourceSessionId: identity.sourceSessionId || null,
+        seedMessageCount: content.seedMessages.length,
       });
     }
   }

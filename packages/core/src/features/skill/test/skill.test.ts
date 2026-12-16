@@ -5,6 +5,7 @@ import { Context, withMessageSource } from '../../../core/context.js';
 import { buildTrimmedSeedMessages, normalizeExportPolicy } from '../../../core/continuity/transforms/trim-transcript.js';
 import { SummaryTransformation, TrimTranscriptWithSummaryTransformation, scanFilesAndSkills } from '../../../core/continuity/transforms/summary.js';
 import { HandoffSeedFeature } from '../../handoff-seed/index.js';
+import { CONTINUITY_PACKAGE_SCHEMA_VERSION } from '../../../core/continuity/package.js';
 import { invokeSkillTool } from '../tools.js';
 import { splitFrontmatter } from '../../../skills/loader.js';
 import { TemplateComposer } from '../../../template/composer.js';
@@ -334,7 +335,9 @@ describe('SkillFeature', () => {
       const policy = normalizeExportPolicy({ keepRecentSkillInvokes: 1 });
       const first = buildTrimmedSeedMessages(messages, policy).seedMessages;
       const successor = new Context();
-      await new HandoffSeedFeature({ handoff: { seedMessages: first } }).injectHandoffSummary({
+      await new HandoffSeedFeature({
+        package: { schemaVersion: CONTINUITY_PACKAGE_SCHEMA_VERSION, content: { seedMessages: first }, states: [], identity: {} },
+      }).injectHandoffSummary({
         isFirstCall: true, context: withMessageSource(successor, 'handoff-seed'), agent: { _callIndex: 0 },
       } as any);
       const second = buildTrimmedSeedMessages(successor.getAll(), policy).seedMessages;
@@ -351,9 +354,9 @@ describe('SkillFeature', () => {
         const seed = await new SummaryTransformation().transform({
           sourceSnapshot: { sessionId: 'source', runtime: { context: { messages } } },
         } as any, { llm: { chat: async () => ({ content: 'task summary' }) } } as any);
-        expect(seed.importantSkills).toEqual(['grill', 'lark']);
+        expect(seed.content.importantSkills).toEqual(['grill', 'lark']);
         const successor = new Context();
-        const handoff = new HandoffSeedFeature({ handoff: { ...seed, mode: 'summary-message' } });
+        const handoff = new HandoffSeedFeature({ package: seed });
         await handoff.injectHandoffSummary({
           isFirstCall: true, context: withMessageSource(successor, 'handoff-seed'),
           agent: { _callIndex: 0, projectRoot: tempDir, getFeature: (name: string) => name === 'skill' ? f : undefined },
@@ -375,7 +378,7 @@ describe('SkillFeature', () => {
         policy: { keepRecentSkillInvokes: 1 },
       } as any, { llm: { chat: async () => ({ content: 'summary' }) } } as any);
       const successor = new Context();
-      await new HandoffSeedFeature({ handoff: seed }).injectHandoffSummary({
+      await new HandoffSeedFeature({ package: seed }).injectHandoffSummary({
         isFirstCall: true, context: withMessageSource(successor, 'handoff-seed'),
         agent: { _callIndex: 0, projectRoot: tempDir, getFeature: () => f },
       } as any);

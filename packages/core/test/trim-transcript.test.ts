@@ -765,10 +765,10 @@ describe('TrimTranscriptTransformation seedBoundary（ADR-0024 PR-3）', () => {
     } as any;
 
     const seed = await t.transform({ sourceSnapshot: snapshot }, { llm: null as never });
-    const boundary = seed.seedBoundary!;
-    const stats = (seed.meta as any).stats;
+    const boundary = seed.content.seedBoundary!;
+    const stats = (seed.bookkeeping as any).stats;
 
-    assert.equal(boundary.seedMessageCount, seed.seedMessages.length);
+    assert.equal(boundary.seedMessageCount, seed.content.seedMessages.length);
     assert.equal(
       boundary.seedMessageCount,
       stats.keptSeedMessageCount + stats.foldedToolNoteCount,

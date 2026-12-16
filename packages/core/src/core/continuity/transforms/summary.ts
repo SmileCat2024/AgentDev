@@ -28,8 +28,9 @@ import {
   DEFAULT_EXPORT_POLICY,
   normalizeExportPolicy,
   buildTrimmedSeedMessages,
-  HANDOFF_SCHEMA_VERSION,
 } from './trim-transcript.js';
+import { CONTINUITY_PACKAGE_SCHEMA_VERSION } from '../package.js';
+import { exportContinuityStates } from '../protocol.js';
 
 // ============ 提示词（以 claude-compact-prompts.js 为蓝本） ============
 
@@ -393,21 +394,35 @@ export class SummaryTransformation implements SessionTransformation {
       seedMessageCount: seedMessages.length,
       appendedInjection: [{ kind: 'summary', messageIndex: seedMessages.length - 1 }],
     };
+    const sourceSessionId = typeof snapshot?.sessionId === 'string'
+      ? snapshot.sessionId.trim()
+      : '';
+    const rawCallIndex = (snapshot as any)?.runtime?.callIndex;
+    const sourceCallIndex = typeof rawCallIndex === 'number' && Number.isFinite(rawCallIndex)
+      ? rawCallIndex
+      : undefined;
 
     return {
-      schemaVersion: HANDOFF_SCHEMA_VERSION,
-      seedMessages,
-      seedBoundary,
-      importantFiles: scanned.files,
-      importantSkills: scanned.skills,
-      fileRanges: scanned.fileRanges,
-      meta: {
+      schemaVersion: CONTINUITY_PACKAGE_SCHEMA_VERSION,
+      content: {
+        seedMessages,
+        seedBoundary,
+        sourceSummary: summaryText,
+        importantFiles: scanned.files,
+        importantSkills: scanned.skills,
+        fileRanges: scanned.fileRanges,
+      },
+      states: exportContinuityStates(snapshot, { mode: policy.strategy }),
+      identity: {
+        ...(sourceSessionId ? { sourceSessionId } : {}),
+        mode: policy.strategy,
+        ...(sourceCallIndex !== undefined ? { sourceCallIndex } : {}),
+      },
+      bookkeeping: {
         compilerVersion: 'summarized-nine-section-v2',
         seedKind: 'summary-message',
-        mode: policy.strategy,
         summaryShape: policy.summaryShape,
         policy,
-        summaryText,
         summaryChars: summaryText.length,
       },
     };
@@ -468,28 +483,36 @@ export class TrimTranscriptWithSummaryTransformation implements SessionTransform
       seedMessageCount: combinedSeedMessages.length,
       appendedInjection: [{ kind: 'summary', messageIndex: combinedSeedMessages.length - 1 }],
     };
+    const sourceSessionId = typeof snapshot?.sessionId === 'string'
+      ? snapshot.sessionId.trim()
+      : '';
+    const rawCallIndex = (snapshot as any)?.runtime?.callIndex;
+    const sourceCallIndex = typeof rawCallIndex === 'number' && Number.isFinite(rawCallIndex)
+      ? rawCallIndex
+      : undefined;
 
     return {
-      schemaVersion: HANDOFF_SCHEMA_VERSION,
-      seedMessages: combinedSeedMessages,
-      seedBoundary,
-      importantFiles: scanned.files,
-      importantSkills: scanned.skills,
-      fileRanges: scanned.fileRanges,
-      meta: {
+      schemaVersion: CONTINUITY_PACKAGE_SCHEMA_VERSION,
+      content: {
+        seedMessages: combinedSeedMessages,
+        seedBoundary,
+        sourceSummary: summaryText,
+        importantFiles: scanned.files,
+        importantSkills: scanned.skills,
+        fileRanges: scanned.fileRanges,
+      },
+      states: exportContinuityStates(snapshot, { mode: 'trim-transcript-with-summary' }),
+      identity: {
+        ...(sourceSessionId ? { sourceSessionId } : {}),
+        mode: 'trim-transcript-with-summary',
+        ...(sourceCallIndex !== undefined ? { sourceCallIndex } : {}),
+      },
+      bookkeeping: {
         compilerVersion: 'trim-transcript-v1',
         seedKind: 'message-replay',
-        mode: 'trim-transcript-with-summary',
         trimPolicy,
         trimStats: stats,
-        summaryText,
         summaryChars: summaryText.length,
-        appendedSummary: {
-          summaryText,
-          importantFiles: scanned.files,
-          importantSkills: scanned.skills,
-          fileRanges: scanned.fileRanges,
-        },
       },
     };
   }

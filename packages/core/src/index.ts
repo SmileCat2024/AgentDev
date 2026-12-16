@@ -91,11 +91,11 @@ export type {
   ContextConstructOptions,
   ContextContinuityImport,
   ContextConstructContinuityInfo,
+  ImportContextContinuityStatesOptions,
 } from './core/context-construction.js';
 export { normalizeContextSeedConfig, placeContextSeed } from './core/context-seed.js';
 export type {
   ContextSeedMessage,
-  ContextSeedPayload,
   ContextSeedAppendix,
   ContextSeedConfig,
   ContextSeedInjectionFacts,
@@ -258,6 +258,42 @@ export type {
   SessionSeedMessage,
   SessionContinuityEntry,
 } from './core/continuity/index.js';
+
+// 接续包单一 schema（ADR-0074 D7）：规范包、校验、序列化与旧版单独入口
+export {
+  CONTINUITY_PACKAGE_SCHEMA_VERSION,
+  LEGACY_CONTINUITY_SCHEMA_VERSION,
+  ContinuityPackageValidationError,
+  ContinuityPackageVersionError,
+  validateContinuityPackage,
+  parseContinuityPackage,
+  serializeContinuityPackage,
+} from './core/continuity/package.js';
+export type {
+  ContinuityAppendix,
+  ContinuityContent,
+  ContinuityIdentity,
+  ContinuityPackage,
+} from './core/continuity/package.js';
+export { parseLegacyContinuityPackage } from './core/continuity/legacy.js';
+
+// Continuity 协议层（ADR-0074 D7）：描述符校验与按 protocol 注册的适配器
+export {
+  validateContinuityDescriptor,
+} from './core/continuity/participant.js';
+export {
+  ContinuityProtocolRegistry,
+  defaultContinuityProtocolRegistry,
+  registerContinuityProtocolAdapter,
+  unregisterContinuityProtocolAdapter,
+  getContinuityProtocolAdapter,
+  exportContinuityStates,
+} from './core/continuity/protocol.js';
+export type {
+  ContinuityImportAdapterOptions,
+  ContinuityProtocolAdapter,
+  ExportContinuityStatesOptions,
+} from './core/continuity/protocol.js';
 
 // Session Continuity 官方变换实现（ticket 006）
 export {

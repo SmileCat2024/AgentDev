@@ -14,20 +14,54 @@ import type { AgentSessionSnapshot } from '../../../core/session-store.js';
 import { subscribeSessionEvents } from '../../../core/session-events.js';
 import { TrimTranscriptTransformation } from '../../../core/continuity/transforms/trim-transcript.js';
 import { TrimTranscriptWithSummaryTransformation } from '../../../core/continuity/transforms/summary.js';
+import { CONTINUITY_PACKAGE_SCHEMA_VERSION } from '../../../core/continuity/package.js';
+import type { ContextSeedConfig } from '../../../core/context-seed.js';
+
+function seedConfig(input: {
+  packageId?: string;
+  sourceSessionId?: string;
+  mode?: string;
+  sourceCallIndex?: number;
+  seedMessages?: any[];
+  sourceSummary?: string;
+  importantFiles?: string[];
+  importantSkills?: string[];
+  fileRanges?: Record<string, string>;
+  appendix?: string;
+  states?: any[];
+}): ContextSeedConfig {
+  const content: any = { seedMessages: input.seedMessages ?? [] };
+  if (input.sourceSummary !== undefined) content.sourceSummary = input.sourceSummary;
+  if (input.importantFiles !== undefined) content.importantFiles = input.importantFiles;
+  if (input.importantSkills !== undefined) content.importantSkills = input.importantSkills;
+  if (input.fileRanges !== undefined) content.fileRanges = input.fileRanges;
+  if (input.appendix) content.appendix = { content: input.appendix };
+  const identity: any = {};
+  if (input.packageId) identity.packageId = input.packageId;
+  if (input.sourceSessionId) identity.sourceSessionId = input.sourceSessionId;
+  if (input.mode) identity.mode = input.mode;
+  if (input.sourceCallIndex !== undefined) identity.sourceCallIndex = input.sourceCallIndex;
+  return {
+    package: {
+      schemaVersion: CONTINUITY_PACKAGE_SCHEMA_VERSION,
+      content,
+      states: input.states ?? [],
+      identity,
+    },
+  };
+}
 
 function createFeature() {
-  return new HandoffSeedFeature({
-    handoff: {
-      packageId: 'pkg-1',
-      sourceSessionId: 'session-1',
-      mode: 'trim-transcript',
-      seedMessages: [
-        { role: 'system', content: 'Folded tool activity', turn: 1 },
-        { role: 'user', content: 'Please continue the task.', turn: 2 },
-        { role: 'assistant', content: 'I will continue from the trimmed transcript.', turn: 2 },
-      ],
-    },
-  });
+  return new HandoffSeedFeature(seedConfig({
+    packageId: 'pkg-1',
+    sourceSessionId: 'session-1',
+    mode: 'trim-transcript',
+    seedMessages: [
+      { role: 'system', content: 'Folded tool activity', turn: 1 },
+      { role: 'user', content: 'Please continue the task.', turn: 2 },
+      { role: 'assistant', content: 'I will continue from the trimmed transcript.', turn: 2 },
+    ],
+  }));
 }
 
 function createContextRecorder(options: { prefill?: number } = {}) {
@@ -103,16 +137,14 @@ describe('HandoffSeedFeature', () => {
   });
 
   it('should replay the system summary into both context views', async () => {
-    const feature = new HandoffSeedFeature({
-      handoff: {
-        packageId: 'pkg-sys',
-        sourceSessionId: 'session-sys',
-        mode: 'summary-message',
-        seedMessages: [
-          { role: 'system', content: 'Compact summary text', turn: 0 },
-        ],
-      },
-    });
+    const feature = new HandoffSeedFeature(seedConfig({
+      packageId: 'pkg-sys',
+      sourceSessionId: 'session-sys',
+      mode: 'summary-message',
+      seedMessages: [
+        { role: 'system', content: 'Compact summary text', turn: 0 },
+      ],
+    }));
     const recorder = createContextRecorder();
     const { context } = recorder;
 
@@ -130,16 +162,14 @@ describe('HandoffSeedFeature', () => {
   });
 
   it('should replay a user message with its image', async () => {
-    const feature = new HandoffSeedFeature({
-      handoff: {
-        packageId: 'pkg-user',
-        sourceSessionId: 'session-user',
-        mode: 'trim-transcript',
-        seedMessages: [
-          { role: 'user', content: 'Check this screenshot', turn: 1, images: [{ source: 'img.png' }] },
-        ],
-      },
-    });
+    const feature = new HandoffSeedFeature(seedConfig({
+      packageId: 'pkg-user',
+      sourceSessionId: 'session-user',
+      mode: 'trim-transcript',
+      seedMessages: [
+        { role: 'user', content: 'Check this screenshot', turn: 1, images: [{ source: 'img.png' }] },
+      ],
+    }));
     const recorder = createContextRecorder();
     const { context } = recorder;
 
@@ -156,16 +186,14 @@ describe('HandoffSeedFeature', () => {
   });
 
   it('should replay an assistant message with its reasoning', async () => {
-    const feature = new HandoffSeedFeature({
-      handoff: {
-        packageId: 'pkg-asst',
-        sourceSessionId: 'session-asst',
-        mode: 'trim-transcript',
-        seedMessages: [
-          { role: 'assistant', content: 'I will help with that.', turn: 1, reasoning: 'thinking...' },
-        ],
-      },
-    });
+    const feature = new HandoffSeedFeature(seedConfig({
+      packageId: 'pkg-asst',
+      sourceSessionId: 'session-asst',
+      mode: 'trim-transcript',
+      seedMessages: [
+        { role: 'assistant', content: 'I will help with that.', turn: 1, reasoning: 'thinking...' },
+      ],
+    }));
     const recorder = createContextRecorder();
     const { context } = recorder;
 
@@ -184,16 +212,14 @@ describe('HandoffSeedFeature', () => {
   it('should replay tool seed messages with images into both context views', async () => {
     const images = [{ path: 'managed/hash.png', mediaType: 'image/png', source: 'original.png' }];
     const content = '{"success":true,"result":"done"}';
-    const feature = new HandoffSeedFeature({
-      handoff: {
-        packageId: 'pkg-tool',
-        sourceSessionId: 'session-tool',
-        mode: 'trim-transcript',
-        seedMessages: [
-          { role: 'tool', content, turn: 1, toolCallId: 'tc-1', images },
-        ],
-      },
-    });
+    const feature = new HandoffSeedFeature(seedConfig({
+      packageId: 'pkg-tool',
+      sourceSessionId: 'session-tool',
+      mode: 'trim-transcript',
+      seedMessages: [
+        { role: 'tool', content, turn: 1, toolCallId: 'tc-1', images },
+      ],
+    }));
     const recorder = createContextRecorder();
     const { context } = recorder;
 
@@ -215,20 +241,18 @@ describe('HandoffSeedFeature', () => {
   });
 
   it('should handle mixed-role seed messages with correct enriched sync', async () => {
-    const feature = new HandoffSeedFeature({
-      handoff: {
-        packageId: 'pkg-mixed',
-        sourceSessionId: 'session-mixed',
-        mode: 'trim-transcript',
-        seedMessages: [
-          { role: 'system', content: 'Context from previous session', turn: 0 },
-          { role: 'user', content: 'Fix the bug in auth.ts', turn: 1 },
-          { role: 'assistant', content: 'I found the issue.', turn: 1 },
-          { role: 'tool', content: '{"success":true}', turn: 1, toolCallId: 'tc-1' },
-          { role: 'user', content: 'Great, please apply the fix.', turn: 2 },
-        ],
-      },
-    });
+    const feature = new HandoffSeedFeature(seedConfig({
+      packageId: 'pkg-mixed',
+      sourceSessionId: 'session-mixed',
+      mode: 'trim-transcript',
+      seedMessages: [
+        { role: 'system', content: 'Context from previous session', turn: 0 },
+        { role: 'user', content: 'Fix the bug in auth.ts', turn: 1 },
+        { role: 'assistant', content: 'I found the issue.', turn: 1 },
+        { role: 'tool', content: '{"success":true}', turn: 1, toolCallId: 'tc-1' },
+        { role: 'user', content: 'Great, please apply the fix.', turn: 2 },
+      ],
+    }));
     const recorder = createContextRecorder();
     const { context } = recorder;
 
@@ -270,9 +294,9 @@ describe('Trim history replay', () => {
       ? new TrimTranscriptTransformation()
       : new TrimTranscriptWithSummaryTransformation();
     const seed = await transformation.transform(input, { llm: { chat: async () => ({ content: 'Summary' }) } });
-    assert.equal(seed.seedMessages.find(m => m.role === 'user')?.content, 'Edit sample');
-    assert.ok(seed.seedMessages.every(m => !('inputReceipt' in m)));
-    const feature = new HandoffSeedFeature({ handoff: JSON.parse(JSON.stringify(seed)) });
+    assert.equal(seed.content.seedMessages.find(m => m.role === 'user')?.content, 'Edit sample');
+    assert.ok(seed.content.seedMessages.every(m => !('inputReceipt' in m)));
+    const feature = new HandoffSeedFeature({ package: JSON.parse(JSON.stringify(seed)) });
     const successor = new Context();
     successor.addSystemMessage('Successor preamble', 0);
     const events: string[] = [];
@@ -335,18 +359,16 @@ describe('HandoffSeedFeature captureState（注入事实回写，ADR-0024 PR-3�
   });
 
   it('importantFiles 注入不进入 seed 区间账目', async () => {
-    const feature = new HandoffSeedFeature({
-      handoff: {
-        packageId: 'pkg-files',
-        sourceSessionId: 'session-files',
-        mode: 'trim-transcript',
-        seedMessages: [
-          { role: 'user', content: 'do work', turn: 1 },
-          { role: 'assistant', content: 'done', turn: 1 },
-        ],
-        importantFiles: ['definitely-missing-file-for-test.ts'],
-      },
-    });
+    const feature = new HandoffSeedFeature(seedConfig({
+      packageId: 'pkg-files',
+      sourceSessionId: 'session-files',
+      mode: 'trim-transcript',
+      seedMessages: [
+        { role: 'user', content: 'do work', turn: 1 },
+        { role: 'assistant', content: 'done', turn: 1 },
+      ],
+      importantFiles: ['definitely-missing-file-for-test.ts'],
+    }));
     const recorder = createContextRecorder();
     await inject(feature, recorder);
 
@@ -359,14 +381,12 @@ describe('HandoffSeedFeature captureState（注入事实回写，ADR-0024 PR-3�
   });
 
   it('无 seedMessages 但有 sourceSummary 时，快照记录单条合成注入', async () => {
-    const feature = new HandoffSeedFeature({
-      handoff: {
-        packageId: 'pkg-label',
-        sourceSessionId: 'session-label',
-        mode: 'summary-message',
-        sourceSummary: 'previous session overview',
-      },
-    });
+    const feature = new HandoffSeedFeature(seedConfig({
+      packageId: 'pkg-label',
+      sourceSessionId: 'session-label',
+      mode: 'summary-message',
+      sourceSummary: 'previous session overview',
+    }));
     const recorder = createContextRecorder({ prefill: 1 });
     await inject(feature, recorder);
 
@@ -404,19 +424,17 @@ describe('HandoffSeedFeature captureState（注入事实回写，ADR-0024 PR-3�
 
 describe('HandoffSeedFeature appendix（seed 事务末尾的宿主附言）', () => {
   function createAppendixFeature(appendix?: { content: string }) {
-    return new HandoffSeedFeature({
-      handoff: {
-        packageId: 'pkg-appendix',
-        sourceSessionId: 'session-appendix',
-        mode: 'trim-transcript',
-        seedMessages: [
-          { role: 'user', content: 'do work', turn: 1 },
-          { role: 'assistant', content: 'done', turn: 1 },
-        ],
-        importantFiles: ['definitely-missing-file-for-test.ts'],
-      },
-      ...(appendix ? { appendix } : {}),
-    });
+    return new HandoffSeedFeature(seedConfig({
+      packageId: 'pkg-appendix',
+      sourceSessionId: 'session-appendix',
+      mode: 'trim-transcript',
+      seedMessages: [
+        { role: 'user', content: 'do work', turn: 1 },
+        { role: 'assistant', content: 'done', turn: 1 },
+      ],
+      importantFiles: ['definitely-missing-file-for-test.ts'],
+      ...(appendix ? { appendix: appendix.content } : {}),
+    }));
   }
 
   it('配置 appendix 时在 seed 与重载块之后注入最后一条 system 消息（tag=reminder）', async () => {

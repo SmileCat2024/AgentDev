@@ -12,8 +12,32 @@ import { CoreLifecycle, type ContextConstructContext } from '../src/core/lifecyc
 import type { AgentFeature, FeatureStateSnapshot, RestoreContext, RestoreOrigin } from '../src/core/feature.js';
 import type { HookDeclarations } from '../src/core/hook-declarations.js';
 import type { ContextSeedConfig } from '../src/core/context-seed.js';
+import { CONTINUITY_PACKAGE_SCHEMA_VERSION } from '../src/core/continuity/package.js';
 import type { SessionContinuityEntry } from '../src/core/continuity/index.js';
 import type { LLMClient, LLMResponse, Message, Tool } from '../src/core/types.js';
+
+function makeSeedConfig(options: {
+  packageId?: string;
+  sourceSessionId?: string;
+  mode?: string;
+  seedMessages?: Array<Record<string, unknown>>;
+  sourceSummary?: string;
+}): ContextSeedConfig {
+  const content: Record<string, unknown> = { seedMessages: options.seedMessages ?? [] };
+  if (options.sourceSummary !== undefined) content.sourceSummary = options.sourceSummary;
+  const identity: Record<string, unknown> = {};
+  if (options.packageId) identity.packageId = options.packageId;
+  if (options.sourceSessionId) identity.sourceSessionId = options.sourceSessionId;
+  if (options.mode) identity.mode = options.mode;
+  return {
+    package: {
+      schemaVersion: CONTINUITY_PACKAGE_SCHEMA_VERSION,
+      content,
+      states: [],
+      identity,
+    } as ContextSeedConfig['package'],
+  };
+}
 
 class EchoLLM implements LLMClient {
   async chat(_messages: Message[], _tools: Tool[]): Promise<LLMResponse> {
@@ -102,14 +126,12 @@ describe('ADR-0074 基座阶段与框架构造序列', () => {
     };
 
     const agent = agentRef = makeAgent(feature);
-    const seed: ContextSeedConfig = {
-      handoff: {
-        packageId: 'pkg-order',
-        sourceSessionId: 'source-order',
-        mode: 'summary-message',
-        seedMessages: [{ role: 'user', content: 'SEED_PAYLOAD', turn: 3 }],
-      },
-    };
+    const seed: ContextSeedConfig = makeSeedConfig({
+      packageId: 'pkg-order',
+      sourceSessionId: 'source-order',
+      mode: 'summary-message',
+      seedMessages: [{ role: 'user', content: 'SEED_PAYLOAD', turn: 3 }],
+    });
 
     await agent.constructContext({
       continuity: {
@@ -155,12 +177,10 @@ describe('ADR-0074 基座阶段与框架构造序列', () => {
   it('首次调用不重复注入：显式构造后 onCall 不再次执行基座/种子', async () => {
     const feature = new ProbeFeature();
     const agent = makeAgent(feature);
-    const seed: ContextSeedConfig = {
-      handoff: {
-        packageId: 'pkg-once',
-        seedMessages: [{ role: 'user', content: 'SEED_ONCE', turn: 1 }],
-      },
-    };
+    const seed: ContextSeedConfig = makeSeedConfig({
+      packageId: 'pkg-once',
+      seedMessages: [{ role: 'user', content: 'SEED_ONCE', turn: 1 }],
+    });
 
     await agent.constructContext({ seed });
     await agent.onCall('first input');
@@ -194,14 +214,12 @@ describe('ADR-0074 基座阶段与框架构造序列', () => {
         sourceSessionId: 'source-cont',
         mode: 'trim-transcript',
       },
-      seed: {
-        handoff: {
-          packageId: 'pkg-cont',
-          sourceSessionId: 'source-cont',
-          mode: 'trim-transcript',
-          seedMessages: [{ role: 'user', content: 'SEED_CONTINUITY', turn: 2 }],
-        },
-      } satisfies ContextSeedConfig,
+      seed: makeSeedConfig({
+        packageId: 'pkg-cont',
+        sourceSessionId: 'source-cont',
+        mode: 'trim-transcript',
+        seedMessages: [{ role: 'user', content: 'SEED_CONTINUITY', turn: 2 }],
+      }),
     };
 
     await agent.constructContext(options);
@@ -286,12 +304,10 @@ describe('ADR-0074 基座阶段与框架构造序列', () => {
     const agent = makeAgent(feature);
 
     await agent.constructContext({
-      seed: {
-        handoff: {
-          packageId: 'pkg-rollback',
-          seedMessages: [{ role: 'user', content: 'SEED_ROLLBACK' }],
-        },
-      },
+      seed: makeSeedConfig({
+        packageId: 'pkg-rollback',
+        seedMessages: [{ role: 'user', content: 'SEED_ROLLBACK' }],
+      }),
     });
     await agent.onCall('first');
     expect(feature.baseCalls).toHaveLength(1);

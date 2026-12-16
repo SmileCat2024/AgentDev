@@ -85,9 +85,27 @@ export * from './features/index.js';
 // 预置 Agent 类
 export * from './agents/index.js';
 
+// 上下文构造（ADR-0074 D2/D3）
+export { importContextContinuityStates } from './core/context-construction.js';
+export type {
+  ContextConstructOptions,
+  ContextContinuityImport,
+  ContextConstructContinuityInfo,
+} from './core/context-construction.js';
+export { normalizeContextSeedConfig, placeContextSeed } from './core/context-seed.js';
+export type {
+  ContextSeedMessage,
+  ContextSeedPayload,
+  ContextSeedAppendix,
+  ContextSeedConfig,
+  ContextSeedInjectionFacts,
+  PlaceContextSeedOptions,
+  ContextSeedPlacementResult,
+} from './core/context-seed.js';
+
 // 生命周期类型
 export { CoreLifecycle, Decision, normalizeDecision } from './core/lifecycle.js';
-export type { ToolContext, ToolResult, HookResult, AgentInitiateContext, DecisionResult } from './core/lifecycle.js';
+export type { ToolContext, ToolResult, HookResult, AgentInitiateContext, DecisionResult, ContextConstructContext } from './core/lifecycle.js';
 
 // Hook 注册表（inspector 快照契约消费方，如 @agentdevjs/viewer）
 export { HooksRegistry } from './core/hooks-registry.js';
@@ -395,6 +413,7 @@ export type {
   PreCallStartHook,
   AgentInitiateHook,
   AgentDestroyHook,
+  ContextConstructHook,
   CallStartHook,
   CallFinishHook,
   StepStartHook,

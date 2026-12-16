@@ -5,6 +5,7 @@ import type { ContextSnapshot, ContextBoundaryV2 } from './context.js';
 import type { FeatureCheckpoint } from './checkpoint.js';
 import type { UsageStatsSnapshot } from './usage.js';
 import type { CallOutcome } from './lifecycle.js';
+import type { ContextSeedInjectionFacts } from './context-seed.js';
 import type { ImageInput, InputReceiptIdentity, TurnKind } from './types.js';
 import { decodeSessionSnapshot, encodeSessionSnapshot } from './session-format.js';
 
@@ -30,6 +31,8 @@ export interface AgentRuntimeSnapshot {
   usageStats?: UsageStatsSnapshot;
   /** 最近一次已结束 Call 的结构化终态。旧会话缺省为 undefined。 */
   lastCallOutcome?: CallOutcome;
+  /** 框架构造步骤安放种子后的注入事实（ADR-0024 PR-3 注入侧 marker）。 */
+  seedInjection?: ContextSeedInjectionFacts;
 }
 
 /**
@@ -44,6 +47,7 @@ export interface RuntimeStateWithoutContext {
   featureStates: FeatureCheckpoint[];
   usageStats?: UsageStatsSnapshot;
   lastCallOutcome?: CallOutcome;
+  seedInjection?: ContextSeedInjectionFacts;
 }
 
 /**

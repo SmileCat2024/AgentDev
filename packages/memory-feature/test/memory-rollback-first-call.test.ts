@@ -2,9 +2,9 @@ import { describe, it, expect } from 'vitest';
 import { mkdtemp, mkdir, writeFile } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { Agent } from '../core/agent.js';
-import { MemoryFeature } from '../features/memory/index.js';
-import type { LLMClient, LLMResponse, Message, Tool } from '../core/types.js';
+import { Agent } from '@agentdevjs/core';
+import { MemoryFeature } from '../src/index.js';
+import type { LLMClient, LLMResponse, Message, Tool } from '@agentdevjs/core';
 
 class MemoryRollbackLLM implements LLMClient {
   async chat(messages: Message[], _tools: Tool[]): Promise<LLMResponse> {
@@ -53,6 +53,9 @@ describe('Memory rollback first-call', () => {
       const rollback = await agent.rollbackToCall(0);
       expect(rollback.draftInput).toBe('first');
       expect(agent.getContext().getAll().filter(message => message.role === 'user')).toHaveLength(0);
+      expect(agent.getContext().getAll().filter(
+        message => message.role === 'system' && message.content.includes('memory-from-claude-md'),
+      )).toHaveLength(1);
 
       const resumed = await agent.onCall('first edited');
       expect(resumed).toBe('edited-with-memory');

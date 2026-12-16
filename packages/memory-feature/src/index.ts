@@ -1,10 +1,12 @@
 /**
  * MemoryFeature - 读取项目文档（如 CLAUDE.md）并注入到上下文
  *
- * 功能：
- * - 仅在首次对话开始前（CallStart）读取工作目录下的指定文档文件
+ * ADR-0074 D2/D5：项目文档属于基座内容，由框架构造步骤在每个 context
+ * 构造时执行一次（ContextConstruct）；本 feature 只声明贡献什么，不判断
+ * 是否首次、不维护 injected 防重状态。
+ *
+ * - 读取工作目录下的指定文档文件
  * - 如果文件存在，将其作为系统消息注入到上下文中
- * - 后续轮次不再重复注入
  * - 支持配置多个文档文件，相对路径以工作目录为基准
  */
 
@@ -13,7 +15,7 @@ import { readFileSync, existsSync } from 'fs';
 import { resolve, isAbsolute } from 'path';
 import { CoreLifecycle } from '@agentdevjs/core';
 import type { HookDeclarations } from '@agentdevjs/core';
-import type { AgentFeature, FeatureInitContext, FeatureContext, PackageInfo, FeatureStateSnapshot, FeatureManifestDefinition } from '@agentdevjs/core';
+import type { AgentFeature, FeatureInitContext, FeatureContext, PackageInfo, FeatureManifestDefinition } from '@agentdevjs/core';
 import { getPackageInfoFromSource } from '@agentdevjs/core';
 
 export interface MemoryFeatureConfig {
@@ -28,7 +30,7 @@ export interface MemoryFeatureConfig {
 export class MemoryFeature implements AgentFeature {
 
   static hooks: HookDeclarations = {
-    injectCLAUDEContent: { lifecycle: CoreLifecycle.CallStart, kind: 'observe' as const },
+    injectCLAUDEContent: { lifecycle: CoreLifecycle.ContextConstruct, kind: 'observe' as const },
   };
   readonly name = 'memory';
   readonly dependencies: string[] = [];
@@ -38,7 +40,6 @@ export class MemoryFeature implements AgentFeature {
   private documents: string[];
   private baseDir: string;
   private _packageInfo: PackageInfo | null = null;
-  private _injected = false;
 
   constructor(config: MemoryFeatureConfig = {}) {
     this.documents = Array.isArray(config.documents) && config.documents.length > 0
@@ -125,23 +126,12 @@ export class MemoryFeature implements AgentFeature {
   }
 
   /**
-   * CallStart 钩子：仅在首次对话开始时注入文档内容
+   * 基座阶段钩子：贡献项目文档内容（每 context 构造一次由框架保证）
    */
   async injectCLAUDEContent(
-    ctx: import('@agentdevjs/core').CallStartContext
+    ctx: import('@agentdevjs/core').ContextConstructContext
   ): Promise<void> {
-    // 只在首轮注入
-    if (!ctx.isFirstCall) {
-      return;
-    }
-
-    // 防止回退后重复注入（rollback 恢复 injected=true 时直接跳过）
-    if (this._injected) {
-      return;
-    }
-
     // 每个文档作为独立的系统消息注入
-    let injected = false;
     for (const doc of this.documents) {
       const filePath = isAbsolute(doc) ? doc : resolve(this.baseDir, doc);
       if (!existsSync(filePath)) {
@@ -151,33 +141,19 @@ export class MemoryFeature implements AgentFeature {
         const content = readFileSync(filePath, 'utf-8');
         if (content && content.trim().length > 0) {
           ctx.context.add({ role: 'system', content });
-          injected = true;
         }
       } catch {
         // 容错：跳过读取失败的文件
       }
     }
-
-    if (!injected) {
-      return;
-    }
-    this._injected = true;
-  }
-
-  captureState(): FeatureStateSnapshot {
-    return { injected: this._injected };
-  }
-
-  restoreState(snapshot: FeatureStateSnapshot): void {
-    this._injected = Boolean((snapshot as any)?.injected);
   }
 
   /**
    * 获取钩子描述（用于调试器）
    */
   getHookDescription(lifecycle: string, methodName: string): string | undefined {
-    if (lifecycle === 'CallStart' && methodName === 'injectCLAUDEContent') {
-      return '仅在首次对话开始前读取并注入项目文档文件内容';
+    if (lifecycle === 'ContextConstruct' && methodName === 'injectCLAUDEContent') {
+      return '在上下文构造的基座阶段读取并注入项目文档文件内容';
     }
     return undefined;
   }

@@ -27,6 +27,7 @@ import { CoreLifecycle, type DecisionResult } from './lifecycle.js';
 import type {
   AgentInitiateContext,
   AgentDestroyContext,
+  ContextConstructContext,
   PreCallStartContext,
   CallStartContext,
   CallFinishContext,
@@ -302,6 +303,7 @@ type HookMethod<TContext, TReturn> = (ctx: TContext) => TReturn;
 export type PreCallStartHook = HookMethod<PreCallStartContext, DecisionResult | Promise<DecisionResult>>;
 export type AgentInitiateHook = HookMethod<AgentInitiateContext, void | Promise<void>>;
 export type AgentDestroyHook = HookMethod<AgentDestroyContext, void | Promise<void>>;
+export type ContextConstructHook = HookMethod<ContextConstructContext, void | Promise<void>>;
 export type CallStartHook = HookMethod<CallStartContext, void | Promise<void>>;
 export type CallFinishHook = HookMethod<CallFinishContext, void | Promise<void>>;
 export type StepStartHook = HookMethod<StepStartContext, void | Promise<void>>;

@@ -17,10 +17,12 @@ import type { CallStartContext } from '../../../core/lifecycle.js';
 import type { LLMClient, LLMResponse, Message, Tool } from '../../../core/types.js';
 
 function makeCtx(overrides: Partial<CallStartContext> = {}): CallStartContext {
+  const context = new Context();
+  // 非首轮：上下文中已有对话历史（首调不注入的语义由状态条件判定）
+  context.addUserMessage('上一轮用户输入', 0);
   return {
     input: '继续',
-    isFirstCall: false,
-    context: new Context(),
+    context,
     ...overrides,
   } as CallStartContext;
 }
@@ -73,7 +75,7 @@ describe('TodoFeature onCallStart：任务计划只在用户输入时注入', ()
     });
     await feature.onCallStart(ctx);
 
-    expect(ctx.context.getAll()).toHaveLength(0);
+    expect(planCount(ctx.context)).toBe(0);
   });
 
   it('非 shell 来源的 reminder 同样不注入（不按 metadata 命名空间逐个枚举）', async () => {
@@ -83,7 +85,7 @@ describe('TodoFeature onCallStart：任务计划只在用户输入时注入', ()
     const ctx = makeCtx({ turnKind: 'reminder', metadata: { dispatch: { threadId: 't-1' } } });
     await feature.onCallStart(ctx);
 
-    expect(ctx.context.getAll()).toHaveLength(0);
+    expect(planCount(ctx.context)).toBe(0);
   });
 
   it('turnKind=resume 时不注入（网络错误重试段不重复同一份计划）', async () => {
@@ -94,7 +96,7 @@ describe('TodoFeature onCallStart：任务计划只在用户输入时注入', ()
     for (let attempt = 0; attempt < 3; attempt++) {
       const ctx = makeCtx({ input: '', turnKind: 'resume' });
       await feature.onCallStart(ctx);
-      expect(ctx.context.getAll()).toHaveLength(0);
+      expect(planCount(ctx.context)).toBe(0);
     }
   });
 

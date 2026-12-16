@@ -468,7 +468,7 @@ export class WecomBot implements AgentFeature {
    * 微信 Gateway 时载荷存在，据此派生 _currentTurnCtx 并注入渠道 system 消息；
    * 不存在则本轮 call 来自其他入口，清空残留上下文后直接跳过。
    */
-  async handleCallStart(ctx: { input: string; context: any; isFirstCall: boolean; agent?: any; metadata?: Record<string, unknown> }): Promise<void> {
+  async handleCallStart(ctx: { input: string; context: any; agent?: any; metadata?: Record<string, unknown> }): Promise<void> {
     const payload = ctx.metadata?.[this.name] as WecomTurnPayload | undefined;
     if (!payload) {
       this._currentTurnCtx = null;

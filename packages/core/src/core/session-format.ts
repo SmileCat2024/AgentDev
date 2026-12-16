@@ -463,6 +463,7 @@ export function convertLegacyRollbackEntry(
       callIndex: runtime.callIndex,
       featureStates: runtime.featureStates ?? [],
       ...(runtime.usageStats ? { usageStats: runtime.usageStats } : {}),
+      ...(runtime.seedInjection ? { seedInjection: runtime.seedInjection } : {}),
     };
     return {
       kind: 'context-boundary',

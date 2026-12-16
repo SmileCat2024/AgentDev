@@ -38,6 +38,13 @@ export enum CoreLifecycle {
   /** Agent 销毁 */
   AgentDestroy = 'AgentDestroy',
 
+  // ========== Context 级 ==========
+  /**
+   * 上下文构造基座阶段（ADR-0074 D2/D3）：每个 context 构造时执行一次。
+   * 新会话与接续同构；恢复会话与回退不执行。
+   */
+  ContextConstruct = 'ContextConstruct',
+
   // ========== Call 级 ==========
   /** Call 启动前准入检查 */
   PreCallStart = 'PreCallStart',
@@ -134,6 +141,27 @@ export interface AgentDestroyContext {
   context: Context;
 }
 
+// ========== Context 级别 ==========
+
+/**
+ * 构造期基座阶段上下文（ADR-0074 D2）。
+ *
+ * Feature 只写「基座阶段贡献什么」，不判断是否首次、不做防重；框架保证
+ * 同一 context 只执行一次。
+ */
+export interface ContextConstructContext {
+  /** 正在构造的上下文 */
+  context: Context;
+  /** Agent 实例（访问配置、已装配 feature 等） */
+  agent?: any;
+  /** 接续构造时的连续性元信息；新会话无此字段 */
+  continuity?: {
+    kind: 'continuity-import' | 'branch-import';
+    sourceSessionId?: string;
+    mode?: string;
+  };
+}
+
 // ========== Call 级别 ==========
 
 /**
@@ -158,8 +186,11 @@ export interface CallStartContext {
   input: string;
   /** 消息上下文 */
   context: Context;
-  /** 是否首次调用 */
-  isFirstCall: boolean;
+  /**
+   * @deprecated ADR-0074 D5：一次性注入已迁入 ContextConstruct 基座阶段。
+   * 保留一个版本过渡（值仍为 nextCallIndex === 0），新 Feature 不得依赖。
+   */
+  isFirstCall?: boolean;
   /** Agent 实例（用于访问 setUserInput/getUserInput 等 API） */
   agent?: any;
   /**
@@ -181,8 +212,7 @@ export interface CallStartContext {
    * 重试段、非 shell 的唤醒）就漏一种。
    *
    * 可选只为兼容手工构造本上下文的旧宿主与测试；onCall 路径总是携带
-   * （未声明 kind 的输入为 'user'）。字段缺席按用户输入理解。新会话落盘
-   * 前的 preInjectCallStart 没有输入，不携带该字段。
+   * （未声明 kind 的输入为 'user'）。字段缺席按用户输入理解。
    */
   turnKind?: TurnKind;
 }

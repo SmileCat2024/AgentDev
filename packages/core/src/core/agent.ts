@@ -20,6 +20,13 @@ import { createLogger, installConsoleBridge, runWithLogScope } from './logging.j
 import { runWithNotificationScope } from './notification.js';
 import { ExecutionStatus } from './execution-status.js';
 import { captureFeatureSnapshots, restoreFeatureSnapshots } from './checkpoint.js';
+import { importContextContinuityStates, type ContextConstructOptions } from './context-construction.js';
+import {
+  normalizeContextSeedConfig,
+  placeContextSeed,
+  type ContextSeedConfig,
+  type ContextSeedInjectionFacts,
+} from './context-seed.js';
 import { loadFeatureModule, isFeatureInitFailureError, type FeatureReloadOptions, type FeatureReloadResult, type FeatureInitFailureError, type FeatureReloadFailureError } from './feature-reload.js';
 import { preflightAssembly } from './feature-preflight.js';
 import { CapabilityRegistry } from './capability.js';
@@ -126,6 +133,14 @@ export class CallAdmissionDeniedError extends Error {
   }
 }
 
+const CONTEXT_SEED_SOURCE = 'handoff-seed';
+
+/** 过渡期种子提供者（薄封装 HandoffSeedFeature）：种子安放仍由框架构造步骤执行。 */
+interface ContextSeedProvider {
+  getContextSeed(): ContextSeedConfig | null;
+  recordContextSeedFacts?(facts?: ContextSeedInjectionFacts): void;
+}
+
 class AgentBase {
   protected readonly logger = createLogger('agent.runtime');
 
@@ -205,6 +220,14 @@ class AgentBase {
 
   // 生命周期状态
   protected _initialized: boolean = false;
+  /** 已构造基座的 context（按对象身份，保证每 context 一次）。 */
+  private _constructedContext?: Context;
+  /** 已执行 branch-import 的 context（快照恢复后仍可补一次状态导入）。 */
+  private _continuityImportedContext?: Context;
+  private _constructingContext?: Context;
+  private _constructingPromise?: Promise<void>;
+  /** 框架构造步骤安放种子后的注入事实。 */
+  private _seedInjection?: ContextSeedInjectionFacts;
   protected _currentCallInput?: string;
   protected _currentStep: number = 0;   // ReAct 循环步骤序号
   protected _callIndex: number = -1;     // 用户交互序号（onCall 次数）
@@ -671,6 +694,10 @@ class AgentBase {
     await admissionCallbacks?.onAdmitted?.();
     startSignal?.throwIfAborted();
 
+    // 框架构造（ADR-0074 D2/D3）：首次 onCall 时若宿主尚未显式构造当前
+    // context，则在此自动构造；同一 context 幂等，恢复/回退不重复执行。
+    await this.constructContext();
+
     // 清理上次 onCall 遗留的 continuation request
     this._continuationRequest = null;
     // 清理上次 call 的 interrupt 原因申报（per-call 瞬态，不跨 call 泄漏）
@@ -745,29 +772,6 @@ class AgentBase {
       // busy 排队输入身份，保证异常回退时关联不丢（ADR-0031 步骤一）
       let reactResult: ReActResult | undefined;
       try {
-      // ========== Agent Initiate（仅首次）==========
-      if (!this._initialized) {
-        // 先触发 onInitiate
-        await executeHook(
-          this,
-          () => (this as any).onInitiate({ context }),
-          { hookName: 'onInitiate', input }
-        );
-        this.syncRegisteredToolsToDebug();
-        this.pushInspectorSnapshot();
-
-        // 加载系统提示词（必须在反向钩子之前，确保 context 为空）
-        if (this.templateResolver && context.getAll().length === 0) {
-          const systemMsg = await this.templateResolver.resolve();
-          if (systemMsg) {
-            context.addSystemMessage(systemMsg, this._callIndex);
-          }
-        }
-
-        this._initialized = true;
-      }
-
-
       // ========== CallStart 反向钩子 ==========
       // 在系统提示词之后、用户输入之前调用，确保 Feature 可以正确注入消息
 
@@ -1239,6 +1243,10 @@ class AgentBase {
    * 设置上下文
    */
   withContext(context: Context): this {
+    if (this.persistentContext !== context) {
+      this._constructedContext = undefined;
+      this._continuityImportedContext = undefined;
+    }
     this.persistentContext = context;
     return this;
   }
@@ -1248,6 +1256,8 @@ class AgentBase {
    */
   load(snapshot: ContextSnapshot): this {
     this.persistentContext = Context.fromJSON(snapshot);
+    this._constructedContext = undefined;
+    this._continuityImportedContext = undefined;
     return this;
   }
 
@@ -1618,19 +1628,79 @@ class AgentBase {
   }
 
   /**
-   * 预注入 CallStart 钩子内容（不触发完整 onCall 流程）。
+   * 构造当前 context 的基座内容（ADR-0074 D2/D3）。
    *
-   * 用于新 session 在首次用户输入前就能展示注入的上下文（如 handoff 摘要、CLAUDE.md）。
-   * 执行初始化（如果尚未初始化）和 CallStart 钩子，但不添加用户消息、不进入 ReAct 循环。
-   * Feature 的状态守卫（如 injected 标志）确保后续真实 onCall 时不会重复注入。
+   * 顺序：app 系统提示词 →（接续时）状态导入 → 基座阶段（ContextConstruct
+   * 反向钩子）→（接续时）放种子。宿主可在首次输入前调用并落盘；首次
+   * onCall 若尚未构造则自动调用。同一 context 幂等；恢复会话与回退不执行。
    */
-  async preInjectCallStart(): Promise<void> {
+  async constructContext(options?: ContextConstructOptions): Promise<void> {
     await this.ensureFeatureTools();
-
     const context = this.persistentContext ?? new Context();
     this.persistentContext = context;
 
-    // 首次初始化（与 onCall 中的逻辑一致）
+    const continuity = options?.continuity;
+    const kind = continuity?.kind ?? (continuity ? 'continuity-import' : undefined);
+
+    // 分支是快照恢复 + 状态导入，不重建基座：快照切片已含基座内容。
+    // loadSession 后 restoreRuntimeSnapshot 已把该 context 标记为已构造，
+    // 因此 branch-import 独立判断一次导入，仍允许补做状态导入。
+    if (kind === 'branch-import') {
+      if (this._continuityImportedContext === context) return;
+      if (this._constructingContext === context && this._constructingPromise) {
+        await this._constructingPromise;
+        return;
+      }
+      const promise = (async () => {
+        await this.importContextContinuity(continuity, 'branch-import');
+        this._continuityImportedContext = context;
+        this._constructedContext = context;
+      })();
+      this._constructingContext = context;
+      this._constructingPromise = promise;
+      try {
+        await promise;
+      } finally {
+        if (this._constructingPromise === promise) {
+          this._constructingContext = undefined;
+          this._constructingPromise = undefined;
+        }
+      }
+      return;
+    }
+
+    if (this._constructedContext === context) return;
+    if (this._constructingContext === context && this._constructingPromise) {
+      await this._constructingPromise;
+      return;
+    }
+
+    const promise = this.performContextConstruct(context, options);
+    this._constructingContext = context;
+    this._constructingPromise = promise;
+    try {
+      await promise;
+      this._constructedContext = context;
+    } finally {
+      if (this._constructingPromise === promise) {
+        this._constructingContext = undefined;
+        this._constructingPromise = undefined;
+      }
+    }
+  }
+
+  /** 当前 context 是否已完成基座构造。 */
+  isContextConstructed(): boolean {
+    return !!this.persistentContext && this._constructedContext === this.persistentContext;
+  }
+
+  /** 框架构造步骤安放种子后的注入事实（无种子时返回 null）。 */
+  getSeedInjectionFacts(): ContextSeedInjectionFacts | null {
+    return this._seedInjection ? { ...this._seedInjection } : null;
+  }
+
+  private async performContextConstruct(context: Context, options?: ContextConstructOptions): Promise<void> {
+    // 0. Agent 级初始化（仅一次；feature 初始化已在 ensureFeatureTools 完成）
     if (!this._initialized) {
       await executeHook(
         this,
@@ -1639,26 +1709,114 @@ class AgentBase {
       );
       this.syncRegisteredToolsToDebug();
       this.pushInspectorSnapshot();
-
-      if (this.templateResolver && context.getAll().length === 0) {
-        const systemMsg = await this.templateResolver.resolve();
-        if (systemMsg) {
-          context.addSystemMessage(systemMsg, this._callIndex);
-        }
-      }
-
       this._initialized = true;
     }
 
-    // 执行 CallStart 钩子（isFirstCall = true）
-    await this.hooksRegistry.executeVoid(CoreLifecycle.CallStart, {
-      input: '',
+    // 1. app 系统提示词
+    if (this.templateResolver && context.getAll().length === 0) {
+      const systemMsg = await this.templateResolver.resolve();
+      if (systemMsg) {
+        context.addSystemMessage(systemMsg, this._callIndex);
+      }
+    }
+
+    const continuity = options?.continuity;
+    const continuityInfo = continuity
+      ? {
+          kind: (continuity.kind ?? 'continuity-import') as 'continuity-import' | 'branch-import',
+          ...(continuity.sourceSessionId ? { sourceSessionId: continuity.sourceSessionId } : {}),
+          ...(continuity.mode ? { mode: continuity.mode } : {}),
+        }
+      : undefined;
+
+    // 2. 接续状态导入（先于基座阶段，基座内容可依赖恢复后的状态）
+    if (continuity) {
+      await this.importContextContinuity(continuity, continuityInfo?.kind ?? 'continuity-import');
+    }
+
+    // 3. 基座阶段：feature 贡献基座内容（仅 observe，框架每 context 执行一次）
+    await this.hooksRegistry.executeVoid(CoreLifecycle.ContextConstruct, {
       context,
-      isFirstCall: true,
       agent: this,
+      ...(continuityInfo ? { continuity: continuityInfo } : {}),
     });
+
+    // 4. 接续种子：由框架安放，排在基座阶段之后；同时推进轮次号起点
+    const seedResolution = this.resolveContextSeed(options?.seed);
+    if (seedResolution) {
+      const result = placeContextSeed(
+        withMessageSource(context, CONTEXT_SEED_SOURCE),
+        seedResolution.config,
+        {
+          callIndex: this._callIndex,
+          projectRoot: this.config.projectRoot,
+          getFeature: name => this.features.get(name),
+          sourceName: CONTEXT_SEED_SOURCE,
+        },
+      );
+      if (result.callIndex > this._callIndex) {
+        this._callIndex = result.callIndex;
+      }
+      if (result.placed && result.facts) {
+        this._seedInjection = result.facts;
+        seedResolution.provider?.recordContextSeedFacts?.(result.facts);
+      }
+    }
+
     this.syncRegisteredToolsToDebug();
     this.pushInspectorSnapshot();
+  }
+
+  private resolveContextSeed(explicit?: ContextSeedConfig): {
+    config: ContextSeedConfig;
+    provider?: ContextSeedProvider;
+  } | null {
+    const explicitProvider = explicit ? this.findContextSeedProvider() : undefined;
+    if (explicit) {
+      return { config: normalizeContextSeedConfig(explicit), ...(explicitProvider ? { provider: explicitProvider } : {}) };
+    }
+    const provider = this.findContextSeedProvider();
+    if (!provider) return null;
+    const config = provider.getContextSeed();
+    return config ? { config: normalizeContextSeedConfig(config), provider } : null;
+  }
+
+  private findContextSeedProvider(): ContextSeedProvider | undefined {
+    for (const feature of this.features.values()) {
+      const provider = feature as AgentFeature & Partial<ContextSeedProvider>;
+      if (typeof provider.getContextSeed === 'function') {
+        return provider as ContextSeedProvider;
+      }
+    }
+    return undefined;
+  }
+
+  private async importContextContinuity(
+    continuity: ContextConstructOptions['continuity'],
+    kind: 'continuity-import' | 'branch-import',
+  ): Promise<void> {
+    if (!continuity) return;
+    const origin: RestoreOrigin = {
+      kind,
+      ...(continuity.sourceSessionId ? { sourceSessionId: continuity.sourceSessionId } : {}),
+      ...(continuity.mode ? { mode: continuity.mode } : {}),
+    };
+    const imported = await importContextContinuityStates(this.features, continuity.states, origin);
+    if (imported.length > 0) {
+      this.logger.info('Imported continuity feature state', {
+        kind,
+        mode: continuity.mode ?? null,
+        features: imported,
+      });
+    }
+  }
+
+  /**
+   * @deprecated ADR-0074 D3：preInjectCallStart 已退役，请改用 constructContext()。
+   * 保留过渡兼容入口，直接委托新构造入口。
+   */
+  async preInjectCallStart(): Promise<void> {
+    await this.constructContext();
   }
 
   /**
@@ -1800,6 +1958,11 @@ class AgentBase {
     this._callIndex = -1;
     this._currentStep = 0;
     this._initialized = false;
+    this._constructedContext = undefined;
+    this._continuityImportedContext = undefined;
+    this._constructingContext = undefined;
+    this._constructingPromise = undefined;
+    this._seedInjection = undefined;
     return this;
   }
 
@@ -2014,6 +2177,11 @@ class AgentBase {
     // 重置状态
     this._initialized = false;
     this.persistentContext = undefined;
+    this._constructedContext = undefined;
+    this._continuityImportedContext = undefined;
+    this._constructingContext = undefined;
+    this._constructingPromise = undefined;
+    this._seedInjection = undefined;
     this._callCheckpoints = [];
     this._lifecycleState = 'disposed';
   }
@@ -3075,6 +3243,7 @@ class AgentBase {
       featureStates: captureFeatureSnapshots(this.features),
       usageStats: this.usageStats.toSnapshot(),
       ...(this._lastCallOutcome ? { lastCallOutcome: this._lastCallOutcome } : {}),
+      ...(this._seedInjection ? { seedInjection: { ...this._seedInjection } } : {}),
     };
   }
 
@@ -3084,6 +3253,10 @@ class AgentBase {
     } else {
       this.persistentContext = undefined;
     }
+    // 恢复会话/回退不走基座构造：快照里已有（或本来就该保持）基座内容。
+    this._constructedContext = this.persistentContext;
+    this._continuityImportedContext = undefined;
+    this._seedInjection = snapshot.seedInjection ? { ...snapshot.seedInjection } : undefined;
     await restoreFeatureSnapshots(snapshot.featureStates, this.features, undefined, origin);
     this._initialized = snapshot.initialized;
     this._callIndex = snapshot.callIndex;
@@ -3133,6 +3306,7 @@ class AgentBase {
       featureStates: captureFeatureSnapshots(this.features),
       usageStats: this.usageStats.toSnapshot(),
       ...(this._lastCallOutcome ? { lastCallOutcome: this._lastCallOutcome } : {}),
+      ...(this._seedInjection ? { seedInjection: { ...this._seedInjection } } : {}),
     };
   }
 
@@ -3145,6 +3319,7 @@ class AgentBase {
     this._initialized = state.initialized;
     this._callIndex = state.callIndex;
     this._currentStep = 0;
+    this._seedInjection = state.seedInjection ? { ...state.seedInjection } : undefined;
     if (state.usageStats) {
       this.usageStats.fromSnapshot(state.usageStats);
     }

@@ -1402,6 +1402,7 @@ export interface EnrichedMessage extends Message {
 import type {
   AgentInitiateContext,
   AgentDestroyContext,
+  ContextConstructContext,
   PreCallStartContext,
   CallStartContext,
   CallFinishContext,
@@ -1423,6 +1424,7 @@ import type {
 export type {
   AgentInitiateContext,
   AgentDestroyContext,
+  ContextConstructContext,
   PreCallStartContext,
   CallStartContext,
   CallFinishContext,
@@ -1453,6 +1455,7 @@ export type {
 export type DecisionContext =
   | AgentInitiateContext
   | AgentDestroyContext
+  | ContextConstructContext
   | PreCallStartContext
   | CallStartContext
   | CallFinishContext

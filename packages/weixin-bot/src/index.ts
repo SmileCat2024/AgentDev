@@ -516,7 +516,7 @@ export class WeixinBot implements AgentFeature {
    * 则本轮 call 来自其他入口，清空残留上下文后直接跳过。
    * 通过 context.add() 注入独立的 system 消息块，不篡改用户输入。
    */
-  async handleCallStart(ctx: { input: string; context: any; isFirstCall: boolean; agent?: any; metadata?: Record<string, unknown> }): Promise<void> {
+  async handleCallStart(ctx: { input: string; context: any; agent?: any; metadata?: Record<string, unknown> }): Promise<void> {
     const payload = ctx.metadata?.[this.name] as WeixinTurnPayload | undefined;
     if (!payload) {
       this._currentTurnCtx = null;

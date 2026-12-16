@@ -8,6 +8,7 @@
 import { describe, it } from 'vitest';
 import assert from 'node:assert/strict';
 import { HandoffSeedFeature } from '../index.js';
+import { Agent } from '../../../core/agent.js';
 import { Context, withMessageSource } from '../../../core/context.js';
 import type { AgentSessionSnapshot } from '../../../core/session-store.js';
 import { subscribeSessionEvents } from '../../../core/session-events.js';
@@ -71,26 +72,15 @@ describe('HandoffSeedFeature', () => {
     assert.equal(agent._callIndex, 3);
   });
 
-  it('should inject only once (skip on subsequent calls)', async () => {
+  it('框架构造幂等：同一 context 只安放一次种子', async () => {
     const feature = createFeature();
-    const recorder = createContextRecorder();
-    const { context } = recorder;
+    const agent = new Agent({ maxTurns: 1, name: 'seed-idempotent', systemMessage: '' });
+    agent.use(feature);
 
-    await feature.injectHandoffSummary({
-      input: 'hello',
-      isFirstCall: true,
-      context,
-      agent: { _callIndex: 0 },
-    } as any);
+    await agent.constructContext();
+    await agent.constructContext();
 
-    await feature.injectHandoffSummary({
-      input: 'again',
-      isFirstCall: false,
-      context,
-      agent: { _callIndex: 1 },
-    } as any);
-
-    assert.equal(recorder.messages.length, 3);
+    assert.equal(agent.getContext().getAll().length, 3);
   });
 
   it('should sync enrichedMessages for system/user/assistant seed messages', async () => {
@@ -320,9 +310,9 @@ describe('HandoffSeedFeature captureState（注入事实回写，ADR-0024 PR-3�
     } as any);
   }
 
-  it('未注入时快照保持旧最小形态 { injected: false }', () => {
+  it('未注入时快照为空对象（不携带 injected 标志）', () => {
     const feature = createFeature();
-    assert.deepEqual(feature.captureState(), { injected: false });
+    assert.deepEqual(feature.captureState(), {});
   });
 
   it('注入后快照回写 packageId / seedCount / seq 区间，区间与实际注入一致', async () => {
@@ -331,7 +321,7 @@ describe('HandoffSeedFeature captureState（注入事实回写，ADR-0024 PR-3�
     await inject(feature, recorder);
 
     const snapshot = feature.captureState() as Record<string, unknown>;
-    assert.equal(snapshot.injected, true);
+    assert.equal('injected' in snapshot, false);
     assert.equal(snapshot.packageId, 'pkg-1');
     assert.equal(snapshot.seedCount, 3);
     // seed 落在 enriched[2..4]：first/last 指向实际注入区间（非下标推导）
@@ -386,25 +376,29 @@ describe('HandoffSeedFeature captureState（注入事实回写，ADR-0024 PR-3�
     assert.equal(snapshot.lastMessageSeq, recorder.enrichedMessages[1].sequence);
   });
 
-  it('旧快照（仅 injected:true）读取不报错，往返保持旧形态', () => {
+  it('旧快照（仅 injected:true）读取不报错，不再携带 injected 标志', () => {
     const feature = createFeature();
     feature.restoreState({ injected: true });
-    assert.deepEqual(feature.captureState(), { injected: true });
+    assert.deepEqual(feature.captureState(), {});
   });
 
-  it('新快照 restore 后 captureState 全等，且不重复注入', async () => {
-    const source = createFeature();
-    const recorderA = createContextRecorder({ prefill: 2 });
-    await inject(source, recorderA);
-    const snapshot = source.captureState();
+  it('新快照 restore 后 captureState 全等，恢复会话不重复注入 seed', async () => {
+    const llm = { chat: async () => ({ content: 'ok' }) } as any;
+    const sourceAgent = new Agent({ llm, maxTurns: 1, name: 'seed-restore-source', systemMessage: '' });
+    sourceAgent.use(createFeature());
+    await sourceAgent.onCall('hello');
+    const sessionSnapshot = await sourceAgent.createSessionSnapshot('seed-restore-session');
 
-    const target = createFeature();
-    target.restoreState(JSON.parse(JSON.stringify(snapshot)));
-    assert.deepEqual(target.captureState(), snapshot);
+    const targetFeature = createFeature();
+    const targetAgent = new Agent({ llm, maxTurns: 1, name: 'seed-restore-target', systemMessage: '' });
+    targetAgent.use(targetFeature);
+    await targetAgent.restoreSessionSnapshot(sessionSnapshot);
+    assert.deepEqual(targetFeature.captureState(), sourceAgent.getFeature('handoff-seed')?.captureState());
 
-    const recorderB = createContextRecorder({ prefill: 2 });
-    await inject(target, recorderB);
-    assert.equal(recorderB.messages.length, 2, 'restore 后不得重复注入 seed');
+    await targetAgent.onCall('again');
+    const seedUserMessages = targetAgent.getContext().getAll()
+      .filter(message => message.role === 'user' && message.content === 'Please continue the task.');
+    assert.equal(seedUserMessages.length, 1, 'restore 后不得重复注入 seed');
   });
 });
 

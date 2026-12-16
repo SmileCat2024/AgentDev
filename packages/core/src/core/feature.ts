@@ -83,11 +83,11 @@ export interface FeatureModelControl {
  * branch-import 应用快照选择。
  */
 export type RestoreOrigin =
-  | { kind: 'session-revive' }                                  // loadSession 快照恢复
-  | { kind: 'continuity-import'; sourceSessionId?: string }     // 接续 / trim / summary 导入
-  | { kind: 'branch-import'; sourceSessionId: string }          // 分支继承（源当前值）
-  | { kind: 'rollback' }                                        // call / step / named checkpoint 回滚
-  | { kind: 'hot-reload' };                                     // reloadFeature 状态迁移
+  | { kind: 'session-revive' }                                                        // loadSession 快照恢复
+  | { kind: 'continuity-import'; sourceSessionId?: string; mode?: string }            // 接续 / trim / summary 导入
+  | { kind: 'branch-import'; sourceSessionId?: string; mode?: string }                // 分支继承（源当前值）
+  | { kind: 'rollback' }                                                              // call / step / named checkpoint 回滚
+  | { kind: 'hot-reload' };                                                           // reloadFeature 状态迁移
 
 /** restoreState 的上下文（第二参，可选消费） */
 export interface RestoreContext {

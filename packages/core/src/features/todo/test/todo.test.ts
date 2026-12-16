@@ -339,13 +339,16 @@ describe('TodoFeature', () => {
   // ========== 注入渲染（CallStart / 阈值 reminder 全量可见） ==========
 
   describe('CallStart injection', () => {
-    function makeCallStartCtx() {
+    function makeCallStartCtx(options: { first?: boolean } = {}) {
       const added: Array<{ role: string; content: string }> = [];
+      const history = options.first ? [] : [{ role: 'user', content: '上一轮用户输入' }];
       return {
         added,
         ctx: {
-          isFirstCall: false,
-          context: { add: (m: { role: string; content: string }) => added.push(m) },
+          context: {
+            add: (m: { role: string; content: string }) => added.push(m),
+            getAll: () => history,
+          },
         },
       } as any;
     }
@@ -391,10 +394,9 @@ describe('TodoFeature', () => {
       expect(added).toHaveLength(0);
     });
 
-    it('does not inject on first call', async () => {
+    it('does not inject on first conversation turn (no prior dialogue in context)', async () => {
       feature.createTask('A');
-      const { added, ctx } = makeCallStartCtx();
-      ctx.isFirstCall = true;
+      const { added, ctx } = makeCallStartCtx({ first: true });
       await feature.onCallStart(ctx);
       expect(added).toHaveLength(0);
     });
@@ -493,7 +495,7 @@ describe('TodoFeature', () => {
     it('resets the reminder schedule at CallStart', async () => {
       (feature as any).consecutiveNoTodoTurns = 12;
       (feature as any).reminderCount = 2;
-      await feature.onCallStart({ isFirstCall: true, context: { add() {} } } as any);
+      await feature.onCallStart({ context: { add() {}, getAll: () => [] } } as any);
       expect((feature as any).consecutiveNoTodoTurns).toBe(0);
       expect((feature as any).reminderCount).toBe(0);
     });
@@ -546,8 +548,10 @@ describe('TodoFeature', () => {
       feature.updateTask('1', { status: 'in_progress' });
       const added: Array<{ role: string; content: string }> = [];
       const ctx = {
-        isFirstCall: false,
-        context: { add: (m: { role: string; content: string }) => added.push(m) },
+        context: {
+          add: (m: { role: string; content: string }) => added.push(m),
+          getAll: () => [{ role: 'user', content: '上一轮用户输入' }],
+        },
       } as any;
       await feature.onCallStart(ctx);
       expect(added[0].content).toContain('交付: test/auth.test.js 通过');
@@ -703,8 +707,10 @@ describe('TodoFeature', () => {
       feature.updateTask('1', { status: 'in_progress' });
       const added: Array<{ role: string; content: string }> = [];
       const ctx = {
-        isFirstCall: false,
-        context: { add: (m: { role: string; content: string }) => added.push(m) },
+        context: {
+          add: (m: { role: string; content: string }) => added.push(m),
+          getAll: () => [{ role: 'user', content: '上一轮用户输入' }],
+        },
       } as any;
       await feature.onCallStart(ctx);
       const text = added[0].content;

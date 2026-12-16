@@ -47,6 +47,8 @@ export type {
   HandoffSeedFeatureConfig,
   HandoffSeedPayload,
   HandoffSeedMessage,
+  HandoffSeedAppendix,
+  HandoffSeedInjectionFacts,
   HandoffSeedSnapshot,
 } from './handoff-seed/types.js';
 

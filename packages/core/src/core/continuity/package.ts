@@ -18,7 +18,7 @@ import type { ReplayableMessage } from '../message.js';
 /** 接续包当前 schema 版本。 */
 export const CONTINUITY_PACKAGE_SCHEMA_VERSION = 2;
 
-/** 旧的 v1 handoff / SuccessorSeed 契约版本号（仅用于单一传统入口识别）。 */
+/** 旧 v1 handoff 契约的版本号（仅用于单一传统入口识别）。 */
 export const LEGACY_CONTINUITY_SCHEMA_VERSION = 1;
 
 export class ContinuityPackageValidationError extends Error {

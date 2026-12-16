@@ -2,7 +2,7 @@
  * Summary 官方变换（ticket 006 新增）。
  *
  * 基于 005 的 `TransformContext.llm` 进程内注入，对源会话快照做一次摘要变换，
- * 产出 SuccessorSeed（summary-message seed）。提示词以 Claw
+ * 产出接续包 ContinuityPackage（summary-message seed）。提示词以 Claw
  * `claude-compact-prompts.js` 为蓝本。
  *
  * 不移植 Claw 的 mirror 子进程管线——那是 Claw 装配细节（模型配置来源），
@@ -20,7 +20,7 @@ import type {
   SessionTransformation,
   TransformInput,
   TransformContext,
-  SuccessorSeed,
+  ContinuityPackage,
   SeedBoundary,
   SessionSeedMessage,
 } from '../index.js';
@@ -370,7 +370,7 @@ export interface SummaryTransformationOptions {
 }
 
 /**
- * Summary 变换：对源会话快照做摘要变换，产出 SuccessorSeed。
+ * Summary 变换：对源会话快照做摘要变换，产出接续包（ContinuityPackage）。
  * 摘要由 `TransformContext.llm` 进程内生成（对齐 ADR-0002 Q3=A）。
  */
 export class SummaryTransformation implements SessionTransformation {
@@ -382,7 +382,7 @@ export class SummaryTransformation implements SessionTransformation {
     this.defaultPolicy = options.defaultPolicy ?? {};
   }
 
-  async transform(input: TransformInput, ctx: TransformContext): Promise<SuccessorSeed> {
+  async transform(input: TransformInput, ctx: TransformContext): Promise<ContinuityPackage> {
     const snapshot: AgentSessionSnapshot = input.sourceSnapshot;
     const policy = normalizeSummaryPolicy({ ...this.defaultPolicy, ...(input.policy ?? {}) });
     const prompt = buildSummaryPrompt({ additionalInstructions: policy.additionalInstructions });
@@ -452,7 +452,7 @@ export class TrimTranscriptWithSummaryTransformation implements SessionTransform
     this.options = options;
   }
 
-  async transform(input: TransformInput, ctx: TransformContext): Promise<SuccessorSeed> {
+  async transform(input: TransformInput, ctx: TransformContext): Promise<ContinuityPackage> {
     const snapshot: AgentSessionSnapshot = input.sourceSnapshot;
     const rawMessages = extractMessages(snapshot);
 

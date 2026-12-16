@@ -35,7 +35,6 @@ import type {
   TransformInput,
   TransformContext,
   ContinuityPackage,
-  SuccessorSeed,
   SessionSeedMessage,
   SessionContinuityEntry,
 } from '../src/index.js';
@@ -117,8 +116,8 @@ test('003-fix: EnrichedMessage 引用闭包可从入口解析', () => {
 });
 
 test('005: Session Continuity 契约类型可从入口解析', () => {
-  // 最小 SuccessorSeed（= ContinuityPackage）：schemaVersion 必填，content/states/identity 三段。
-  const seed: SuccessorSeed = {
+  // 最小 ContinuityPackage：schemaVersion 必填，content/states/identity 三段。
+  const seed: ContinuityPackage = {
     schemaVersion: CONTINUITY_PACKAGE_SCHEMA_VERSION,
     content: { seedMessages: [{ role: 'system', content: 'continuation' }] },
     states: [],
@@ -172,7 +171,7 @@ test('005: Session Continuity 契约类型可从入口解析', () => {
   };
   assert.ok(ctx.llm);
 
-  // 变换窄契约：id + transform(input, ctx) → Promise<SuccessorSeed>。
+  // 变换窄契约：id + transform(input, ctx) → Promise<ContinuityPackage>。
   const transformation: SessionTransformation = {
     id: 'agentdev.summary',
     async transform() {

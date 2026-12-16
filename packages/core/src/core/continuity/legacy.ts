@@ -134,7 +134,7 @@ export function parseLegacyContinuityPackage(raw: unknown): ContinuityPackage {
 
   // 摘要正文：旧形态按契约字段显式映射（trim-with-summary 的 appendedSummary /
   // summarized-nine-section 的 sourceSummary / 旧 SuccessorSeed 的 meta.summaryText）。
-  let summaryText = '';
+  let summaryText: string;
   if (appendedSummary && typeof appendedSummary.summaryText === 'string') {
     summaryText = cleanText(appendedSummary.summaryText);
   } else if (compactOutput) {
@@ -206,6 +206,13 @@ export function parseLegacyContinuityPackage(raw: unknown): ContinuityPackage {
   const bookkeeping: Record<string, unknown> = {};
   for (const [key, item] of Object.entries(value)) {
     if (!consumedKeys.has(key)) bookkeeping[key] = item;
+  }
+  // appendedSummary / compactOutput 作为资产来源被整体消费，其中不属于包内容
+  // 的宿主簿记字段（sessionTitle）要显式带出，否则随容器一起丢失。
+  const embeddedSessionTitle = cleanText(compactOutput?.sessionTitle)
+    || cleanText(appendedSummary?.sessionTitle);
+  if (embeddedSessionTitle && typeof bookkeeping.sessionTitle !== 'string') {
+    bookkeeping.sessionTitle = embeddedSessionTitle;
   }
 
   return validateContinuityPackage({

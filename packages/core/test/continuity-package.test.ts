@@ -222,6 +222,7 @@ describe('连续性边界：接续包单一 schema', () => {
       ],
       sourceSummary: 'old summary',
       compactOutput: {
+        sessionTitle: 'old title',
         importantFiles: ['old.ts'],
         importantSkills: ['old-skill'],
         fileRanges: { 'old.ts': '1-3' },
@@ -255,6 +256,8 @@ describe('连续性边界：接续包单一 schema', () => {
     assert.ok(normalized.bookkeeping);
     assert.deepEqual(normalized.bookkeeping?.policy, { preserveToolNames: [] });
     assert.equal(normalized.bookkeeping?.exportedAt, '2026-01-01T00:00:00.000Z');
+    // compactOutput 作为资产来源被整体消费，其中的宿主簿记字段 sessionTitle 要带出
+    assert.equal(normalized.bookkeeping?.sessionTitle, 'old title');
   });
 
   it('传统入口拒绝对非 v1 与纯文本兜底', () => {

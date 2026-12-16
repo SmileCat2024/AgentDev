@@ -8,7 +8,6 @@
 
 export {
   DEFAULT_EXPORT_POLICY,
-  HANDOFF_SCHEMA_VERSION,
   HANDOFF_COMPILER_VERSION,
   normalizeExportPolicy,
   buildTrimmedSeedMessages,

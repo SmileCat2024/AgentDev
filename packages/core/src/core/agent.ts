@@ -1818,14 +1818,6 @@ class AgentBase {
   }
 
   /**
-   * @deprecated ADR-0074 D3：preInjectCallStart 已退役，请改用 constructContext()。
-   * 保留过渡兼容入口，直接委托新构造入口。
-   */
-  async preInjectCallStart(): Promise<void> {
-    await this.constructContext();
-  }
-
-  /**
    * 创建一个命名检查点
    *
    * 捕获当前完整 runtime snapshot 并将其与 checkpointId 关联。

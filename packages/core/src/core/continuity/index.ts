@@ -2,7 +2,7 @@
  * Session Continuity 契约层（ticket 005 / ADR-0074 D7）。
  *
  * 会话接续被定义为对 Session 施加一次变换（Transformation），产出接续包
- * （ContinuityPackage，旧名 SuccessorSeed）——下一代的单一产物。变换是框架对
+ * （ContinuityPackage）——下一代的单一产物。变换是框架对
  * 外部宿主开放的扩展点：trim、summary 等只是官方参考实现，宿主可整体替换为
  * 任意自定义变换。
  *
@@ -33,13 +33,6 @@ export type {
   SessionContinuityEntry,
   SessionSeedMessage,
 } from './package.js';
-
-/**
- * 变换产物 — 下一个 Session 的接续包（历史名 SuccessorSeed，保持契约别名）。
- *
- * 规范结构见 `ContinuityPackage`：content / states / identity / bookkeeping。
- */
-export type SuccessorSeed = ContinuityPackage;
 
 /**
  * 变换输入 — 源会话快照 + 变换自定义策略面。
@@ -85,5 +78,5 @@ export interface SessionTransformation {
   /** 变换唯一标识，如 'agentdev.trim-transcript'、'agentdev.summary'。 */
   id: string;
   /** 执行变换，返回下一个 Session 的接续包。 */
-  transform(input: TransformInput, ctx: TransformContext): Promise<SuccessorSeed>;
+  transform(input: TransformInput, ctx: TransformContext): Promise<ContinuityPackage>;
 }

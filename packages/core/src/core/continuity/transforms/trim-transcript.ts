@@ -18,7 +18,7 @@ import type {
   SessionTransformation,
   TransformInput,
   TransformContext,
-  SuccessorSeed,
+  ContinuityPackage,
   SeedBoundary,
   SessionSeedMessage,
 } from '../index.js';
@@ -27,8 +27,6 @@ import { exportContinuityStates } from '../protocol.js';
 
 // ============ 常量与默认策略 ============
 
-/** 历史名保留：当前变换产出的接续包 schema 版本。 */
-export const HANDOFF_SCHEMA_VERSION = CONTINUITY_PACKAGE_SCHEMA_VERSION;
 export const HANDOFF_COMPILER_VERSION = 'trim-transcript-v1';
 
 export const DEFAULT_EXPORT_POLICY = {
@@ -806,7 +804,7 @@ export interface TrimTranscriptTransformationOptions {
 }
 
 /**
- * Trim-Transcript 变换：对源会话快照施加裁剪变换，产出 SuccessorSeed。
+ * Trim-Transcript 变换：对源会话快照施加裁剪变换，产出接续包（ContinuityPackage）。
  *
  * 从 `sourceSnapshot.runtime.context.messages` 读取消息（session-store 契约级
  * 消费面），以 `policy` 为裁剪策略面（归一化语义见 normalizeExportPolicy）。
@@ -820,7 +818,7 @@ export class TrimTranscriptTransformation implements SessionTransformation {
     this.defaultPolicy = options.defaultPolicy ?? {};
   }
 
-  async transform(input: TransformInput, _ctx: TransformContext): Promise<SuccessorSeed> {
+  async transform(input: TransformInput, _ctx: TransformContext): Promise<ContinuityPackage> {
     const snapshot: AgentSessionSnapshot = input.sourceSnapshot;
     const rawMessages = Array.isArray(snapshot?.runtime?.context?.messages)
       ? snapshot.runtime.context.messages

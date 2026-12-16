@@ -322,16 +322,4 @@ describe('ADR-0074 基座阶段与框架构造序列', () => {
     expect(feature.baseCalls).toHaveLength(1);
     expect(agent.getContext().getAll().filter(message => message.content === 'SEED_ROLLBACK')).toHaveLength(1);
   });
-
-  it('preInjectCallStart 兼容入口委托新构造入口且幂等', async () => {
-    const feature = new ProbeFeature();
-    const agent = makeAgent(feature);
-
-    await agent.preInjectCallStart();
-    await agent.preInjectCallStart();
-    await agent.onCall('first');
-
-    expect(feature.baseCalls).toHaveLength(1);
-    expect(countContaining(agent.getContext(), 'BASE_CONTENT')).toBe(1);
-  });
 });

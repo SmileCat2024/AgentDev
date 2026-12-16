@@ -269,7 +269,7 @@ describe('延迟模型绑定（AgentConfig.llm 可省略）', () => {
   it('未绑定：可构造、可恢复状态，getLLMMeta 返回空 meta 不抛错，onCall 抛错', async () => {
     const spy = new OriginSpyFeature();
     const agent = new TestAgent(spy); // 无 llm
-    await agent.preInjectCallStart(); // 不需要模型
+    await agent.constructContext(); // 不需要模型
 
     const meta = agent.getLLMMeta();
     expect(meta.modelName).toBeUndefined();

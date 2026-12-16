@@ -252,7 +252,6 @@ export type {
   SessionTransformation,
   TransformInput,
   TransformContext,
-  SuccessorSeed,
   SeedBoundary,
   SeedInjectionDeclaration,
   SessionSeedMessage,
@@ -298,7 +297,6 @@ export type {
 // Session Continuity 官方变换实现（ticket 006）
 export {
   DEFAULT_EXPORT_POLICY,
-  HANDOFF_SCHEMA_VERSION,
   HANDOFF_COMPILER_VERSION,
   normalizeExportPolicy,
   buildTrimmedSeedMessages,

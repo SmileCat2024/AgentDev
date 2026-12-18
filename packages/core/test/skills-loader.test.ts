@@ -17,13 +17,18 @@ import { discoverMulti } from '../src/skills/loader.js';
 import { CAPABILITY_NAME_PATTERN } from '../src/core/capability.js';
 
 let tempDir: string;
+let prevDataDir: string | undefined;
 
 beforeEach(() => {
   tempDir = join(tmpdir(), `skills-loader-test-${Date.now()}-${Math.random().toString(36).slice(2)}`);
   mkdirSync(tempDir, { recursive: true });
+  prevDataDir = process.env.AGENTDEV_DATA_DIR;
+  process.env.AGENTDEV_DATA_DIR = join(tempDir, 'data-root');
 });
 
 afterEach(() => {
+  if (prevDataDir === undefined) delete process.env.AGENTDEV_DATA_DIR;
+  else process.env.AGENTDEV_DATA_DIR = prevDataDir;
   rmSync(tempDir, { recursive: true, force: true });
 });
 
@@ -36,6 +41,71 @@ function writeSkill(dir: string, dirName: string, frontName: string): void {
     `---\nname: ${frontName}\ndescription: ${frontName} skill\n---\nbody`
   );
 }
+
+describe('discoverMulti 默认扫描目录', () => {
+  it('默认扫描项目级 .agentdev/skills、.agents/skills 与全局技能目录，不扫描 .claude/skills 与 .codex/skills', async () => {
+    writeSkill(join(tempDir, '.agentdev', 'skills'), 'a', 'from-agentdev');
+    writeSkill(join(tempDir, '.agents', 'skills'), 'b', 'from-agents');
+    writeSkill(join(tempDir, 'data-root', 'skills'), 'g', 'from-global');
+    writeSkill(join(tempDir, '.claude', 'skills'), 'c', 'from-claude');
+    writeSkill(join(tempDir, '.codex', 'skills'), 'd', 'from-codex');
+
+    const skills = await discoverMulti({ baseDir: tempDir });
+
+    expect(skills.map((s) => s.name).sort()).toEqual(['from-agentdev', 'from-agents', 'from-global']);
+  });
+
+  it('全局技能目录取 AGENTDEV_DATA_DIR 下的 skills/', async () => {
+    writeSkill(join(tempDir, 'data-root'), 'skills', 'from-data-dir');
+    const skills = await discoverMulti({ baseDir: join(tempDir, 'elsewhere') });
+    expect(skills.map((s) => s.name)).toEqual(['from-data-dir']);
+  });
+
+  it('scanGlobalDir: false 关闭全局技能目录', async () => {
+    writeSkill(join(tempDir, '.agentdev', 'skills'), 'a', 'from-agentdev');
+    writeSkill(join(tempDir, 'data-root', 'skills'), 'g', 'from-global');
+
+    const skills = await discoverMulti({ baseDir: tempDir, scanGlobalDir: false });
+
+    expect(skills.map((s) => s.name)).toEqual(['from-agentdev']);
+  });
+
+  it('项目级与全局同名技能：项目级保留原名，全局加后缀', async () => {
+    writeSkill(join(tempDir, '.agentdev', 'skills'), 'dup', 'dup');
+    writeSkill(join(tempDir, 'data-root', 'skills'), 'dup', 'dup');
+
+    const skills = await discoverMulti({ baseDir: tempDir });
+
+    const byName = Object.fromEntries(skills.map((s) => [s.name, s.path]));
+    expect(Object.keys(byName).sort()).toEqual(['dup', 'dup-1']);
+    expect(byName.dup.startsWith(join(tempDir, '.agentdev', 'skills'))).toBe(true);
+    expect(byName['dup-1'].startsWith(join(tempDir, 'data-root', 'skills'))).toBe(true);
+  });
+
+  it('scanCodexDir / scanClaudeDir 开启后一并扫描', async () => {
+    writeSkill(join(tempDir, '.agents', 'skills'), 'b', 'from-agents');
+    writeSkill(join(tempDir, '.claude', 'skills'), 'c', 'from-claude');
+    writeSkill(join(tempDir, '.codex', 'skills'), 'd', 'from-codex');
+
+    const skills = await discoverMulti({
+      baseDir: tempDir,
+      scanAgentdevDir: false,
+      scanClaudeDir: true,
+      scanCodexDir: true,
+    });
+
+    expect(skills.map((s) => s.name).sort()).toEqual(['from-agents', 'from-claude', 'from-codex']);
+  });
+
+  it('scanAgentsDir: false 关闭 .agents/skills', async () => {
+    writeSkill(join(tempDir, '.agentdev', 'skills'), 'a', 'from-agentdev');
+    writeSkill(join(tempDir, '.agents', 'skills'), 'b', 'from-agents');
+
+    const skills = await discoverMulti({ baseDir: tempDir, scanAgentsDir: false });
+
+    expect(skills.map((s) => s.name)).toEqual(['from-agentdev']);
+  });
+});
 
 describe('discoverMulti 同名去重', () => {
   it('跨目录同名技能：第二个改名为合法命令名（-N），原名保留', async () => {

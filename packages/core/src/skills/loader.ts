@@ -8,6 +8,7 @@ import { resolve, isAbsolute, join, normalize } from 'path';
 import { existsSync } from 'fs';
 import type { SkillMetadata, SkillsOptions } from './types.js';
 import { cwd as processCwd } from 'process';
+import { resolveAgentDevDataDir } from '../core/data-dir.js';
 import yaml from 'js-yaml';
 
 /**
@@ -289,14 +290,19 @@ function deduplicateSkills(skills: SkillMetadata[]): SkillMetadata[] {
 }
 
 /**
- * 多目录发现：按配置扫描 .agentdev/skills、.claude/skills 及额外目录，
- * 合并结果并对同名 skill 自动加后缀。
+ * 多目录发现：按配置扫描显式目录、项目级 .agentdev/skills 与 .agents/skills
+ * （默认开启）、全局技能目录（数据目录下的 skills/，默认开启）、
+ * .claude/skills 与 .codex/skills（默认关闭）及额外目录，
+ * 合并结果并对同名 skill 自动加后缀。先发现的目录保留原名（优先级更高）。
  */
 export async function discoverMulti(options: SkillsOptions = {}): Promise<SkillMetadata[]> {
   const {
     dir,
+    scanGlobalDir = true,
     scanAgentdevDir = true,
+    scanAgentsDir = true,
     scanClaudeDir = false,
+    scanCodexDir = false,
     extraDirs = [],
     baseDir,
   } = options;
@@ -311,8 +317,17 @@ export async function discoverMulti(options: SkillsOptions = {}): Promise<SkillM
   if (scanAgentdevDir) {
     directories.push(resolve(resolvedBase, '.agentdev', 'skills'));
   }
+  if (scanAgentsDir) {
+    directories.push(resolve(resolvedBase, '.agents', 'skills'));
+  }
+  if (scanGlobalDir) {
+    directories.push(join(resolveAgentDevDataDir(), 'skills'));
+  }
   if (scanClaudeDir) {
     directories.push(resolve(resolvedBase, '.claude', 'skills'));
+  }
+  if (scanCodexDir) {
+    directories.push(resolve(resolvedBase, '.codex', 'skills'));
   }
   const limitedExtras = extraDirs.filter(Boolean).slice(0, 5);
   for (const d of limitedExtras) {

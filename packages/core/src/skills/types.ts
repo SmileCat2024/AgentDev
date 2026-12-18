@@ -27,16 +27,25 @@ export interface SkillMetadata {
 export interface SkillsOptions {
   /** skills 目录，默认 baseDir/.agentdev/skills */
   dir?: string;
+  /**
+   * 是否扫描全局技能目录（框架数据目录下的 skills/，数据目录由
+   * AGENTDEV_DATA_DIR 解析，未设置时为 ~/.agentdev），默认 true
+   */
+  scanGlobalDir?: boolean;
   /** 是否扫描 baseDir/.agentdev/skills，默认 true */
   scanAgentdevDir?: boolean;
+  /** 是否扫描 baseDir/.agents/skills，默认 true */
+  scanAgentsDir?: boolean;
   /** 是否扫描 baseDir/.claude/skills，默认 false */
   scanClaudeDir?: boolean;
+  /** 是否扫描 baseDir/.codex/skills，默认 false */
+  scanCodexDir?: boolean;
   /** 额外 skills 目录列表，至多 5 个。相对路径以 baseDir 为基准 */
   extraDirs?: string[];
   /**
    * 相对路径的基准目录。
-   * 所有相对路径（dir、scanAgentdevDir、scanClaudeDir、extraDirs）
-   * 都以 baseDir 为基准解析。
+   * 项目级相对路径（dir、各 scan*Dir 开关对应的项目目录、extraDirs）
+   * 都以 baseDir 为基准解析；全局技能目录以框架数据目录为基准。
    * 默认 process.cwd()。
    */
   baseDir?: string;

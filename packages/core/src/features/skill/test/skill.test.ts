@@ -32,13 +32,19 @@ describe('splitFrontmatter', () => {
 
 describe('SkillFeature', () => {
   let tempDir: string;
+  let prevDataDir: string | undefined;
 
   beforeEach(() => {
     tempDir = join(tmpdir(), `skill-test-${Date.now()}-${Math.random().toString(36).slice(2)}`);
     mkdirSync(tempDir, { recursive: true });
+    // 隔离全局技能目录，避免默认扫描读到真实 ~/.agentdev/skills
+    prevDataDir = process.env.AGENTDEV_DATA_DIR;
+    process.env.AGENTDEV_DATA_DIR = join(tempDir, 'data-root');
   });
 
   afterEach(() => {
+    if (prevDataDir === undefined) delete process.env.AGENTDEV_DATA_DIR;
+    else process.env.AGENTDEV_DATA_DIR = prevDataDir;
     rmSync(tempDir, { recursive: true, force: true });
     vi.restoreAllMocks();
   });
@@ -73,6 +79,16 @@ describe('SkillFeature', () => {
 
     it('should accept object config with scanClaudeDir', () => {
       const f = new SkillFeature({ scanClaudeDir: true, scanAgentdevDir: false });
+      expect(f).toBeDefined();
+    });
+
+    it('should accept object config with scanAgentsDir and scanCodexDir', () => {
+      const f = new SkillFeature({ scanAgentsDir: false, scanCodexDir: true });
+      expect(f).toBeDefined();
+    });
+
+    it('should accept object config with scanGlobalDir', () => {
+      const f = new SkillFeature({ scanGlobalDir: false });
       expect(f).toBeDefined();
     });
 
@@ -206,9 +222,85 @@ describe('SkillFeature', () => {
       const f = new SkillFeature();
       const manifest = f.getFeatureManifest();
       expect(manifest.schemaVersion).toBe(1);
+      expect(manifest.settings.properties.scanGlobalDir).toBeDefined();
       expect(manifest.settings.properties.scanAgentdevDir).toBeDefined();
+      expect(manifest.settings.properties.scanAgentsDir).toBeDefined();
       expect(manifest.settings.properties.scanClaudeDir).toBeDefined();
+      expect(manifest.settings.properties.scanCodexDir).toBeDefined();
       expect(manifest.settings.properties.extraDirs).toBeDefined();
+    });
+
+    it('全局技能配置项排在最前', () => {
+      const f = new SkillFeature();
+      const keys = Object.keys(f.getFeatureManifest().settings.properties);
+      expect(keys[0]).toBe('scanGlobalDir');
+      expect(f.getFeatureManifest().settings.properties.scanGlobalDir.title).toContain('全局');
+    });
+
+    it('defaults: global/.agentdev/.agents scanned, .claude/.codex opt-in', () => {
+      const f = new SkillFeature();
+      const props = f.getFeatureManifest().settings.properties;
+      expect(props.scanGlobalDir.default).toBe(true);
+      expect(props.scanAgentdevDir.default).toBe(true);
+      expect(props.scanAgentsDir.default).toBe(true);
+      expect(props.scanClaudeDir.default).toBe(false);
+      expect(props.scanCodexDir.default).toBe(false);
+    });
+  });
+
+  describe('default directory scanning', () => {
+    const initCtx = (workspaceDir: string, featureConfig?: Record<string, unknown>) => ({
+      agentId: 'test',
+      config: { workspaceDir } as any,
+      logger: console as any,
+      getFeature: () => undefined,
+      registerTool: () => {},
+      dataSourceRegistry: new DataSourceRegistry(),
+      featureConfig,
+    });
+
+    function writeSkillTo(root: string, dirName: string, skillName: string) {
+      const skillDir = join(root, dirName, skillName);
+      mkdirSync(skillDir, { recursive: true });
+      writeFileSync(join(skillDir, 'SKILL.md'), `---\nname: ${skillName}\ndescription: ${skillName} desc\n---\n`);
+    }
+
+    it('scans .agentdev/skills and .agents/skills by default, skips .claude and .codex', async () => {
+      const ws = join(tempDir, 'ws-defaults');
+      writeSkillTo(ws, join('.agentdev', 'skills'), 'from-agentdev');
+      writeSkillTo(ws, join('.agents', 'skills'), 'from-agents');
+      writeSkillTo(ws, join('.claude', 'skills'), 'from-claude');
+      writeSkillTo(ws, join('.codex', 'skills'), 'from-codex');
+
+      const f = new SkillFeature();
+      await f.onInitiate(initCtx(ws) as any);
+
+      expect(f.getSkills().map((s) => s.name).sort()).toEqual(['from-agentdev', 'from-agents']);
+    });
+
+    it('featureConfig can enable .codex/skills and disable .agents/skills', async () => {
+      const ws = join(tempDir, 'ws-config');
+      writeSkillTo(ws, join('.agents', 'skills'), 'from-agents');
+      writeSkillTo(ws, join('.codex', 'skills'), 'from-codex');
+
+      const f = new SkillFeature();
+      await f.onInitiate(initCtx(ws, { scanAgentsDir: false, scanCodexDir: true }) as any);
+
+      expect(f.getSkills().map((s) => s.name)).toEqual(['from-codex']);
+    });
+
+    it('scans global skills from the framework data dir by default and can be disabled', async () => {
+      const ws = join(tempDir, 'ws-global');
+      writeSkillTo(ws, join('.agentdev', 'skills'), 'from-project');
+      writeSkillTo(join(tempDir, 'data-root'), 'skills', 'from-global');
+
+      const enabled = new SkillFeature();
+      await enabled.onInitiate(initCtx(ws) as any);
+      expect(enabled.getSkills().map((s) => s.name).sort()).toEqual(['from-global', 'from-project']);
+
+      const disabled = new SkillFeature();
+      await disabled.onInitiate(initCtx(ws, { scanGlobalDir: false }) as any);
+      expect(disabled.getSkills().map((s) => s.name)).toEqual(['from-project']);
     });
   });
 

@@ -57,10 +57,16 @@ function demoteHeadings(md: string): string {
 export interface SkillFeatureConfig extends SkillsOptions {
   /** Skills 目录路径 */
   dir?: string;
+  /** 是否扫描全局技能目录（数据目录下的 skills/），默认 true */
+  scanGlobalDir?: boolean;
   /** 是否扫描 .agentdev/skills，默认 true */
   scanAgentdevDir?: boolean;
+  /** 是否扫描 .agents/skills，默认 true */
+  scanAgentsDir?: boolean;
   /** 是否扫描 .claude/skills，默认 false */
   scanClaudeDir?: boolean;
+  /** 是否扫描 .codex/skills，默认 false */
+  scanCodexDir?: boolean;
   /** 额外 skills 目录列表 */
   extraDirs?: string[];
   /** 相对路径基准目录，默认 process.cwd() */
@@ -83,8 +89,11 @@ export class SkillFeature implements AgentFeature {
   private skillsDir?: string;
   private skills: SkillMetadata[] = [];
   private featureSkills: SkillMetadata[] = [];
+  private scanGlobalDir: boolean = true;
   private scanAgentdevDir: boolean = true;
+  private scanAgentsDir: boolean = true;
   private scanClaudeDir: boolean = false;
+  private scanCodexDir: boolean = false;
   private extraDirs: string[] = [];
 
   private logger?: Logger;
@@ -119,8 +128,11 @@ export class SkillFeature implements AgentFeature {
       this.skillsDir = input;
     } else if (input && typeof input === 'object') {
       this.skillsDir = input.dir;
+      this.scanGlobalDir = input.scanGlobalDir ?? true;
       this.scanAgentdevDir = input.scanAgentdevDir ?? true;
+      this.scanAgentsDir = input.scanAgentsDir ?? true;
       this.scanClaudeDir = input.scanClaudeDir ?? false;
+      this.scanCodexDir = input.scanCodexDir ?? false;
       this.extraDirs = Array.isArray(input.extraDirs) ? input.extraDirs.filter(Boolean) : [];
     } else {
       this.skillsDir = undefined;
@@ -284,16 +296,34 @@ export class SkillFeature implements AgentFeature {
       schemaVersion: 1 as const,
       settings: {
         properties: {
+          scanGlobalDir: {
+            type: 'boolean',
+            title: '扫描全局技能目录',
+            description: '是否从框架数据目录（环境变量 AGENTDEV_DATA_DIR，未设置时为 ~/.agentdev）下的 skills/ 加载全局技能文件。',
+            default: true,
+          },
           scanAgentdevDir: {
             type: 'boolean',
             title: '扫描 .agentdev/skills',
             description: '是否从工作目录的 .agentdev/skills/ 加载技能文件。',
             default: true,
           },
+          scanAgentsDir: {
+            type: 'boolean',
+            title: '扫描 .agents/skills',
+            description: '是否从工作目录的 .agents/skills/ 加载技能文件。',
+            default: true,
+          },
           scanClaudeDir: {
             type: 'boolean',
             title: '扫描 .claude/skills',
             description: '是否从工作目录的 .claude/skills/ 加载技能文件。',
+            default: false,
+          },
+          scanCodexDir: {
+            type: 'boolean',
+            title: '扫描 .codex/skills',
+            description: '是否从工作目录的 .codex/skills/ 加载技能文件。',
             default: false,
           },
           extraDirs: {
@@ -329,14 +359,20 @@ export class SkillFeature implements AgentFeature {
     this.logger = ctx.logger;
     // 从 featureConfig 读取运行时配置，覆盖构造函数默认值
     const fc = ctx.featureConfig;
+    let scanGlobalDir = this.scanGlobalDir;
     let scanAgentdevDir = this.scanAgentdevDir;
+    let scanAgentsDir = this.scanAgentsDir;
     let scanClaudeDir = this.scanClaudeDir;
+    let scanCodexDir = this.scanCodexDir;
     let extraDirs = this.extraDirs;
 
     if (fc && typeof fc === 'object') {
       const c = fc as Record<string, unknown>;
+      if (typeof c.scanGlobalDir === 'boolean') scanGlobalDir = c.scanGlobalDir;
       if (typeof c.scanAgentdevDir === 'boolean') scanAgentdevDir = c.scanAgentdevDir;
+      if (typeof c.scanAgentsDir === 'boolean') scanAgentsDir = c.scanAgentsDir;
       if (typeof c.scanClaudeDir === 'boolean') scanClaudeDir = c.scanClaudeDir;
+      if (typeof c.scanCodexDir === 'boolean') scanCodexDir = c.scanCodexDir;
       if (Array.isArray(c.extraDirs)) {
         extraDirs = c.extraDirs.filter((d): d is string => typeof d === 'string' && d.trim() !== '');
       }
@@ -345,11 +381,15 @@ export class SkillFeature implements AgentFeature {
     // 使用 agent 的 workspaceDir 作为路径基准
     const baseDir = ctx.config?.workspaceDir;
 
-    // 使用多目录发现：.agentdev/skills + .claude/skills + 额外目录
+    // 使用多目录发现：项目级 .agentdev/skills + .agents/skills + 全局目录
+    // + .claude/skills + .codex/skills + 额外目录
     this.skills = await discoverMulti({
       dir: this.skillsDir,
+      scanGlobalDir,
       scanAgentdevDir,
+      scanAgentsDir,
       scanClaudeDir,
+      scanCodexDir,
       extraDirs,
       baseDir,
     });

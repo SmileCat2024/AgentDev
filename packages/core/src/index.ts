@@ -7,6 +7,7 @@
 // 核心
 export { Agent, CallAdmissionDeniedError } from './core/agent.js';
 export type { CallAdmissionCallbacks } from './core/agent.js';
+export { resolveAgentDevDataDir, AGENTDEV_DATA_DIR_ENV } from './core/data-dir.js';
 export { Context, withMessageSource } from './core/context.js';
 export type {
   ContextSnapshot,

@@ -136,7 +136,7 @@ describe('TodoFeature 在真实 Agent 上的注入次数', () => {
     agent.use(todo as any);
     todo.createTask('任务A', '完成构建');
 
-    await agent.onCall('第一轮'); // 首次 call：还没有可注入的计划
+    await agent.onCall('第一轮'); // 首轮已有任务（例如接续恢复）：注入一次
     await agent.onCall('第二轮'); // 用户输入：注入一次
     await agent.onCall('第三轮'); // 用户输入：注入一次，随后模型请求因网络错误失败
     expect(agent.getLastCallOutcome()).toMatchObject({
@@ -149,6 +149,6 @@ describe('TodoFeature 在真实 Agent 上的注入次数', () => {
     await agent.onCallDetailed('', [], [], undefined, { kind: 'resume' });
     await agent.onCallDetailed('', [], [], undefined, { kind: 'resume' });
 
-    expect(planCount(agent.getContext())).toBe(2);
+    expect(planCount(agent.getContext())).toBe(3);
   });
 });

@@ -20,6 +20,7 @@ function makeSeedConfig(options: {
   packageId?: string;
   sourceSessionId?: string;
   mode?: string;
+  sourceCallIndex?: number;
   seedMessages?: Array<Record<string, unknown>>;
   sourceSummary?: string;
 }): ContextSeedConfig {
@@ -29,6 +30,7 @@ function makeSeedConfig(options: {
   if (options.packageId) identity.packageId = options.packageId;
   if (options.sourceSessionId) identity.sourceSessionId = options.sourceSessionId;
   if (options.mode) identity.mode = options.mode;
+  if (options.sourceCallIndex !== undefined) identity.sourceCallIndex = options.sourceCallIndex;
   return {
     package: {
       schemaVersion: CONTINUITY_PACKAGE_SCHEMA_VERSION,
@@ -321,5 +323,47 @@ describe('ADR-0074 基座阶段与框架构造序列', () => {
     await agent.onCall('first edited');
     expect(feature.baseCalls).toHaveLength(1);
     expect(agent.getContext().getAll().filter(message => message.content === 'SEED_ROLLBACK')).toHaveLength(1);
+  });
+
+  it('种子放置后首个新轮次号是旧末轮 + 1（不因构造期赋 _callIndex 产生空号）', async () => {
+    const trimFeature = new ProbeFeature();
+    const trimAgent = makeAgent(trimFeature);
+    await trimAgent.constructContext({
+      seed: makeSeedConfig({
+        packageId: 'pkg-trim-turn',
+        sourceSessionId: 'source-turn',
+        mode: 'trim-transcript',
+        sourceCallIndex: 1,
+        seedMessages: [
+          { role: 'user', content: 'seed turn 0', turn: 0 },
+          { role: 'assistant', content: 'seed reply 0', turn: 0 },
+          { role: 'user', content: 'seed turn 1', turn: 1 },
+          { role: 'assistant', content: 'seed reply 1', turn: 1 },
+        ],
+      }),
+    });
+    expect(trimAgent._callIndex).toBe(1);
+    await trimAgent.onCall('next turn');
+    const trimUser = trimAgent.getContext().getAll().find(m => m.role === 'user' && m.content === 'next turn');
+    expect(trimUser?.turn).toBe(2);
+
+    // summary：种子只有一条 turn 0 的 system 摘要，靠 sourceCallIndex 保证新轮越过源末轮。
+    const summaryFeature = new ProbeFeature();
+    const summaryAgent = makeAgent(summaryFeature);
+    await summaryAgent.constructContext({
+      seed: makeSeedConfig({
+        packageId: 'pkg-summary-turn',
+        sourceSessionId: 'source-turn',
+        mode: 'summarized-nine-section',
+        sourceCallIndex: 4,
+        seedMessages: [
+          { role: 'system', content: 'SUMMARY_SEED', turn: 0 },
+        ],
+      }),
+    });
+    expect(summaryAgent._callIndex).toBe(4);
+    await summaryAgent.onCall('after summary');
+    const summaryUser = summaryAgent.getContext().getAll().find(m => m.role === 'user' && m.content === 'after summary');
+    expect(summaryUser?.turn).toBe(5);
   });
 });

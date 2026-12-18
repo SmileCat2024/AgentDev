@@ -139,7 +139,11 @@ export interface ContinuityIdentity {
   sourceSessionId?: string;
   /** 接续形态（变换策略标识，如 trim-transcript / summarized-nine-section）。 */
   mode?: string;
-  /** 源会话最后一个轮次号；新代轮次起点须大于它，避免轮次号冲突。 */
+  /**
+   * 源会话最后一个轮次号；新代轮次起点须大于它，避免轮次号冲突。
+   * 新生产者必须写入（框架官方变换与 Claw 接续包写入端均应提供）；
+   * 字段保持可选仅用于兼容历史包读取，不做静默重推导。
+   */
   sourceCallIndex?: number;
 }
 

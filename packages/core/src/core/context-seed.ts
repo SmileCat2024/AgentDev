@@ -124,7 +124,13 @@ export function placeContextSeed(
   const content = pkg.content;
   const identity = pkg.identity;
   const sourceName = options.sourceName ?? 'handoff-seed';
-  const fallbackTurn = typeof options.callIndex === 'number' ? options.callIndex : 0;
+  // 种子消息缺 turn 时的兜底编号从 0 起：constructContext 里 Agent._callIndex
+  // 此时还是 -1（尚未开始任何 call），而旧 CallStart 路径传的是当前 call 的 0；
+  // 两者必须产生同样的种子 turn 与新首轮编号（ADR-0074 把种子从 CallStart 移入
+  // 构造步骤后，轮次编号语义保持原样）。
+  const fallbackTurn = typeof options.callIndex === 'number' && Number.isFinite(options.callIndex)
+    ? Math.max(0, options.callIndex)
+    : 0;
 
   const sourceCallIndex = typeof identity.sourceCallIndex === 'number' && Number.isFinite(identity.sourceCallIndex)
     ? identity.sourceCallIndex

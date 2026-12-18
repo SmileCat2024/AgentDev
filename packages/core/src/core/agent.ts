@@ -1760,8 +1760,13 @@ class AgentBase {
           sourceName: CONTEXT_SEED_SOURCE,
         },
       );
-      if (result.callIndex > this._callIndex) {
-        this._callIndex = result.callIndex;
+      // placeContextSeed 返回的是新代下一轮应使用的轮次起点（严格大于种子携带的
+      // 旧轮次号与 identity.sourceCallIndex）。constructContext 在首次 onCall
+      // 递增之前执行，而 _callIndex 记「最后一个已用轮次号」，因此这里收一格；
+      // 直接赋 result.callIndex 会让首次调用再加 1，产生源末轮 N → 新代 N+2 的空号。
+      const lastUsedSeedTurn = result.callIndex - 1;
+      if (lastUsedSeedTurn > this._callIndex) {
+        this._callIndex = lastUsedSeedTurn;
       }
       if (result.placed && result.facts) {
         this._seedInjection = result.facts;

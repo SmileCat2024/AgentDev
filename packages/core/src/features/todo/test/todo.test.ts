@@ -394,8 +394,18 @@ describe('TodoFeature', () => {
       expect(added).toHaveLength(0);
     });
 
-    it('does not inject on first conversation turn (no prior dialogue in context)', async () => {
+    it('injects restored task plan even when context has no prior dialogue (summary continuation)', async () => {
+      // summary 接续的种子只有 system 摘要消息，上下文里没有 user/assistant
+      // 对话历史；此时恢复出的活动任务仍必须注入计划（不能按「首轮」跳过）。
       feature.createTask('A');
+      const { added, ctx } = makeCallStartCtx({ first: true });
+      await feature.onCallStart(ctx);
+      expect(added).toHaveLength(1);
+      expect(added[0].content).toContain('[当前任务计划]');
+      expect(added[0].content).toContain('- #1');
+    });
+
+    it('does not inject on an empty first conversation turn (no active tasks)', async () => {
       const { added, ctx } = makeCallStartCtx({ first: true });
       await feature.onCallStart(ctx);
       expect(added).toHaveLength(0);

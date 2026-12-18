@@ -247,21 +247,17 @@ export class TodoFeature implements AgentFeature {
    *
    * 触发时机：用户发送新消息、Agent 开始处理时
    * 处理逻辑：
-   * 1. 会话尚未有对话历史（首轮）时跳过（状态条件，不依赖已退场的 isFirstCall）
-   * 2. 非用户输入开启的 call 跳过（机器通报唤醒、空消息续跑）
-   * 3. 无待执行任务时跳过
-   * 4. 有待执行任务时注入完整任务列表（与写操作后的注入同构，
-   *    保证被跳过或搁置的任务对模型持续可见）
-   * 5. 重置 no-todo 计数器（新一轮用户交互）
+   * 1. 非用户输入开启的 call 跳过（机器通报唤醒、空消息续跑）
+   * 2. 无待执行任务时跳过（全新会话首轮自然无任务）
+   * 3. 有待执行任务时注入完整任务列表（与写操作后的注入同构，
+   *    保证被跳过或搁置的任务对模型持续可见；summary 接续的种子只有
+   *    system 消息、上下文同样没有对话历史，但恢复出的活动任务仍必须注入）
+   * 4. 重置 no-todo 计数器（新一轮用户交互）
    */
   async onCallStart(ctx: CallStartContext): Promise<void> {
-    // 每个新 call 都开启新的提醒周期；即使后续因首轮、非用户输入或无任务而跳过注入，也要重置计数。
+    // 每个新 call 都开启新的提醒周期；即使后续因非用户输入或无任务而跳过注入，也要重置计数。
     this.consecutiveNoTodoTurns = 0;
     this.reminderCount = 0;
-
-    // 首轮（上下文中还没有 user/assistant 对话历史）不注入任务计划。
-    // 这是状态条件而非一次性注入：回退到首轮后上下文同样回到无对话历史的状态。
-    if (this.isFirstConversationTurn(ctx)) return;
 
     // 只在用户输入开启的 call 注入。机器触发的 call 不带新的用户意图：
     // 后台汇报唤醒（reminder）自带全部信息，唤醒的 call 不该被催"继续推进
@@ -284,17 +280,6 @@ export class TodoFeature implements AgentFeature {
     ctx.context.add({ role: 'system', content: this.buildCurrentTaskPlanContext() });
 
     console.log('[TodoFeature] CallStart: injected full task plan, reset reminder schedule');
-  }
-
-  /**
-   * 当前 call 是否处于会话的首轮：上下文尚无 user/assistant 对话消息。
-   * 最小化测试上下文（无 getAll）按「非首轮」处理。
-   */
-  private isFirstConversationTurn(ctx: CallStartContext): boolean {
-    const context = ctx.context as unknown as { getAll?: () => Array<{ role?: string }> };
-    if (typeof context?.getAll !== 'function') return false;
-    const messages = context.getAll();
-    return !Array.isArray(messages) || !messages.some(message => message.role === 'user' || message.role === 'assistant');
   }
 
   /**

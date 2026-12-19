@@ -8,6 +8,7 @@
 
 import { execSync } from 'child_process';
 import { existsSync } from 'fs';
+import { join } from 'path';
 import type { BackgroundAccess, Tool } from '@agentdevjs/core';
 import { createTool, withDisplay } from '@agentdevjs/core';
 import {
@@ -33,9 +34,9 @@ let cachedPsPath: string | null | undefined = undefined;
  * 查找顺序：
  * 1. configuredPath 参数（来自 manifest 配置）
  * 2. 环境变量 AGENTDEV_POWERSHELL_PATH
- * 3. pwsh（PowerShell 7+，跨平台）
- * 4. powershell.exe（Windows PowerShell 5.1）
- * 5. Windows 已知系统路径
+ * 3. pwsh（PowerShell 7+，跨平台；进程内扫描 PATH，其次常见安装位置）
+ * 4. powershell.exe（Windows PowerShell 5.1；同样先扫 PATH 再看系统路径）
+ * 5. 兜底 where/which（仅在进程内查找全未命中时 spawn）
  *
  * 返回 null 表示未找到。
  */
@@ -55,38 +56,63 @@ export function findPowerShellPath(configuredPath?: string): string | null {
   }
 
   const isWin = process.platform === 'win32';
-  const whereCmd = isWin ? 'where' : 'which';
 
-  // 2. pwsh (PowerShell Core 7+)
-  try {
-    const result = execSync(`${whereCmd} pwsh`, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
-    const p = result.split('\n').map(l => l.trim()).filter(Boolean)[0];
-    if (p && existsSync(p)) {
-      cachedPsPath = p;
-      return cachedPsPath;
-    }
-  } catch { /* pwsh not installed */ }
+  // 2. pwsh (PowerShell Core 7+)：按 PATH 顺序在进程内查找，不先 spawn `where`
+  // （Windows 上每次 spawn 在装了安全软件过滤驱动的机器上可达数百毫秒，
+  // 而这一步在每次新 runtime 初始化时都会跑）。`where`/`which` 只查 PATH，
+  // 进程内扫描与之等价；PATH 未命中时再兜底 spawn。
+  const pwsh = findInPath('pwsh', isWin);
+  if (pwsh) return (cachedPsPath = pwsh);
 
-  // 3. powershell (Windows PowerShell 5.1, Windows only)
+  // 2b. 常见安装位置（PATH 未配置）
   if (isWin) {
-    try {
-      const result = execSync(`${whereCmd} powershell`, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
-      const p = result.split('\n').map(l => l.trim()).filter(Boolean)[0];
-      if (p && existsSync(p)) {
-        cachedPsPath = p;
-        return cachedPsPath;
-      }
-    } catch { /* not in PATH */ }
-
-    // 4. Windows 系统默认路径
-    const sysPath = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe';
-    if (existsSync(sysPath)) {
-      cachedPsPath = sysPath;
-      return cachedPsPath;
+    for (const candidate of [
+      'C:\\Program Files\\PowerShell\\7\\pwsh.exe',
+      'C:\\Program Files\\PowerShell\\7-preview\\pwsh.exe',
+    ]) {
+      if (existsSync(candidate)) return (cachedPsPath = candidate);
     }
   }
 
+  // 3. powershell (Windows PowerShell 5.1, Windows only)
+  if (isWin) {
+    const ps = findInPath('powershell', true);
+    if (ps) return (cachedPsPath = ps);
+
+    // 4. Windows 系统默认路径
+    const sysPath = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe';
+    if (existsSync(sysPath)) return (cachedPsPath = sysPath);
+  }
+
+  // 5. 兜底：进程内 PATH 扫描没命中时再试 where/which（覆盖 PATH 之外的位置）
+  const whereCmd = isWin ? 'where' : 'which';
+  for (const name of isWin ? ['pwsh', 'powershell'] : ['pwsh']) {
+    try {
+      const result = execSync(`${whereCmd} ${name}`, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+      const p = result.split('\n').map(l => l.trim()).filter(Boolean)[0];
+      if (p && existsSync(p)) return (cachedPsPath = p);
+    } catch { /* not installed */ }
+  }
+
   cachedPsPath = null;
+  return null;
+}
+
+/**
+ * 按 PATH 顺序查找可执行文件（存在性检查，不 spawn 子进程）。
+ * 与 `where`/`which` 同名查找同序；Windows 上追加常见可执行扩展名。
+ */
+function findInPath(name: string, isWin: boolean): string | null {
+  const pathEnv = process.env.PATH || '';
+  const exts = isWin ? ['.exe', '.cmd', '.bat'] : [''];
+  for (const entry of pathEnv.split(isWin ? ';' : ':')) {
+    const dir = entry.trim().replace(/^"|"$/g, '');
+    if (!dir) continue;
+    for (const ext of exts) {
+      const candidate = join(dir, `${name}${ext}`);
+      if (existsSync(candidate)) return candidate;
+    }
+  }
   return null;
 }
 

@@ -402,6 +402,14 @@ export interface Message {
    */
   usage?: MessageUsage;
   /**
+   * 生成此消息那次 LLM 请求的计时（仅 assistant 消息有值，可选）。
+   *
+   * 适配器记录三个时刻：请求发出、首个有效流式片段到达、流结束；非流式
+   * 响应没有首片段时刻。随会话快照持久化，展示端据此推导首字延迟与
+   * 生成速度。字段含义见 LLMRequestTiming。
+   */
+  timing?: LLMRequestTiming;
+  /**
    * 执行终态元数据（仅 assistant 消息有值）。
    *
    * 框架在写入错误/截断等执行结果消息时盖戳。展示端（Web UI / 查看器）
@@ -430,6 +438,46 @@ export interface MessageUsage {
   inputTokens: number;
   /** LLM 生成的输出 token */
   outputTokens: number;
+  /** 输出 token 中的推理 token（速度口径需要：不流思考文本时须从分子扣除） */
+  reasoningTokens?: number;
+}
+
+/**
+ * 单次 LLM 请求的计时（毫秒时间戳，Date.now() 口径）。
+ *
+ * 只记原始时刻，不记推导值：首字延迟、解码时长、速度由消费方按统一口径
+ * 推导（core 的 readRequestTiming 是权威实现）。
+ */
+export interface LLMRequestTiming {
+  /** 请求发出时刻（适配器发起 HTTP 请求之前） */
+  requestStartedAt: number;
+  /**
+   * 首个有效流式片段到达时刻（思考文本 / 正文 / 工具参数增量均可）。
+   * 非流式响应缺省；此时首字延迟退化为整个请求时长。
+   */
+  firstTokenAt?: number;
+  /** 首个有效片段的类型：决定速度口径（流思考的模型分子含思考 token） */
+  firstTokenKind?: LLMPhase;
+  /** 流结束 / 响应解析完成时刻 */
+  completedAt: number;
+  /**
+   * 流式片段的分段数（相邻有效片段到达间隔达到阈值视为新的一段；适配器记录）。
+   *
+   * 上游按缓冲区批量刷出时，第一段的 token 在到达前就已生成完、生成时刻不可
+   * 观测；第一段整段丢弃后，后续段的 token 与「上一段结束 → 本段到达」的间隔
+   * 对应（core readRequestTiming 是速度口径的权威实现）。
+   */
+  streamSegments?: number;
+  /** 第一段结束时刻（出现第二段时记录：第一段最后一个有效片段的到达时刻） */
+  firstSegmentEndAt?: number;
+  /** 第一段送出的生成字符数（正文 + 思考 + 工具参数） */
+  firstSegmentChars?: number;
+  /** 全部有效片段送出的生成字符总数 */
+  streamChars?: number;
+  /** 适配器内部的网络 / 限流重试次数（0 或缺省 = 一次成功） */
+  adapterRetries?: number;
+  /** ReAct step 内因空响应发起的额外请求次数（由 react-loop 盖戳） */
+  emptyRetries?: number;
 }
 
 export interface ThinkingBlock {
@@ -452,6 +500,8 @@ export interface LLMResponse {
   thinkingBlocks?: ThinkingBlock[];
   /** 用量统计（可选） */
   usage?: UsageInfo;
+  /** 请求计时（可选；适配器记录） */
+  timing?: LLMRequestTiming;
   /** 停止原因，由 LLM API 返回（如 end_turn, tool_use, stop 等） */
   stopReason?: string | null;
   /** 可选的消息来源元信息，由 Context 注入器绑定。 */

@@ -1,7 +1,7 @@
 import type { AgentConfigFile, ModelConfig, CustomHeaderEntry, ThinkingEffort } from '@agentdevjs/core';
 import { resolveCustomHeaders } from './custom-headers.js';
 import type { LLMClient, LLMResponse, LLMChatOptions, Message, ThinkingBlock, Tool, ToolCall, UsageInfo } from '@agentdevjs/core';
-import type { LLMPhase } from '@agentdevjs/core';
+import type { LLMPhase, LLMRequestTiming } from '@agentdevjs/core';
 import { getRetryDelay, parseRetryAfter, shouldRetry, resolveModelCallPolicy, withIdleDeadline, throwIfAborted, type IdleDeadlineHandle } from '@agentdevjs/core';
 import { classifyAndWrapError } from '@agentdevjs/core';
 import { initHttpClient } from './http-client.js';
@@ -10,6 +10,7 @@ import { sanitizeToolSchema } from './schema-sanitizer.js';
 import { emitRetryObservability } from './retry-observability.js';
 import { wrapReminder } from './reminder.js';
 import { resolveAnthropicMessagesUrl } from './api-url.js';
+import { createStreamSegmentTracker } from './stream-segments.js';
 
 // 确保 HTTP 客户端基础设施（DNS 缓存、代理、连接池）在首次 fetch 前初始化
 let httpClientInitPromise: Promise<void> | null = null;
@@ -191,6 +192,8 @@ export class AnthropicLLM implements LLMClient {
         // Clamp budget to leave room for output (budget_tokens must be < max_tokens)
         const effectiveBudget = useEnabled ? Math.min(budget!, effectiveMaxTokens - 1) : undefined;
 
+        // 请求计时：发出时刻在发起请求之前记，重试按每次请求各自计时
+        const requestStartedAt = Date.now();
         response = await fetch(resolveAnthropicMessagesUrl(this.baseUrl), {
           method: 'POST',
           headers: {
@@ -232,7 +235,11 @@ export class AnthropicLLM implements LLMClient {
             (err as any).status = payload.code;
             throw err;
           }
-          return parseAnthropicJsonResponse(payload);
+          return withTiming(parseAnthropicJsonResponse(payload), {
+            requestStartedAt,
+            completedAt: Date.now(),
+            ...(attempt > 1 ? { adapterRetries: attempt - 1 } : {}),
+          });
         }
 
         const contentType = response.headers.get('content-type') || '';
@@ -250,7 +257,7 @@ export class AnthropicLLM implements LLMClient {
           throw new Error('Anthropic API returned an empty response body');
         }
 
-        return await readAnthropicStream(response.body, deadline);
+        return await readAnthropicStream(response.body, deadline, requestStartedAt, attempt - 1);
       } catch (error) {
         // Fetch may replace the abort reason; the request signal owns its origin.
         if (signal?.aborted) {
@@ -293,6 +300,11 @@ function isCompatErrorPayload(payload: AnthropicCompatErrorPayload): boolean {
   if (payload.success === false) return true;
   if (typeof payload.code === 'number' && payload.code !== 0) return true;
   return false;
+}
+
+/** 把请求计时盖到响应上（字段形状由核心 LLMRequestTiming 约定） */
+function withTiming(response: LLMResponse, timing: LLMRequestTiming): LLMResponse {
+  return { ...response, timing };
 }
 
 export function compileContextForAnthropic(messages: Message[], tools: Tool[], visionEnabled: boolean = false): CompiledAnthropicRequest {
@@ -616,7 +628,12 @@ function parseAnthropicJsonResponse(data: Record<string, any>): LLMResponse {
   };
 }
 
-async function readAnthropicStream(body: ReadableStream<Uint8Array>, deadline: IdleDeadlineHandle): Promise<LLMResponse> {
+async function readAnthropicStream(
+  body: ReadableStream<Uint8Array>,
+  deadline: IdleDeadlineHandle,
+  requestStartedAt: number,
+  adapterRetries: number,
+): Promise<LLMResponse> {
   const reader = body.getReader();
   const signal = deadline.signal;
   const decoder = new TextDecoder();
@@ -627,6 +644,11 @@ async function readAnthropicStream(body: ReadableStream<Uint8Array>, deadline: I
   let charCount = 0;
   let currentPhase: LLMPhase = 'content';
   const pendingToolUses = new Map<number, PendingToolUse>();
+  // 首个有效片段的到达时刻与类型（首字延迟 / 速度口径的依据）
+  let firstTokenAt: number | undefined;
+  let firstTokenKind: LLMPhase | undefined;
+  // 流式分段追踪（速度口径要丢弃含歧义的第一段）
+  const segmentTracker = createStreamSegmentTracker();
 
   // 收集 usage 数据
   let usageInfo: UsageInfo | null = null;
@@ -700,19 +722,15 @@ async function readAnthropicStream(body: ReadableStream<Uint8Array>, deadline: I
         const event = parseSSEEvent(rawEvent);
         if (event) {
           applyEvent(event);
-          const hasMeaningfulProgress = event.type === 'content_block_delta'
-            ? Boolean(
-              event.delta?.text
-              || event.delta?.thinking
-              || event.delta?.partial_json
-              || (event.delta as { signature?: string } | undefined)?.signature,
-            )
-            : event.type === 'content_block_start'
-              ? event.content_block?.type === 'tool_use'
-                && Boolean(event.content_block.id || event.content_block.name)
-              : false;
+          const hasMeaningfulProgress = isMeaningfulAnthropicProgress(event);
           if (hasMeaningfulProgress) {
             deadline.touchData();
+            const at = Date.now();
+            segmentTracker.add(at, anthropicProgressChars(event));
+            if (firstTokenAt === undefined) {
+              firstTokenAt = at;
+              firstTokenKind = anthropicProgressKind(event);
+            }
           }
           const toolNames = Array.from(pendingToolUses.values()).map(t => t.name).filter(Boolean);
           await emitAnthropicProgress(
@@ -742,6 +760,14 @@ async function readAnthropicStream(body: ReadableStream<Uint8Array>, deadline: I
     const event = parseSSEEvent(buffer);
     if (event) {
       applyEvent(event);
+      if (isMeaningfulAnthropicProgress(event)) {
+        const at = Date.now();
+        segmentTracker.add(at, anthropicProgressChars(event));
+        if (firstTokenAt === undefined) {
+          firstTokenAt = at;
+          firstTokenKind = anthropicProgressKind(event);
+        }
+      }
       const toolNames = Array.from(pendingToolUses.values()).map(t => t.name).filter(Boolean);
       await emitAnthropicProgress(
         phaseCharCount(currentPhase),
@@ -762,14 +788,63 @@ async function readAnthropicStream(body: ReadableStream<Uint8Array>, deadline: I
   const toolCalls = finalizeToolCalls(pendingToolUses);
   const thinkingBlocks = finalizeThinkingBlocks(pendingThinkingBlocks);
   await emitAnthropicComplete(charCount);
+  const timing: LLMRequestTiming = {
+    requestStartedAt,
+    completedAt: Date.now(),
+    ...(firstTokenAt !== undefined ? { firstTokenAt, firstTokenKind } : {}),
+    ...segmentTracker.summary(),
+    ...(adapterRetries > 0 ? { adapterRetries } : {}),
+  };
   return {
     content,
     ...(toolCalls.length > 0 ? { toolCalls } : {}),
     ...(reasoning ? { reasoning } : {}),
     ...(thinkingBlocks.length > 0 ? { thinkingBlocks } : {}),
     ...(usageInfo ? { usage: usageInfo } : {}),
+    timing,
     stopReason,
   };
+}
+
+/**
+ * 事件是否携带实际模型进展（与 deadline 续命、首片段判定同一判据）。
+ */
+function isMeaningfulAnthropicProgress(event: AnthropicStreamEvent): boolean {
+  return event.type === 'content_block_delta'
+    ? Boolean(
+      event.delta?.text
+      || event.delta?.thinking
+      || event.delta?.partial_json
+      || (event.delta as { signature?: string } | undefined)?.signature,
+    )
+    : event.type === 'content_block_start'
+      ? event.content_block?.type === 'tool_use'
+        && Boolean(event.content_block.id || event.content_block.name)
+      : false;
+}
+
+/**
+ * 有效进展事件对应的片段类型（只在 isMeaningfulAnthropicProgress 为真的事件上调用）。
+ * signature 增量跟在 thinking 块之后，按思考计。
+ */
+function anthropicProgressKind(event: AnthropicStreamEvent): LLMPhase {
+  if (event.type === 'content_block_start' && event.content_block?.type === 'tool_use') return 'tool_calling';
+  const delta = event.delta as { thinking?: string; partial_json?: string; text?: string; signature?: string } | undefined;
+  if (delta?.thinking || delta?.signature) return 'thinking';
+  if (delta?.partial_json) return 'tool_calling';
+  return 'content';
+}
+
+/**
+ * 有效进展事件送出的生成字符数（正文 + 思考 + 工具参数），用于分段占比估算。
+ * signature 不是生成内容，不计入。
+ */
+function anthropicProgressChars(event: AnthropicStreamEvent): number {
+  if (event.type !== 'content_block_delta') return 0;
+  const delta = event.delta as { text?: string; thinking?: string; partial_json?: string } | undefined;
+  return (delta?.text?.length ?? 0)
+    + (delta?.thinking?.length ?? 0)
+    + (delta?.partial_json?.length ?? 0);
 }
 
 function parseSSEEvent(rawEvent: string): AnthropicStreamEvent | null {

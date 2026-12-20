@@ -10,7 +10,7 @@
  * - ReAct 循环移至 agent/react-loop.ts
  */
 
-import type { AgentConfig, Message, HookInspectorSnapshot, UsageInfo, ModelUsageKey, AgentOverviewSnapshot, ImageInput, LLMMeta, ModelPresetResolver, CallTurnOptions, TurnKind, InputReceiptIdentity } from './types.js';
+import type { AgentConfig, Message, HookInspectorSnapshot, UsageInfo, ModelUsageKey, AgentOverviewSnapshot, ImageInput, LLMMeta, ModelPresetResolver, CallTurnOptions, TurnKind, InputReceiptIdentity, LLMRequestTiming } from './types.js';
 import { getPackageInfoFromSource, type AgentFeature, type FeatureInitContext, type ContextInjector, type RestoreOrigin } from './feature.js';
 import type { TemplateSource, PlaceholderContext } from '../template/types.js';
 import { ToolRegistry } from './tool.js';
@@ -2018,9 +2018,10 @@ class AgentBase {
    * @param step Step 序号
    * @param usage 用量数据
    * @param model 该次请求的模型归因（缺省不计入分段）
+   * @param timing 该次请求的计时（缺省不计入计时聚合）
    */
-  recordUsage(callIndex: number, step: number, usage: UsageInfo, model?: ModelUsageKey): void {
-    this.usageStats.record(callIndex, step, usage, model);
+  recordUsage(callIndex: number, step: number, usage: UsageInfo, model?: ModelUsageKey, timing?: LLMRequestTiming): void {
+    this.usageStats.record(callIndex, step, usage, model, timing);
     this.pushOverviewSnapshot();
   }
 
@@ -3152,7 +3153,7 @@ class AgentBase {
         debugPusher,
         features: this.features,
         hooksRegistry: this.hooksRegistry,
-        recordUsage: (callIndex: number, step: number, usage: UsageInfo, model?: ModelUsageKey) => this.recordUsage(callIndex, step, usage, model),
+        recordUsage: (callIndex: number, step: number, usage: UsageInfo, model?: ModelUsageKey, timing?: LLMRequestTiming) => this.recordUsage(callIndex, step, usage, model, timing),
         endCallUsage: (callIndex: number) => this.endCallUsage(callIndex),
         dispatchTurnActivations: (refs: string[], context: Context) => this.dispatchTurnActivations(refs, context),
         dispatchTurnMetadata: (metadata: Record<string, unknown>, context: Context) => this.dispatchTurnMetadata(metadata, context),

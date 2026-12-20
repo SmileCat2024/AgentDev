@@ -11,7 +11,7 @@
 import type { Context } from '../context.js';
 import type { ToolExecResult } from '../context.js';
 import type { ToolRegistry } from '../tool.js';
-import type { ToolCall, LLMResponse, Message, UsageInfo, ImageInput, LLMMeta, TurnKind, Tool, InputReceiptIdentity, WorkThreadCommandIdentity } from '../types.js';
+import type { ToolCall, LLMResponse, Message, UsageInfo, ImageInput, LLMMeta, TurnKind, Tool, InputReceiptIdentity, WorkThreadCommandIdentity, LLMRequestTiming } from '../types.js';
 import type { HookResult, StepFinishDecisionContext, PendingWakeup, ExecutionError } from '../lifecycle.js';
 import type { CallFinishReason, CallOutcome } from '../lifecycle.js';
 import type { ReActResult, DebugPusher } from './types.js';
@@ -56,7 +56,7 @@ export class ReActLoopRunner {
       debugPusher?: DebugPusher;
       features?: Map<string, AgentFeature>;
       hooksRegistry: HooksRegistry;
-      recordUsage(callIndex: number, step: number, usage: UsageInfo, model?: ModelUsageKey): void;
+      recordUsage(callIndex: number, step: number, usage: UsageInfo, model?: ModelUsageKey, timing?: LLMRequestTiming): void;
       endCallUsage(callIndex: number): void;
       dispatchTurnActivations(refs: string[], context: Context): Promise<void>;
       dispatchTurnMetadata(metadata: Record<string, unknown>, context: Context): Promise<void>;
@@ -252,12 +252,12 @@ export class ReActLoopRunner {
             });
             providerStopReason = response.stopReason;
 
-            // 收集用量数据
+            // 收集用量数据（计时按每次请求记：空响应重试会多次发请求，按 step 记会把首字算大）
             if (response.usage) {
               this.agent.recordUsage(callIndex, step, response.usage, {
                 ...(modelAtRequest.modelName ? { modelName: modelAtRequest.modelName } : {}),
                 ...(modelAtRequest.presetName ? { presetName: modelAtRequest.presetName } : {}),
-              });
+              }, response.timing);
             }
 
             // A truncated response cannot authorize tools: even valid-looking
@@ -272,6 +272,7 @@ export class ReActLoopRunner {
                 context.addAssistantMessage({
                   content: message,
                   usage: response.usage,
+                  ...(response.timing ? { timing: withEmptyRetries(response.timing, emptyAttempt) } : {}),
                   execution: { status: 'failed', reason: 'error', error: truncationError },
                 }, callIndex);
                 this.pushToDebug(context.getAll(), false, context.getTimestamps());
@@ -346,8 +347,11 @@ export class ReActLoopRunner {
                 ...(providerStopReason !== undefined ? { model: { providerStopReason } } : {}),
               };
             } else {
-              // 正常响应（有 content 或有 toolCalls），添加到 context
-
+              // 正常响应（有 content 或有 toolCalls），添加到 context。
+              // 消息上的计时取成功那次请求，并盖戳 step 内的空响应重试次数。
+              if (response.timing) {
+                response = { ...response, timing: withEmptyRetries(response.timing, emptyAttempt) };
+              }
               context.addAssistantMessage(response, callIndex);
               this.pushToDebug(context.getAll(), false, context.getTimestamps());
             }
@@ -1086,4 +1090,11 @@ export class ReActLoopRunner {
       this.agent.debugPusher.pushMessages(this.agent.agentId, messages, { forceFull }, timestamps);
     }
   }
+}
+
+/**
+ * 把 step 内的空响应重试次数盖到请求计时的副本上（只在有重试时写字段）。
+ */
+function withEmptyRetries(timing: LLMRequestTiming, emptyRetries: number): LLMRequestTiming {
+  return emptyRetries > 0 ? { ...timing, emptyRetries } : { ...timing };
 }

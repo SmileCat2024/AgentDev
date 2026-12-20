@@ -9,7 +9,7 @@ import type { EnrichedMessage, Message, MessageRole, ToolCall } from './types.js
  * 历史消息的可重放形态：沿用消息载荷，不包含原会话的用量或输入回执。
  * 旧交接包允许字符串形式的工具参数；重放不改写历史参数。
  */
-export type ReplayableMessage = Omit<Message, 'turn' | 'toolCalls' | 'inputReceipt' | 'usage'> & {
+export type ReplayableMessage = Omit<Message, 'turn' | 'toolCalls' | 'inputReceipt' | 'usage' | 'timing'> & {
   turn?: number | null;
   toolCalls?: Array<Omit<ToolCall, 'arguments'> & { arguments: ToolCall['arguments'] | string }>;
   /** 原始发生时刻；仅写入新 Context 的 enriched 投影。 */
@@ -21,7 +21,7 @@ export function toReplayableMessage(
   message: ReplayableMessage & Partial<Omit<EnrichedMessage, keyof ReplayableMessage>>,
 ): ReplayableMessage {
   const {
-    inputReceipt: _receipt, usage: _usage,
+    inputReceipt: _receipt, usage: _usage, timing: _timing,
     id: _id, sequence: _sequence, agentId: _agentId, tags: _tags, parsed: _parsed,
     ...payload
   } = message;

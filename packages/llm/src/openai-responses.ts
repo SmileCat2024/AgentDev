@@ -17,6 +17,7 @@ import { classifyAndWrapError } from '@agentdevjs/core';
 import { initHttpClient } from './http-client.js';
 import { emitRetryObservability } from './retry-observability.js';
 import { normalizeApiBaseUrl } from './api-url.js';
+import { createStreamSegmentTracker } from './stream-segments.js';
 
 async function emitOpenAIResponsesComplete(charCount: number): Promise<void> {
   try {
@@ -210,9 +211,11 @@ export class OpenAIResponsesLLM implements LLMClient {
         deadline.touch();
 
         if (preferNonStreaming) {
-          return await this.createResponsesCompletion(compiled, options);
+          return await this.createResponsesCompletion(compiled, options, Date.now(), attempt - 1);
         }
 
+        // 请求计时：发出时刻在发起请求之前记，重试按每次请求各自计时
+        const requestStartedAt = Date.now();
         const stream = this.client.responses.stream(
           {
             ...compiled,
@@ -228,6 +231,11 @@ export class OpenAIResponsesLLM implements LLMClient {
         let usageInfo: UsageInfo | null = null;
         let completedSnapshot: ResponsesSnapshot | null = null;
         let completedText = '';
+        // 首个有效片段的到达时刻与类型（首字延迟 / 速度口径的依据）
+        let firstTokenAt: number | undefined;
+        let firstTokenKind: LLMPhase | undefined;
+        // 流式分段追踪（速度口径要丢弃含歧义的第一段）
+        const segmentTracker = createStreamSegmentTracker();
 
         const functionCalls = new Map<string, AccumulatedFunctionCall>();
         const reasoningItems = new Map<string, AccumulatedReasoning>();
@@ -250,8 +258,23 @@ export class OpenAIResponsesLLM implements LLMClient {
                       || event.type === 'response.reasoning_summary_text.done'
                       ? Boolean(event.text)
                       : false;
+          // 本事件送出的生成字符数（仅增量事件计数，done / item 事件是整段快照，不重复计）
+          let progressChars = 0;
+          if (event.type === 'response.output_text.delta') {
+            progressChars = extractTextDelta(event.delta).length;
+          } else if (event.type === 'response.function_call_arguments.delta') {
+            progressChars = typeof event.delta === 'string' ? event.delta.length : 0;
+          } else if (event.type === 'response.reasoning_summary.delta' || event.type === 'response.reasoning_summary_text.delta') {
+            progressChars = extractTextDelta(event.delta).length;
+          }
           if (hasMeaningfulProgress) {
             deadline.touchData();
+            const at = Date.now();
+            segmentTracker.add(at, progressChars);
+            if (firstTokenAt === undefined) {
+              firstTokenAt = at;
+              firstTokenKind = responsesProgressKind(event);
+            }
           }
           sawAnyStreamEvent = true;
           throwIfAborted(signal);
@@ -423,6 +446,13 @@ export class OpenAIResponsesLLM implements LLMClient {
           ...(finalReasoning ? { reasoning: finalReasoning } : {}),
           ...(parsedThinkingBlocks.length > 0 ? { thinkingBlocks: parsedThinkingBlocks } : {}),
           ...(usageInfo ? { usage: usageInfo } : {}),
+          timing: {
+            requestStartedAt,
+            completedAt: Date.now(),
+            ...(firstTokenAt !== undefined ? { firstTokenAt, firstTokenKind } : {}),
+            ...segmentTracker.summary(),
+            ...(attempt > 1 ? { adapterRetries: attempt - 1 } : {}),
+          },
           stopReason: finalStopReason,
         };
       } catch (error) {
@@ -441,7 +471,7 @@ export class OpenAIResponsesLLM implements LLMClient {
         if (isEmptyResponsesStreamError(error) && !sawAnyStreamEvent) {
           preferNonStreaming = true;
           try {
-            return await this.createResponsesCompletion(compiled, options);
+            return await this.createResponsesCompletion(compiled, options, Date.now(), attempt - 1);
           } catch (fallbackError) {
             if (fallbackError instanceof DOMException && fallbackError.name === 'AbortError') {
               throw fallbackError;
@@ -494,6 +524,8 @@ export class OpenAIResponsesLLM implements LLMClient {
   private async createResponsesCompletion(
     compiled: ResponsesRequest,
     options?: { signal?: AbortSignal },
+    requestStartedAt: number = Date.now(),
+    adapterRetries: number = 0,
   ): Promise<LLMResponse> {
     const response = await this.client.responses.create(compiled as any, { signal: options?.signal } as any);
     const parsedSnapshot = parseOpenAIResponsesSnapshot(response as ResponsesSnapshot);
@@ -504,9 +536,26 @@ export class OpenAIResponsesLLM implements LLMClient {
       ...(parsedSnapshot.reasoning ? { reasoning: parsedSnapshot.reasoning } : {}),
       ...(parsedSnapshot.thinkingBlocks.length > 0 ? { thinkingBlocks: parsedSnapshot.thinkingBlocks } : {}),
       ...(parsedSnapshot.usage ? { usage: parsedSnapshot.usage } : {}),
+      // 非流式没有首片段时刻：首字延迟退化为整个请求时长
+      timing: {
+        requestStartedAt,
+        completedAt: Date.now(),
+        ...(adapterRetries > 0 ? { adapterRetries } : {}),
+      },
       stopReason: parsedSnapshot.stopReason,
     };
   }
+}
+
+/**
+ * Responses 流事件对应的进展类型（只在 hasMeaningfulProgress 为真的事件上调用）。
+ */
+function responsesProgressKind(event: { type?: string; item?: { type?: string } }): LLMPhase {
+  const type = String(event?.type || '');
+  if (type.startsWith('response.reasoning_summary')) return 'thinking';
+  if (type === 'response.function_call_arguments.delta' || type === 'response.function_call_arguments.done') return 'tool_calling';
+  if ((type === 'response.output_item.added' || type === 'response.output_item.done') && event.item?.type === 'function_call') return 'tool_calling';
+  return 'content';
 }
 
 export interface CompileOpenAIResponsesOptions {

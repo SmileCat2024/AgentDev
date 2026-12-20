@@ -17,6 +17,7 @@ import { initHttpClient } from './http-client.js';
 import { emitRetryObservability } from './retry-observability.js';
 import { wrapReminder } from './reminder.js';
 import { normalizeApiBaseUrl } from './api-url.js';
+import { createStreamSegmentTracker } from './stream-segments.js';
 
 async function emitOpenAIComplete(charCount: number): Promise<void> {
   try {
@@ -295,6 +296,8 @@ export class OpenAILLM implements LLMClient {
         // 新 attempt 开始视为活动：重试退避不占用空闲预算
         deadline.touch();
 
+        // 请求计时：发出时刻在发起 HTTP 请求之前记，重试按每次请求各自计时
+        const requestStartedAt = Date.now();
         const stream = await this.client.chat.completions.create(requestBody, {
           signal,
         });
@@ -307,6 +310,11 @@ export class OpenAILLM implements LLMClient {
         let content = '';
         let reasoning = '';
         let currentPhase: LLMPhase = 'content';
+        // 首个有效片段的到达时刻与类型（首字延迟 / 速度口径的依据）
+        let firstTokenAt: number | undefined;
+        let firstTokenKind: LLMPhase | undefined;
+        // 流式分段追踪（速度口径要丢弃含歧义的第一段）
+        const segmentTracker = createStreamSegmentTracker();
 
         // 累积 tool_calls
         interface AccumulatedToolCall {
@@ -342,6 +350,16 @@ export class OpenAILLM implements LLMClient {
             || choiceDelta?.content
             || hasToolCallProgress,
           );
+          // 本 chunk 送出的生成字符数（正文 + 思考 + 工具名与参数），用于分段占比估算
+          const toolCallDeltaChars = choiceDelta?.tool_calls?.reduce(
+            (total, toolCall) => total
+              + (toolCall.function?.name?.length ?? 0)
+              + (toolCall.function?.arguments?.length ?? 0),
+            0,
+          ) ?? 0;
+          const progressChars = (progressReasoningDelta?.length ?? 0)
+            + (choiceDelta?.content?.length ?? 0)
+            + toolCallDeltaChars;
           if (hasMeaningfulProgress) {
             // 首个有效进展把首段预算切换为后续 chunk 间隔预算。
             deadline.touchData();
@@ -419,6 +437,18 @@ export class OpenAILLM implements LLMClient {
             }
           }
 
+          // 首个有效片段（与 deadline.touchData() 同一判据）。类型按该 chunk 内最先
+          // 到达的增量判定，不用 currentPhase：过渡 chunk 同包带思考尾巴与正文开头时
+          // currentPhase 已被正文覆盖。
+          if (hasMeaningfulProgress) {
+            const at = Date.now();
+            segmentTracker.add(at, progressChars);
+            if (firstTokenAt === undefined) {
+              firstTokenAt = at;
+              firstTokenKind = progressReasoningDelta ? 'thinking' : (choiceDelta?.content ? 'content' : 'tool_calling');
+            }
+          }
+
           try {
             const { emitNotification, createLLMCharCount } = await import('@agentdevjs/core');
             // 各 phase 独立计数：正文阶段不应延续思考阶段的累计值
@@ -479,6 +509,13 @@ export class OpenAILLM implements LLMClient {
           toolCalls,
           reasoning,
           ...(usageInfo ? { usage: usageInfo } : {}),
+          timing: {
+            requestStartedAt,
+            completedAt: Date.now(),
+            ...(firstTokenAt !== undefined ? { firstTokenAt, firstTokenKind } : {}),
+            ...segmentTracker.summary(),
+            ...(attempt > 1 ? { adapterRetries: attempt - 1 } : {}),
+          },
           stopReason: finishReason,
         };
       } catch (error) {

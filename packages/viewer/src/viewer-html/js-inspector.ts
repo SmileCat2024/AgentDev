@@ -78,6 +78,9 @@ export const VIEWER_JS_INSPECTOR = `    function shortenSourcePath(value) {
           })) : [],
           totalRequests: typeof snapshot.usageStats?.totalRequests === 'number' ? snapshot.usageStats.totalRequests : 0,
           totalCacheHitRequests: typeof snapshot.usageStats?.totalCacheHitRequests === 'number' ? snapshot.usageStats.totalCacheHitRequests : 0,
+          // 请求计时（首字 / 速度）：与 Claw 前端 overview-data.js 的归一化保持同一字段集
+          timing: snapshot.usageStats?.timing && typeof snapshot.usageStats.timing === 'object' ? snapshot.usageStats.timing : null,
+          lastRequestTiming: snapshot.usageStats?.lastRequestTiming && typeof snapshot.usageStats.lastRequestTiming.requestStartedAt === 'number' ? snapshot.usageStats.lastRequestTiming : null,
         },
       };
     }

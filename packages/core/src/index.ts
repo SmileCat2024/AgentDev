@@ -77,7 +77,8 @@ export type { EncodeContextStats, RollbackConversionAnchor } from './core/sessio
 export type { AgentRuntimeStateSnapshot, RuntimeStage, ExecutionStatusSnapshot, PushExecutionStatusMsg, RegisterAgentMsg } from './core/types.js';
 
 // 用量统计（AgentRuntimeSnapshot.usageStats / Agent.getUsage() 的公共类型面）
-export type { UsageInfo, UsageStatsSnapshot, CallUsageSummary } from './core/usage.js';
+export type { UsageInfo, UsageStatsSnapshot, CallUsageSummary, UsageTimingAggregate } from './core/usage.js';
+export { readRequestTiming, type RequestTimingReading, type RequestTimingSpeed } from './core/usage.js';
 export type { UsageStats } from './core/usage.js'; // type-only，不扩大运行时面
 
 // Feature 系统
@@ -184,6 +185,7 @@ export type {
   JsonValue,
   MessageRole,
   MessageUsage,
+  LLMRequestTiming,
   Tool,
   ToolCall,
   ToolExecutionContext,

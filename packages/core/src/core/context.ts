@@ -468,8 +468,14 @@ export class Context {
 
     // 从 LLM 响应中提取用量信息，盖戳到 assistant 消息上
     const usage = response.usage
-      ? { inputTokens: response.usage.inputTokens, outputTokens: response.usage.outputTokens }
+      ? {
+        inputTokens: response.usage.inputTokens,
+        outputTokens: response.usage.outputTokens,
+        ...(response.usage.reasoningTokens ? { reasoningTokens: response.usage.reasoningTokens } : {}),
+      }
       : undefined;
+    // 请求计时原样盖戳（适配器记录的三个时刻 + react-loop 盖的重试次数）
+    const timing = response.timing ? { ...response.timing } : undefined;
     // 框架盖戳的执行终态元数据（错误/截断消息）原样透传到消息上
     const { execution } = response;
 
@@ -482,6 +488,7 @@ export class Context {
         reasoning: response.reasoning,
         thinkingBlocks: response.thinkingBlocks,
         usage,
+        ...(timing ? { timing } : {}),
         ...(execution ? { execution } : {}),
         ...(typeof (response as any).source === 'string' ? { source: (response as any).source } : {}),
         ...((response as any).tag !== undefined ? { tag: (response as any).tag } : {}),
@@ -497,6 +504,7 @@ export class Context {
       reasoning: response.reasoning,
       thinkingBlocks: response.thinkingBlocks,
       usage,
+      ...(timing ? { timing } : {}),
       ...(execution ? { execution } : {}),
       ...((response as any).source ? { source: (response as any).source } : {}),
       ...((response as any).tag !== undefined ? { tag: (response as any).tag } : {}),

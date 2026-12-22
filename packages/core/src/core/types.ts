@@ -325,15 +325,21 @@ export type MessageRole = 'system' | 'user' | 'assistant' | 'tool' | string;
 /**
  * 图片输入（多模态支持）
  *
- * 支持两种数据来源：
+ * 支持三种数据来源：
  * - `path`：图片已落盘到本地文件，编译 LLM 请求时按需读取为 base64（推荐）
  * - `base64`：内联 base64 数据（向后兼容旧会话）
+ * - `url`：显式 HTTP(S) 图片 URL，框架原样交给厂商的原生 URL 图片字段
  *
- * 优先使用 `path`；`base64` 仅作为旧会话兼容或无法落盘时的回退。
- * - 视觉模式（vision: true）：从 path 或 base64 读取图片数据传给 LLM API
+ * 优先使用显式 `url`；没有 `url` 时沿用既有规则：`base64` 优先，其次读 `path`。
+ * - 视觉模式（vision: true）：从 url / path / base64 取得图片数据传给 LLM API
  * - 非视觉模式（vision: false）：source 用于生成文字占位符
+ *
+ * `url` 只表达显式来源：框架不探测、不上传、不判断 URL 属于哪家存储，
+ * 也不把 `source` 当作 URL 使用。
  */
 export interface ImageInput {
+  /** 显式 HTTP(S) 图片地址（仅 http/https 生效；其他形式忽略） */
+  url?: string;
   /** 本地文件绝对路径（推荐方式，避免 session 膨胀） */
   path?: string;
   /** Base64 编码的图片数据（不含 data URI 前缀），向后兼容 */

@@ -10,7 +10,7 @@ import type { AgentConfigFile, ModelConfig, CustomHeaderEntry, ThinkingEffort } 
 import { OPENAI_THINKING_EFFORTS } from '@agentdevjs/core';
 import type { LLMClient, LLMResponse, LLMPhase, Message, Tool, ToolCall, UsageInfo, ThinkingBlock } from '@agentdevjs/core';
 import { resolveCustomHeaders } from './custom-headers.js';
-import { resolveImageDataUri } from './image-resolver.js';
+import { resolveImageUrl } from './image-resolver.js';
 import { sanitizeToolSchema } from './schema-sanitizer.js';
 import { getRetryDelay, parseRetryAfter, shouldRetry, resolveModelCallPolicy, withIdleDeadline, throwIfAborted } from '@agentdevjs/core';
 import { classifyAndWrapError } from '@agentdevjs/core';
@@ -629,7 +629,7 @@ export function compileContextForOpenAIResponses(
             { type: 'input_text', text: textContent },
           ];
           for (const img of message.images) {
-            const url = resolveImageDataUri(img) || img.source;
+            const url = resolveImageUrl(img);
             if (url) {
               contentParts.push({ type: 'input_image', image_url: url, detail: 'auto' });
             }
@@ -675,7 +675,7 @@ export function compileContextForOpenAIResponses(
             { type: 'input_text', text: `[Tool image result for ${message.toolCallId}]` },
           ];
           for (const img of message.images) {
-            const url = resolveImageDataUri(img) || img.source;
+            const url = resolveImageUrl(img);
             if (url) {
               contentParts.push({ type: 'input_image', image_url: url, detail: 'auto' });
             }

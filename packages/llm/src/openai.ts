@@ -8,7 +8,7 @@ import type { LLMPhase } from '@agentdevjs/core';
 import type { CustomHeaderEntry, ThinkingEffort } from '@agentdevjs/core';
 import { OPENAI_THINKING_EFFORTS } from '@agentdevjs/core';
 import { resolveCustomHeaders } from './custom-headers.js';
-import { resolveImageDataUri } from './image-resolver.js';
+import { resolveImageUrl } from './image-resolver.js';
 import { sanitizeToolSchema } from './schema-sanitizer.js';
 import OpenAI from 'openai';
 import { getRetryDelay, parseRetryAfter, shouldRetry, resolveModelCallPolicy, withIdleDeadline, throwIfAborted } from '@agentdevjs/core';
@@ -95,7 +95,7 @@ export function compileChatMessages(
             { type: 'text', text: `[Tool image result for ${m.toolCallId}]` },
           ];
           for (const img of m.images) {
-            const url = resolveImageDataUri(img) || img.source;
+            const url = resolveImageUrl(img);
             if (url) {
               parts.push({ type: 'image_url', image_url: { url } });
             }
@@ -144,7 +144,7 @@ export function compileChatMessages(
           parts.push({ type: 'text', text: prefix.trimEnd() });
         }
         for (const img of m.images) {
-          const url = resolveImageDataUri(img) || img.source;
+          const url = resolveImageUrl(img);
           if (url) {
             parts.push({ type: 'image_url', image_url: { url } });
           }

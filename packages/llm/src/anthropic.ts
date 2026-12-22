@@ -1,11 +1,11 @@
 import type { AgentConfigFile, ModelConfig, CustomHeaderEntry, ThinkingEffort } from '@agentdevjs/core';
 import { resolveCustomHeaders } from './custom-headers.js';
-import type { LLMClient, LLMResponse, LLMChatOptions, Message, ThinkingBlock, Tool, ToolCall, UsageInfo } from '@agentdevjs/core';
+import type { ImageInput, LLMClient, LLMResponse, LLMChatOptions, Message, ThinkingBlock, Tool, ToolCall, UsageInfo } from '@agentdevjs/core';
 import type { LLMPhase, LLMRequestTiming } from '@agentdevjs/core';
 import { getRetryDelay, parseRetryAfter, shouldRetry, resolveModelCallPolicy, withIdleDeadline, throwIfAborted, type IdleDeadlineHandle } from '@agentdevjs/core';
 import { classifyAndWrapError } from '@agentdevjs/core';
 import { initHttpClient } from './http-client.js';
-import { resolveImageBase64 } from './image-resolver.js';
+import { resolveExplicitImageUrl, resolveImageBase64 } from './image-resolver.js';
 import { sanitizeToolSchema } from './schema-sanitizer.js';
 import { emitRetryObservability } from './retry-observability.js';
 import { wrapReminder } from './reminder.js';
@@ -50,11 +50,16 @@ type AnthropicToolUseBlock = {
 
 type AnthropicImageBlock = {
   type: 'image';
-  source: {
-    type: 'base64';
-    media_type: string;
-    data: string;
-  };
+  source:
+    | {
+        type: 'base64';
+        media_type: string;
+        data: string;
+      }
+    | {
+        type: 'url';
+        url: string;
+      };
 };
 
 type AnthropicContentBlock = AnthropicTextBlock | AnthropicThinkingBlock | AnthropicToolResultBlock | AnthropicToolUseBlock | AnthropicImageBlock;
@@ -379,17 +384,8 @@ export function compileContextForAnthropic(messages: Message[], tools: Tool[], v
         if (message.images && message.images.length > 0) {
           if (visionEnabled) {
             for (const img of message.images) {
-              const data = resolveImageBase64(img);
-              if (data) {
-                contentBlocks.push({
-                  type: 'image',
-                  source: {
-                    type: 'base64',
-                    media_type: img.mediaType || 'image/png',
-                    data,
-                  },
-                });
-              }
+              const block = imageInputToAnthropicBlock(img);
+              if (block) contentBlocks.push(block);
             }
           } else {
             // 非视觉模式：降级为文字占位符
@@ -475,6 +471,27 @@ function assistantMessageToAnthropicContent(message: Message): string | Anthropi
   return blocks;
 }
 
+/**
+ * 编译单张图片为 Anthropic image block：显式 HTTP(S) URL 原样透传为 url source，
+ * 否则从 path / base64 读成 base64 source。
+ */
+function imageInputToAnthropicBlock(img: ImageInput): AnthropicImageBlock | null {
+  const url = resolveExplicitImageUrl(img);
+  if (url) return { type: 'image', source: { type: 'url', url } };
+  const data = resolveImageBase64(img);
+  if (data) {
+    return {
+      type: 'image',
+      source: {
+        type: 'base64',
+        media_type: img.mediaType || 'image/png',
+        data,
+      },
+    };
+  }
+  return null;
+}
+
 function toolMessageToAnthropicBlock(message: Message, visionEnabled: boolean): AnthropicToolResultBlock {
   if (!message.toolCallId) {
     throw new Error('Anthropic compilation requires tool messages to include toolCallId');
@@ -500,17 +517,8 @@ function toolMessageToAnthropicBlock(message: Message, visionEnabled: boolean): 
       { type: 'text', text: parsed.content },
     ];
     for (const img of message.images) {
-      const data = resolveImageBase64(img);
-      if (data) {
-        contentParts.push({
-          type: 'image',
-          source: {
-            type: 'base64',
-            media_type: img.mediaType || 'image/png',
-            data,
-          },
-        });
-      }
+      const block = imageInputToAnthropicBlock(img);
+      if (block) contentParts.push(block);
     }
     return {
       type: 'tool_result',

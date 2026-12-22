@@ -18,6 +18,7 @@ import { initHttpClient } from './http-client.js';
 import { emitRetryObservability } from './retry-observability.js';
 import { normalizeApiBaseUrl } from './api-url.js';
 import { createStreamSegmentTracker } from './stream-segments.js';
+import { compressRequestBody, type RequestCompression } from './request-compression.js';
 
 async function emitOpenAIResponsesComplete(charCount: number): Promise<void> {
   try {
@@ -138,6 +139,7 @@ export class OpenAIResponsesLLM implements LLMClient {
     visionEnabled: boolean = false,
     responsesProfile: OpenAIResponsesProfile = 'standard',
     callPolicy?: { maxRetries?: number; timeoutMs?: number },
+    private readonly requestCompression?: RequestCompression,
   ) {
     const resolved = resolveModelCallPolicy(callPolicy);
     this.maxRetries = resolved.maxRetries;
@@ -152,7 +154,7 @@ export class OpenAIResponsesLLM implements LLMClient {
       // and therefore the proxy). Previously this was limited to presets with
       // custom headers or the codex profile, which made every other
       // OpenAI-protocol preset connect direct.
-      fetch: (input: any, init: any) => {
+      fetch: async (input: any, init: any) => {
         init = init || {};
         const headers = new Headers(init.headers);
         for (const [k, v] of Object.entries(resolveCustomHeaders(resolvedCustomHeaders))) {
@@ -169,6 +171,13 @@ export class OpenAIResponsesLLM implements LLMClient {
         // final fetch implementation calculate it after header
         // injection instead.
         headers.delete('content-length');
+        if (typeof init.body === 'string') {
+          const compressedBody = await compressRequestBody(init.body, requestCompression);
+          if (compressedBody) {
+            init.body = compressedBody;
+            headers.set('content-encoding', 'gzip');
+          }
+        }
         init.headers = headers;
         return globalThis.fetch(input, init);
       },
@@ -1015,6 +1024,7 @@ export function createOpenAIResponsesLLM(
       configOrApiKey.defaultModel.vision ?? false,
       configOrApiKey.defaultModel.responsesProfile ?? 'standard',
       { maxRetries: configOrApiKey.defaultModel.maxRetries, timeoutMs: configOrApiKey.defaultModel.timeoutMs },
+      configOrApiKey.defaultModel.requestCompression,
     );
   }
 
@@ -1031,6 +1041,7 @@ export function createOpenAIResponsesLLM(
       configOrApiKey.vision ?? false,
       configOrApiKey.responsesProfile ?? 'standard',
       { maxRetries: configOrApiKey.maxRetries, timeoutMs: configOrApiKey.timeoutMs },
+      configOrApiKey.requestCompression,
     );
   }
 

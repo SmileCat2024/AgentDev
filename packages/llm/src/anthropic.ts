@@ -11,6 +11,7 @@ import { emitRetryObservability } from './retry-observability.js';
 import { wrapReminder } from './reminder.js';
 import { resolveAnthropicMessagesUrl } from './api-url.js';
 import { createStreamSegmentTracker } from './stream-segments.js';
+import { compressRequestBody, type RequestCompression } from './request-compression.js';
 
 // 确保 HTTP 客户端基础设施（DNS 缓存、代理、连接池）在首次 fetch 前初始化
 let httpClientInitPromise: Promise<void> | null = null;
@@ -151,6 +152,7 @@ export class AnthropicLLM implements LLMClient {
     private readonly visionEnabled: boolean = false,
     callPolicy?: { maxRetries?: number; timeoutMs?: number },
     private readonly providerOptions?: Record<string, unknown>,
+    private readonly requestCompression?: RequestCompression,
   ) {
     const resolved = resolveModelCallPolicy(callPolicy);
     this.maxRetries = resolved.maxRetries;
@@ -192,30 +194,33 @@ export class AnthropicLLM implements LLMClient {
         // Clamp budget to leave room for output (budget_tokens must be < max_tokens)
         const effectiveBudget = useEnabled ? Math.min(budget!, effectiveMaxTokens - 1) : undefined;
 
+        const requestBody = JSON.stringify({
+          model: this._modelName,
+          max_tokens: effectiveMaxTokens,
+          ...(noStream ? {} : { stream: true }),
+          ...(useDisabled
+            ? { thinking: { type: 'disabled' } }
+            : useEnabled
+              ? { thinking: { type: 'enabled', budget_tokens: effectiveBudget } }
+              : {}),
+          ...(compiled.system ? { system: compiled.system } : {}),
+          messages: compiled.messages,
+          ...(compiled.tools && compiled.tools.length > 0 ? { tools: compiled.tools } : {}),
+          ...(this.providerOptions ?? {}),
+        });
+        const compressedBody = await compressRequestBody(requestBody, this.requestCompression);
         // 请求计时：发出时刻在发起请求之前记，重试按每次请求各自计时
         const requestStartedAt = Date.now();
         response = await fetch(resolveAnthropicMessagesUrl(this.baseUrl), {
           method: 'POST',
           headers: {
             'content-type': 'application/json',
+            ...(compressedBody ? { 'content-encoding': 'gzip' } : {}),
             'x-api-key': this.apiKey,
             'anthropic-version': '2023-06-01',
             ...resolveCustomHeaders(this.customHeaders),
           },
-          body: JSON.stringify({
-            model: this._modelName,
-            max_tokens: effectiveMaxTokens,
-            ...(noStream ? {} : { stream: true }),
-            ...(useDisabled
-              ? { thinking: { type: 'disabled' } }
-              : useEnabled
-                ? { thinking: { type: 'enabled', budget_tokens: effectiveBudget } }
-                : {}),
-            ...(compiled.system ? { system: compiled.system } : {}),
-            messages: compiled.messages,
-            ...(compiled.tools && compiled.tools.length > 0 ? { tools: compiled.tools } : {}),
-            ...(this.providerOptions ?? {}),
-          }),
+          body: (compressedBody ?? requestBody) as BodyInit,
           signal,
         });
         // 响应头已到达
@@ -1107,6 +1112,7 @@ export function createAnthropicLLM(
       configOrApiKey.defaultModel.vision ?? false,
       { maxRetries: configOrApiKey.defaultModel.maxRetries, timeoutMs: configOrApiKey.defaultModel.timeoutMs },
       configOrApiKey.defaultModel.providerOptions,
+      configOrApiKey.defaultModel.requestCompression,
     );
   }
 
@@ -1123,6 +1129,7 @@ export function createAnthropicLLM(
       configOrApiKey.vision ?? false,
       { maxRetries: configOrApiKey.maxRetries, timeoutMs: configOrApiKey.timeoutMs },
       configOrApiKey.providerOptions,
+      configOrApiKey.requestCompression,
     );
   }
 

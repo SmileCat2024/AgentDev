@@ -18,6 +18,7 @@ import { emitRetryObservability } from './retry-observability.js';
 import { wrapReminder } from './reminder.js';
 import { normalizeApiBaseUrl } from './api-url.js';
 import { createStreamSegmentTracker } from './stream-segments.js';
+import { compressRequestBody, type RequestCompression } from './request-compression.js';
 
 async function emitOpenAIComplete(charCount: number): Promise<void> {
   try {
@@ -212,6 +213,7 @@ export class OpenAILLM implements LLMClient {
     customHeaders?: CustomHeaderEntry[],
     visionEnabled: boolean = false,
     callPolicy?: { maxRetries?: number; timeoutMs?: number },
+    private readonly requestCompression?: RequestCompression,
   ) {
     const resolved = resolveModelCallPolicy(callPolicy);
     this.maxRetries = resolved.maxRetries;
@@ -227,7 +229,7 @@ export class OpenAILLM implements LLMClient {
       // globalThis.fetch is the only path that honors the host dispatcher
       // (proxy / timeouts / NO_PROXY). The wrapper also injects dynamic
       // request headers so uuid / random modes resolve per request.
-      fetch: (input: any, init: any) => {
+      fetch: async (input: any, init: any) => {
         init = init || {};
         const headers = new Headers(init.headers);
         for (const [k, v] of Object.entries(resolveCustomHeaders(customHeaders))) {
@@ -240,6 +242,13 @@ export class OpenAILLM implements LLMClient {
         // final fetch implementation calculate it after header
         // injection instead.
         headers.delete('content-length');
+        if (typeof init.body === 'string') {
+          const compressedBody = await compressRequestBody(init.body, requestCompression);
+          if (compressedBody) {
+            init.body = compressedBody;
+            headers.set('content-encoding', 'gzip');
+          }
+        }
         init.headers = headers;
         return globalThis.fetch(input, init);
       },
@@ -603,6 +612,7 @@ export function createOpenAILLM(
       configOrApiKey.defaultModel.customHeaders,
       configOrApiKey.defaultModel.vision ?? false,
       { maxRetries: configOrApiKey.defaultModel.maxRetries, timeoutMs: configOrApiKey.defaultModel.timeoutMs },
+      configOrApiKey.defaultModel.requestCompression,
     );
   }
   // 处理 ModelConfig
@@ -617,6 +627,7 @@ export function createOpenAILLM(
       configOrApiKey.customHeaders,
       configOrApiKey.vision ?? false,
       { maxRetries: configOrApiKey.maxRetries, timeoutMs: configOrApiKey.timeoutMs },
+      configOrApiKey.requestCompression,
     );
   }
   // 处理单独传参

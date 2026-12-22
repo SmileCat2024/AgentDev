@@ -85,6 +85,12 @@ export interface ModelConfig {
    * TRANSFORM_MODEL_TIMEOUT_MS（两段同值）。
    */
   timeoutMs?: number;
+  /**
+   * HTTP 传输层请求体压缩。'gzip' 时对 JSON 请求体做 gzip 并附
+   * Content-Encoding 头；缺省关闭。仅用于明确接受压缩请求体的链路（如经过
+   * 请求体上限较小的反向代理的 Claw 模型共享）。
+   */
+  requestCompression?: 'gzip';
   // 未来可扩展
   region?: string;
   projectId?: string;

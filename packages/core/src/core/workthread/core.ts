@@ -184,6 +184,8 @@ function isReissueDerivedFrom(
 //   draft，磁盘终态与「守卫前置」等价。
 // - handoff_stale（clearStaleHandoff）：挡板存在守卫；to 条件目标——仅 rotating
 //   回 open，rotation_failed 清挡板后 status 保持（F2 用例 4 锁定）。
+// - handoff_aborted（abortSessionHandoff，ADR-0077）：显式中止交接，守卫与条件
+//   目标同 handoff_stale；额外落 stage/reason/error，失败收口与归档不必再等 TTL。
 // - closed（closeThread）：无守卫 → closed；不清挡板（现状：closed 记录挡板
 //   残留）；pending 指令批量 CANCELLED。
 // - setHold 不上表：hold 是伴随字段门禁，不是 status 轴转换。
@@ -195,7 +197,7 @@ function isReissueDerivedFrom(
 
 /** 锚点转换表事件词汇：type 即落盘 lifecycle type；字段由外壳归一后传入。 */
 type AnchorEvent = {
-  type: 'handoff_started' | 'handoff_failed' | 'handoff_completed' | 'handoff_stale' | 'closed';
+  type: 'handoff_started' | 'handoff_failed' | 'handoff_completed' | 'handoff_stale' | 'handoff_aborted' | 'closed';
   fromSessionId?: string;
   toSessionId?: string;
   reason?: string;
@@ -361,6 +363,25 @@ function createWorkThreadAnchorMachine(
         // 条件目标：仅 rotating 回 open；rotation_failed 等清挡板后 status 保持
         to: (record) => (record.status === 'rotating' ? 'open' : null),
         eventPayload: () => ({}),
+        effect: (record) => {
+          record.pendingSuccession = null;
+        },
+      },
+      {
+        // ADR-0077：显式中止交接（失败收口 / 归档 seal / 启动收敛）。守卫与条件
+        // 目标同 handoff_stale；区别是主动调用并携带 stage/reason/error 审计事实。
+        event: 'handoff_aborted',
+        from: '*',
+        guards: [
+          (record) => (record.pendingSuccession ? true : false),
+        ],
+        // 仅 rotating 回 open；rotation_failed 清挡板后 status 保持
+        to: (record) => (record.status === 'rotating' ? 'open' : null),
+        eventPayload: (_record, event) => ({
+          reason: event.reason!,
+          stage: event.stage || 'unknown',
+          ...(event.error != null ? { error: event.error } : {}),
+        }),
         effect: (record) => {
           record.pendingSuccession = null;
         },
@@ -677,6 +698,54 @@ export class WorkThread {
       );
     });
     return record;
+  }
+
+  /**
+   * 显式中止交接（ADR-0077）：清挡板并落 `handoff_aborted` 事件，不靠 stale TTL。
+   *
+   * 守卫与条件目标同 handoff_stale：无挡板或 closed 为 no-op（不改记录）；
+   * rotating → open，rotation_failed 保持原状态。失败收口、归档 seal、启动收敛
+   * 都经此转换——宿主不得再直接改 store 里的 pendingSuccession/status。
+   *
+   * @returns 提交后的线程记录（no-op 时原样返回）
+   */
+  async abortSessionHandoff(
+    threadId: string,
+    opts: { stage?: string; reason?: string; error?: unknown } = {},
+  ): Promise<WorkThreadRecord> {
+    const tid = validateId(threadId, 'threadId');
+    const { record } = await this.store.update(tid, (draft) => {
+      this.abortSessionHandoffInRecord(draft, opts);
+      return draft;
+    });
+    return record;
+  }
+
+  /**
+   * abortSessionHandoff 的同记录同步形态：供宿主把「清挡板」嵌进自己的复合写
+   * 事务（同一笔 store.update 内完成其他字段改动与挡板清除），不嵌套写锁。
+   *
+   * @returns true = 发生中止转换并落了事件；false = 无挡板 / closed 终态，记录未改
+   */
+  abortSessionHandoffInRecord(
+    record: WorkThreadRecord,
+    opts: { stage?: string; reason?: string; error?: unknown } = {},
+  ): boolean {
+    const result = reduce(
+      this._anchorMachine,
+      record,
+      {
+        type: 'handoff_aborted',
+        reason: cleanText(opts.reason) || 'handoff_failed',
+        stage: cleanText(opts.stage),
+        error: opts.error != null ? String(opts.error) : null,
+      },
+      { now: () => Date.now() },
+    );
+    // rejected（closed 终态 / 无挡板）= 现状 no-op：不改记录、不落事件
+    if (result.type !== 'transitioned') return false;
+    pushLifecycleEvent(record, result.lifecycleEvent);
+    return true;
   }
 
   /**

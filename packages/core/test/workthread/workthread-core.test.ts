@@ -1565,6 +1565,104 @@ describe('WorkThread command status contract (K8) and image passthrough', () => 
   });
 });
 
+describe('WorkThread handoff abort transition (ADR-0077)', () => {
+  let root: string;
+  beforeAll(async () => {
+    root = await makeTempRoot();
+  });
+  afterAll(async () => {
+    await rm(root, { recursive: true, force: true });
+  });
+
+  it('abortSessionHandoff on rotating clears the barrier and returns to open with an audit event', async () => {
+    const { thread } = makeThread(root);
+    const wt = await thread.start({ sessionRef: { agentId: 'coder', sessionId: 'ab-s1' } });
+    await thread.appendCommand({ threadId: wt.threadId, text: 'queued' });
+    await thread.beginSessionHandoff({ threadId: wt.threadId, fromSessionId: 'ab-s1', reason: 'context_guard' });
+
+    const aborted = await thread.abortSessionHandoff(wt.threadId, {
+      stage: 'compact_or_successor',
+      reason: 'context_rotation_failed',
+      error: 'summary model timed out',
+    });
+    expect(aborted.status).toBe('open');
+    expect(aborted.pendingSuccession).toBeNull('挡板清空');
+    expect(aborted.lastLifecycleEvent?.type).toBe('handoff_aborted');
+    expect(aborted.lastLifecycleEvent?.status).toBe('open');
+    expect(aborted.lastLifecycleEvent?.stage).toBe('compact_or_successor');
+    expect(aborted.lastLifecycleEvent?.reason).toBe('context_rotation_failed');
+    expect((aborted.lastLifecycleEvent as { error?: string })?.error).toBe('summary model timed out');
+
+    // 挡板清除后投递门禁放行（dormant bridge → bridge_disabled，而非 handoff_in_progress）
+    const delivered = await thread.deliverPendingCommands(wt.threadId);
+    expect(delivered.reason).toBe('bridge_disabled');
+    expect(delivered.reason).not.toBe('handoff_in_progress');
+  });
+
+  it('abortSessionHandoff on rotation_failed clears the barrier but keeps the failed status', async () => {
+    const { thread } = makeThread(root);
+    const wt = await thread.start({ sessionRef: { agentId: 'coder', sessionId: 'ab-s2' } });
+    await thread.beginSessionHandoff({ threadId: wt.threadId, fromSessionId: 'ab-s2', reason: 'context_guard' });
+    await thread.failSessionHandoff(wt.threadId, { reason: 'compact_failed', stage: 'compact_or_successor' });
+
+    const aborted = await thread.abortSessionHandoff(wt.threadId, { stage: 'compact_or_successor', reason: 'compact_failed' });
+    expect(aborted.status).toBe('rotation_failed', 'rotation_failed 清挡板后状态保持');
+    expect(aborted.pendingSuccession).toBeNull();
+    expect(aborted.lastLifecycleEvent?.type).toBe('handoff_aborted');
+    expect((aborted.lastLifecycleEvent as { error?: string })?.error).toBeUndefined('无错误时不落 error 字段');
+  });
+
+  it('abortSessionHandoff without a barrier is a no-op (record unchanged, no event)', async () => {
+    const { thread } = makeThread(root);
+    const wt = await thread.start({ sessionRef: { agentId: 'coder', sessionId: 'ab-s3' } });
+    const before = await thread.getThread(wt.threadId);
+
+    const after = await thread.abortSessionHandoff(wt.threadId, { stage: 'x', reason: 'y' });
+    expect(after.status).toBe('open');
+    expect(after.pendingSuccession).toBeNull();
+    expect(after.revision).toBe(before!.revision, '无挡板不产生写入');
+    expect(after.lifecycleEvents.some((e) => e.type === 'handoff_aborted')).toBe(false);
+  });
+
+  it('abortSessionHandoff on a closed thread is rejected without writing', async () => {
+    const { thread } = makeThread(root);
+    const wt = await thread.start({ sessionRef: { agentId: 'coder', sessionId: 'ab-s4' } });
+    await thread.beginSessionHandoff({ threadId: wt.threadId, fromSessionId: 'ab-s4', reason: 'trim' });
+    await thread.closeThread(wt.threadId, { reason: 'user' });
+
+    const after = await thread.abortSessionHandoff(wt.threadId, { stage: 'x', reason: 'y' });
+    expect(after.status).toBe('closed');
+    expect(after.lifecycleEvents.some((e) => e.type === 'handoff_aborted')).toBe(false);
+  });
+
+  it('abortSessionHandoffInRecord composes inside a caller store.update transaction', async () => {
+    const { thread } = makeThread(root);
+    const wt = await thread.start({ sessionRef: { agentId: 'coder', sessionId: 'ab-s5' } });
+    await thread.beginSessionHandoff({ threadId: wt.threadId, fromSessionId: 'ab-s5', reason: 'trim' });
+    const before = await thread.getThread(wt.threadId);
+
+    const { record } = await thread.store.update(wt.threadId, (draft) => {
+      const converged = thread.abortSessionHandoffInRecord(draft, { stage: 'archived', reason: 'archived' });
+      expect(converged).toBe(true);
+      draft.hold = true;
+      return draft;
+    });
+    expect(record.revision).toBe(before!.revision + 1, '一次写入完成两处改动');
+    expect(record.pendingSuccession).toBeNull();
+    expect(record.status).toBe('open');
+    expect(record.hold).toBe(true);
+    expect(record.lastLifecycleEvent?.type).toBe('handoff_aborted');
+    expect(record.lastLifecycleEvent?.stage).toBe('archived');
+
+    // 无挡板时同步助手返回 false 且不改记录
+    const unchanged = await thread.store.update(wt.threadId, (draft) => {
+      expect(thread.abortSessionHandoffInRecord(draft, { stage: 'x', reason: 'y' })).toBe(false);
+      return draft;
+    });
+    expect(unchanged.record.revision).toBe(record.revision);
+  });
+});
+
 async function writeJson(filePath: string, data: unknown): Promise<void> {
   await writeFile(filePath, JSON.stringify(data), 'utf8');
 }

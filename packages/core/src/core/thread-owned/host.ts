@@ -1,0 +1,2228 @@
+/**
+ * Thread-Owned Persistence 0.3.0 公共宿主装配（WO-07）。
+ *
+ * `ThreadHost` 是 Claw 等宿主可以直接调用的公共装配入口：
+ * - 通过真实 `AgentFeature` 生命周期装配官方运行包（依赖拓扑、Hook 静态声明、
+ *   manifest 与工具重名预检、getTools/getAsyncTools/onInitiate、onDestroy）；
+ * - 把装配内容写成 Core 的 `CompositionRevision` 四维身份；
+ * - 由 Thread 事实账本驱动输入接纳/消费、模型决策回指、工具三态、影响行为的
+ *   Hook 关联与 Feature 状态版本捕获/恢复；
+ * - 全程不依赖旧 `AgentSession`、`FileSessionStore`、`WorkThread` 或旧快照格式。
+ *
+ * 外部网络平台（模型 API、平台网关、远端 MCP）由调用方传入确定性替身；本模块
+ * 只消费 `LLMClient`、真实 Feature 与 Core 公共契约。
+ */
+
+import { randomUUID } from 'node:crypto';
+
+import type {
+  AgentFeature,
+  ContextInjector,
+  FeatureContext,
+  FeatureInitContext,
+  FeatureModelControl,
+  RestoreOrigin,
+} from '../feature.js';
+import { Context, withMessageSource, type ToolExecResult } from '../context.js';
+import { ToolRegistry } from '../tool.js';
+import { DataSourceRegistry } from '../../template/data-source.js';
+import {
+  HooksRegistry,
+  orderHooks,
+  type RegisteredHook,
+} from '../hooks-registry.js';
+import {
+  CoreLifecycle,
+  Decision,
+  normalizeDecision,
+} from '../lifecycle.js';
+import type {
+  CallFinishContext,
+  CallOutcome,
+  DecisionResult,
+  ExecutionError,
+  ExecutionReason,
+  ExecutionStatus,
+  PendingWakeup,
+  StepFinishDecisionContext,
+  ToolContext,
+  ToolFinishedDecisionContext,
+  ToolResultTransformContext,
+  TurnSettledContext,
+} from '../lifecycle.js';
+import type {
+  AgentConfig,
+  LLMChatOptions,
+  LLMClient,
+  LLMMeta,
+  LLMResponse,
+  Message,
+  Tool,
+  ToolCall,
+  ToolExecutionContext,
+  TurnKind,
+} from '../types.js';
+import { createLogger, runWithLogScope, type Logger } from '../logging.js';
+import { isWithImagesResult } from '../tool-result-images.js';
+import { isWithDisplayResult } from '../tool-result-display.js';
+import { isWithRewriteResult } from '../tool-call-rewrite.js';
+import type { DataSourceRegistry as DataSourceRegistryType } from '../../template/data-source.js';
+
+import type { ThreadEventStore } from './store.js';
+import {
+  ThreadRuntime,
+  recoverThreadRuntime,
+  toolEffectIdempotencyKey,
+  type RuntimeBarrier,
+  type RuntimeFactMeta,
+  type RuntimeRecoveryResult,
+  type ThreadRuntimeOptions,
+  type ToolEffectCheckpoint,
+  type ToolEffectRequest,
+  type ToolEffectResult,
+  type ToolReconcileEvidence,
+  type ToolReconcileRequest,
+  type ToolSideEffectAdapter,
+} from './runtime.js';
+import {
+  ThreadFeatureComposition,
+} from './feature-composition.js';
+import {
+  buildOfficialCompositionSpec,
+  describeOfficialFeature,
+  sha256Prefixed,
+  stableStringify,
+  validateOfficialFeatureAssembly,
+  ThreadHostError,
+  type OfficialFeatureDeclaration,
+  type OfficialHookDeclaration,
+} from './official.js';
+import type {
+  CompositionRevisionSpec,
+  EventEnvelope,
+  FeatureStateProjection,
+  FeatureStateVersionRef,
+  FeatureStateView,
+  FeatureStateViewStatus,
+  HookBehaviorEffect,
+  HookEffectTarget,
+  InputReceipt,
+  SessionId,
+  ThreadEventCommitRequest,
+  ThreadEventCommitResult,
+  ThreadEventRejectionReason,
+  ThreadId,
+} from './types.js';
+import { createInputReceipt } from './contract.js';
+
+export type {
+  OfficialFeatureDeclaration,
+  OfficialHookDeclaration,
+  ThreadHostErrorCode,
+  ThreadHostErrorDetails,
+} from './official.js';
+export { ThreadHostError } from './official.js';
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function digestToolResult(result: ToolExecResult): string {
+  const payload = {
+    success: result.success,
+    result: result.result,
+    ...(result.error !== undefined ? { error: result.error } : {}),
+    ...(result.interrupted !== undefined ? { interrupted: result.interrupted } : {}),
+    ...(result.images !== undefined ? { images: result.images } : {}),
+    ...(result.display !== undefined ? { display: result.display } : {}),
+  };
+  try {
+    return sha256Prefixed(payload);
+  } catch {
+    return sha256Prefixed({ fallback: String(payload.result) });
+  }
+}
+
+function buildSuccessExecResult(data: unknown): ToolExecResult {
+  if (isWithImagesResult(data)) {
+    return { success: true, result: data.text, images: data.images };
+  }
+  if (isWithDisplayResult(data)) {
+    return { success: true, result: data.text, display: data.display };
+  }
+  if (isWithRewriteResult(data)) {
+    return {
+      success: true,
+      result: data.text,
+      effectiveCall: data.effectiveCall,
+      ...(data.display !== undefined ? { display: data.display } : {}),
+    };
+  }
+  return {
+    success: true,
+    result: typeof data === 'string' ? data : JSON.stringify(data ?? null),
+  };
+}
+
+function buildErrorExecResult(message: string): ToolExecResult {
+  return { success: false, result: { error: message }, error: message };
+}
+
+export interface ThreadHostToolResultEntry {
+  readonly threadId: ThreadId;
+  readonly callId: string;
+  readonly toolName: string;
+  readonly resultDigest: string;
+  readonly result: ToolExecResult;
+  readonly createdAt: number;
+}
+
+/** 宿主自有的工具结果内容档案；Core 账本只保存结果摘要。 */
+export interface ThreadHostToolResultArchive {
+  get(
+    threadId: ThreadId,
+    callId: string,
+    resultDigest?: string,
+  ): ThreadHostToolResultEntry | undefined | Promise<ThreadHostToolResultEntry | undefined>;
+  put(
+    entry: ThreadHostToolResultEntry,
+  ): void | Promise<void>;
+}
+
+export class InMemoryThreadHostToolResultArchive implements ThreadHostToolResultArchive {
+  private readonly entries = new Map<string, ThreadHostToolResultEntry>();
+
+  get(threadId: ThreadId, callId: string, resultDigest?: string): ThreadHostToolResultEntry | undefined {
+    const entry = this.entries.get(`${threadId}:${callId}`);
+    if (!entry) return undefined;
+    if (resultDigest !== undefined && entry.resultDigest !== resultDigest) return undefined;
+    return entry;
+  }
+
+  put(entry: ThreadHostToolResultEntry): void {
+    this.entries.set(`${entry.threadId}:${entry.callId}`, entry);
+  }
+
+  clear(): void {
+    this.entries.clear();
+  }
+}
+
+export interface ThreadHostPendingInput {
+  readonly inputId: string;
+  readonly text: string;
+  readonly metadata?: Record<string, unknown>;
+  readonly turnKind?: TurnKind;
+  readonly acceptedAt: number;
+}
+
+export interface ThreadHostInputOptions {
+  readonly inputId?: string;
+  readonly metadata?: Record<string, unknown>;
+  readonly turnKind?: TurnKind;
+}
+
+export interface ThreadHostRunOptions {
+  readonly signal?: AbortSignal;
+  readonly metadata?: Record<string, unknown>;
+  readonly turnKind?: TurnKind;
+  readonly maxSteps?: number;
+  readonly llmOptions?: Omit<LLMChatOptions, 'signal'>;
+}
+
+export type ThreadHostAcceptInputResult =
+  | {
+      readonly status: 'accepted' | 'duplicate';
+      readonly inputId: string;
+      readonly fact: EventEnvelope;
+      readonly projection: Awaited<ReturnType<ThreadEventStore['readProjection']>>;
+      readonly receipt: InputReceipt;
+    }
+  | {
+      readonly status: 'rejected';
+      readonly reason: ThreadEventRejectionReason;
+      readonly message: string;
+    };
+
+export interface ThreadHostCallOutcome {
+  readonly status: 'completed' | 'rejected' | 'error' | 'cancelled' | 'limit_reached';
+  readonly reason: string;
+  readonly inputId: string | null;
+  readonly response: string;
+  readonly steps: number;
+  readonly decisionIds: readonly string[];
+  readonly toolCallIds: readonly string[];
+  readonly facts: readonly EventEnvelope[];
+  readonly error?: { readonly code: string; readonly message: string };
+  readonly startedAt: number;
+  readonly finishedAt: number;
+}
+
+export interface ThreadHostFeatureStateCaptureResult {
+  readonly featureId: string;
+  readonly scope: string;
+  readonly status: FeatureStateViewStatus;
+  readonly version: number | null;
+  readonly fact?: EventEnvelope;
+}
+
+export interface ThreadHostRestoreFeatureStateOptions {
+  readonly featureIds?: readonly string[];
+  readonly versions?: Readonly<Record<string, number>>;
+  readonly restoreOrigin?: RestoreOrigin;
+}
+
+export interface ThreadHostRestoreFeatureStateResult {
+  readonly featureId: string;
+  readonly scope: string;
+  readonly status:
+    | 'restored'
+    | 'unproven'
+    | 'stateless'
+    | 'migration_failed'
+    | 'skipped'
+    | 'rejected';
+  readonly version: number | null;
+  readonly reason?: string;
+  readonly detail?: string | null;
+  readonly fact?: EventEnvelope;
+  readonly view?: FeatureStateView;
+}
+
+export interface ThreadHostDeclaration {
+  readonly agentId: string;
+  readonly features: readonly OfficialFeatureDeclaration[];
+  readonly hooks: readonly OfficialHookDeclaration[];
+  readonly tools: readonly string[];
+  readonly compositionSpec: CompositionRevisionSpec;
+  readonly compositionDigest: string;
+  readonly compositionRevision: number;
+}
+
+export interface ThreadHostOptions {
+  readonly store: ThreadEventStore;
+  readonly threadId: ThreadId;
+  readonly sessionId: SessionId;
+  readonly generation: number;
+  readonly features: readonly AgentFeature[];
+  readonly llm?: LLMClient;
+  readonly agentId?: string;
+  readonly config?: Partial<AgentConfig>;
+  readonly featureConfigs?: Readonly<Record<string, unknown>>;
+  readonly systemMessage?: string;
+  readonly maxSteps?: number;
+  readonly runtimeBarrier?: RuntimeBarrier;
+  readonly toolResultArchive?: ThreadHostToolResultArchive;
+  /** 能力方核对证据；未提供时宿主仅用本实例效果日志与结果档案判断，绝不伪造 absent。 */
+  readonly toolReconcile?: (
+    request: ToolReconcileRequest,
+  ) => ToolReconcileEvidence | Promise<ToolReconcileEvidence>;
+  readonly modelControl?: Partial<FeatureModelControl>;
+  readonly logger?: Logger;
+  readonly idFactory?: (prefix: string) => string;
+  readonly now?: () => number;
+  readonly featureStateScope?: string;
+}
+
+/** 宿主对外暴露的最小 Agent 兼容外观：仅满足官方 Feature 在钩子/tool 上下文里的既有约定。 */
+export class ThreadHostAgentFacade {
+  private readonly host: ThreadHost;
+  private currentInput = '';
+
+  constructor(host: ThreadHost) {
+    this.host = host;
+  }
+
+  get agentId(): string {
+    return this.host.agentId;
+  }
+
+  get config(): AgentConfig {
+    return this.host.getConfig();
+  }
+
+  getFeature<T extends AgentFeature>(name: string): T | undefined {
+    return this.host.getFeature<T>(name);
+  }
+
+  getUserInput(): string {
+    return this.currentInput;
+  }
+
+  setUserInput(input: string): void {
+    this.currentInput = input;
+  }
+
+  registerPendingWorkProvider(source: string, provider: () => PendingWakeup[]): () => void {
+    return this.host.registerPendingWorkProvider(source, provider);
+  }
+
+  getExecutionTurnId(): string | null {
+    return this.host.getExecutionTurnId();
+  }
+
+  onExecutionTurnRevoked(_listener: (revocation: unknown) => void): () => void {
+    return () => undefined;
+  }
+
+  getLLMMeta(): LLMMeta {
+    return this.host.getModelControl().getLLMMeta();
+  }
+
+  hasModelResolver(): boolean {
+    return this.host.getModelControl().hasModelResolver();
+  }
+
+  setModel(presetName: string, opts?: { thinkingEffort?: string | null; source?: string }): boolean {
+    return this.host.getModelControl().setModel(presetName, opts);
+  }
+
+  setThinkingEffort(effort: string | null, opts?: { source?: string }): boolean {
+    return this.host.getModelControl().setThinkingEffort(effort, opts);
+  }
+
+  /** 平台 Feature（QQ/飞书/企微/微信/Rokid 等）经 agentRef.onCall 入站时的桥接。 */
+  async onCall(
+    input: string,
+    _options?: unknown,
+    _third?: unknown,
+    metadata?: Record<string, unknown>,
+  ): Promise<string> {
+    const outcome = await this.host.runCall(
+      input,
+      metadata ? { metadata } : {},
+    );
+    return outcome.response;
+  }
+
+  /** 由宿主在每次 call 边界写入当前输入缓存（CallStart 钩子读取）。 */
+  setCurrentInput(input: string): void {
+    this.currentInput = input;
+  }
+
+  /** 导出当前缓存（CallStart 改写后的生效输入）。 */
+  getCurrentInput(): string {
+    return this.currentInput;
+  }
+}
+
+export class ThreadHost {
+  readonly store: ThreadEventStore;
+  readonly threadId: ThreadId;
+  readonly sessionId: SessionId;
+  readonly generation: number;
+  readonly agentId: string;
+  readonly runtime: ThreadRuntime;
+  readonly composition: ThreadFeatureComposition;
+
+  private readonly options: ThreadHostOptions;
+  private readonly llm: LLMClient | undefined;
+  private readonly features = new Map<string, AgentFeature>();
+  private readonly orderedFeatures: AgentFeature[];
+  private readonly tools = new ToolRegistry();
+  private readonly hooksRegistry = new HooksRegistry();
+  private readonly dataSourceRegistry: DataSourceRegistry = new DataSourceRegistry();
+  private readonly contextInjectors: Array<{ pattern: string | RegExp; injector: ContextInjector }> = [];
+  private readonly featureTools = new Map<string, Tool[]>();
+  private readonly context = new Context();
+  private readonly pendingInputs = new Map<string, ThreadHostPendingInput>();
+  private readonly pendingWorkProviders = new Map<string, () => PendingWakeup[]>();
+  private readonly toolResults = new Map<string, ThreadHostToolResultEntry>();
+  private readonly effectJournal = new Map<
+    string,
+    { state: 'started' | 'completed'; digest?: string; toolName: string }
+  >();
+  private readonly toolResultArchive: ThreadHostToolResultArchive;
+  private readonly logger: Logger;
+  private readonly maxSteps: number;
+  private readonly featureStateScope: string;
+  private readonly idPrefix: string;
+  private readonly now: () => number;
+  private readonly configValue: AgentConfig;
+  private readonly initializedFeatures: AgentFeature[] = [];
+  private readonly facade: ThreadHostAgentFacade;
+
+  private contextConstructed = false;
+  private disposed = false;
+  private idCounter = 0;
+  private inputCounter = 0;
+  private decisionCounter = 0;
+  private callCounter = 0;
+  private turnCounter = 0;
+  private currentTurnId: string | null = null;
+  private declarationValue: ThreadHostDeclaration | null = null;
+  private effectiveRevision = 0;
+
+  private constructor(options: ThreadHostOptions, orderedFeatures: AgentFeature[]) {
+    this.options = options;
+    this.store = options.store;
+    this.threadId = options.threadId;
+    this.sessionId = options.sessionId;
+    this.generation = options.generation;
+    this.agentId = options.agentId ?? `${options.threadId}:${options.sessionId}`;
+    this.orderedFeatures = orderedFeatures;
+    this.llm = options.llm ?? options.config?.llm;
+    this.maxSteps = options.maxSteps ?? 8;
+    this.featureStateScope = options.featureStateScope ?? `thread:${options.threadId}`;
+    this.idPrefix = options.idFactory ? `factory` : randomUUID().slice(0, 8);
+    this.now = options.now ?? (() => Date.now());
+    this.toolResultArchive =
+      options.toolResultArchive ?? new InMemoryThreadHostToolResultArchive();
+    this.logger =
+      options.logger ??
+      createLogger('thread.host', {
+        agentId: this.agentId,
+        tags: ['thread-host', `thread:${this.threadId}`],
+      });
+
+    const config: AgentConfig = { ...(options.config ?? {}) };
+    if (this.llm) config.llm = this.llm;
+    if (options.systemMessage !== undefined) config.systemMessage = options.systemMessage;
+    const existingFeatures = isRecord(config.features) ? config.features : {};
+    config.features = {
+      ...existingFeatures,
+      ...(options.featureConfigs ?? {}),
+    };
+    this.configValue = config;
+
+    for (const feature of orderedFeatures) {
+      this.features.set(feature.name, feature);
+    }
+
+    this.runtime = new ThreadRuntime({
+      store: this.store,
+      threadId: this.threadId,
+      sessionId: this.sessionId,
+      generation: this.generation,
+      ...(options.runtimeBarrier ? { runtimeBarrier: options.runtimeBarrier } : {}),
+    } satisfies ThreadRuntimeOptions);
+    this.composition = new ThreadFeatureComposition({
+      store: this.store,
+      threadId: this.threadId,
+      sessionId: this.sessionId,
+      generation: this.generation,
+    });
+    this.facade = new ThreadHostAgentFacade(this);
+  }
+
+  static async assemble(options: ThreadHostOptions): Promise<ThreadHost> {
+    if (!options || !isRecord(options)) {
+      throw new ThreadHostError('invalid_options', 'ThreadHost requires an options object');
+    }
+    if (!options.store) {
+      throw new ThreadHostError('invalid_options', 'ThreadHost requires a ThreadEventStore');
+    }
+    if (typeof options.threadId !== 'string' || options.threadId.trim().length === 0) {
+      throw new ThreadHostError('invalid_options', 'ThreadHost requires a non-empty threadId');
+    }
+    if (typeof options.sessionId !== 'string' || options.sessionId.trim().length === 0) {
+      throw new ThreadHostError('invalid_options', 'ThreadHost requires a non-empty sessionId');
+    }
+    if (!Number.isSafeInteger(options.generation) || options.generation < 1) {
+      throw new ThreadHostError('invalid_options', 'ThreadHost requires a positive integer generation');
+    }
+    if (!Array.isArray(options.features)) {
+      throw new ThreadHostError('invalid_options', 'ThreadHost requires a features array');
+    }
+
+    const validation = validateOfficialFeatureAssembly(options.features);
+    const host = new ThreadHost(options, [...validation.order]);
+    try {
+      await host.initialize();
+      return host;
+    } catch (error) {
+      await host.dispose();
+      throw error;
+    }
+  }
+
+  getDeclaration(): ThreadHostDeclaration {
+    if (!this.declarationValue) {
+      throw new ThreadHostError('invalid_options', 'ThreadHost is not assembled');
+    }
+    return this.declarationValue;
+  }
+
+  getConfig(): AgentConfig {
+    return this.configValue;
+  }
+
+  getAgentFacade(): ThreadHostAgentFacade {
+    return this.facade;
+  }
+
+  getFeature<T extends AgentFeature>(name: string): T | undefined {
+    return this.features.get(name) as T | undefined;
+  }
+
+  getTools(): readonly Tool[] {
+    return this.tools.getAll();
+  }
+
+  getContext(): Context {
+    return this.context;
+  }
+
+  getMessages(): Message[] {
+    return this.context.getAll();
+  }
+
+  getCompositionRevision(): number {
+    return this.effectiveRevision;
+  }
+
+  getCurrentTurnId(): string | null {
+    return this.currentTurnId;
+  }
+
+  getExecutionTurnId(): string | null {
+    return this.currentTurnId;
+  }
+
+  getModelControl(): FeatureModelControl {
+    const overrides = this.options.modelControl;
+    return {
+      setModel:
+        overrides?.setModel ??
+        (() => false),
+      setThinkingEffort:
+        overrides?.setThinkingEffort ??
+        (() => false),
+      getLLMMeta:
+        overrides?.getLLMMeta ??
+        (() => (this.llm?.modelName ? { modelName: this.llm.modelName } : {})),
+      hasModelResolver:
+        overrides?.hasModelResolver ??
+        (() => false),
+    };
+  }
+
+  registerPendingWorkProvider(source: string, provider: () => PendingWakeup[]): () => void {
+    this.pendingWorkProviders.set(source, provider);
+    return () => {
+      if (this.pendingWorkProviders.get(source) === provider) {
+        this.pendingWorkProviders.delete(source);
+      }
+    };
+  }
+
+  collectPendingWakeups(): PendingWakeup[] {
+    const wakeups: PendingWakeup[] = [];
+    for (const provider of this.pendingWorkProviders.values()) {
+      try {
+        const items = provider();
+        if (Array.isArray(items)) wakeups.push(...items);
+      } catch {
+        // 待唤醒申报是旁路事实层，单个 provider 异常不影响主链路。
+      }
+    }
+    return wakeups;
+  }
+
+  async dispose(): Promise<void> {
+    if (this.disposed) return;
+    this.disposed = true;
+    for (let index = this.initializedFeatures.length - 1; index >= 0; index -= 1) {
+      const feature = this.initializedFeatures[index];
+      if (typeof feature.onDestroy !== 'function') continue;
+      try {
+        await feature.onDestroy({
+          agentId: this.agentId,
+          config: this.configValue,
+          getFeature: <T extends AgentFeature>(name: string): T | undefined =>
+            this.features.get(name) as T | undefined,
+        } satisfies FeatureContext);
+      } catch (error) {
+        this.logger.warn('feature onDestroy failed during host dispose', {
+          feature: feature.name,
+          message: errorMessage(error),
+        });
+      }
+    }
+    this.initializedFeatures.length = 0;
+    this.pendingWorkProviders.clear();
+  }
+
+  async readFeatureStates(): Promise<FeatureStateProjection> {
+    return this.store.readFeatureStates(this.threadId);
+  }
+
+  async acceptInput(
+    input: string,
+    options: ThreadHostInputOptions = {},
+  ): Promise<ThreadHostAcceptInputResult> {
+    this.ensureNotDisposed();
+    if (typeof input !== 'string') {
+      throw new ThreadHostError('invalid_options', 'acceptInput requires string input');
+    }
+    const inputId =
+      options.inputId ??
+      this.makeId('input');
+    const meta = this.nextMeta('input.accept');
+    const prefix = await this.store.readCommittedPrefix(this.threadId);
+    const result = await this.store.commit({
+      threadId: this.threadId,
+      expectedPosition: prefix.length + 1,
+      idempotencyKey: meta.idempotencyKey,
+      eventId: meta.eventId,
+      cause: meta.cause,
+      kind: 'input.accepted',
+      payload: { inputId },
+    } as ThreadEventCommitRequest);
+    if (result.status === 'rejected') {
+      return { status: 'rejected', reason: result.reason, message: result.message };
+    }
+    const existing = this.pendingInputs.get(inputId);
+    if (existing && existing.text !== input) {
+      return {
+        status: 'rejected',
+        reason: 'input_conflict',
+        message: `input "${inputId}" already has different content in this host`,
+      };
+    }
+    if (!existing) {
+      this.pendingInputs.set(inputId, {
+        inputId,
+        text: input,
+        ...(options.metadata ? { metadata: { ...options.metadata } } : {}),
+        ...(options.turnKind ? { turnKind: options.turnKind } : {}),
+        acceptedAt: this.now(),
+      });
+    }
+    return {
+      status: result.status === 'committed' ? 'accepted' : 'duplicate',
+      inputId,
+      fact: result.fact,
+      projection: result.projection,
+      receipt: createInputReceipt(result.fact),
+    };
+  }
+
+  async runCall(
+    input: string,
+    options: ThreadHostRunOptions = {},
+  ): Promise<ThreadHostCallOutcome> {
+    const startedAt = this.now();
+    this.ensureNotDisposed();
+    const projection = await this.store.readProjection(this.threadId);
+    const authority = this.authorityRejection(projection);
+    if (authority) {
+      return this.rejectedOutcome(authority.reason, authority.message, startedAt, null);
+    }
+    const accepted = await this.acceptInput(input, options);
+    if (accepted.status === 'rejected') {
+      return this.rejectedOutcome(accepted.reason, accepted.message, startedAt, null);
+    }
+    return this.runInput(accepted.inputId, options);
+  }
+
+  async runNextInput(
+    options: ThreadHostRunOptions = {},
+  ): Promise<ThreadHostCallOutcome> {
+    this.ensureNotDisposed();
+    const projection = await this.store.readProjection(this.threadId);
+    const authority = this.authorityRejection(projection);
+    if (authority) {
+      return this.rejectedOutcome(authority.reason, authority.message, this.now(), null);
+    }
+    const next = projection.pendingInputIds[0];
+    if (!next) {
+      return this.rejectedOutcome('input_not_pending', 'thread has no pending input', this.now(), null);
+    }
+    return this.runInput(next, options);
+  }
+
+  async runPendingInputs(
+    options: ThreadHostRunOptions & { readonly max?: number } = {},
+  ): Promise<ThreadHostCallOutcome[]> {
+    const outcomes: ThreadHostCallOutcome[] = [];
+    const limit = options.max ?? Number.MAX_SAFE_INTEGER;
+    while (outcomes.length < limit) {
+      const projection = await this.store.readProjection(this.threadId);
+      if (projection.pendingInputIds.length === 0) break;
+      const outcome = await this.runNextInput(options);
+      outcomes.push(outcome);
+      if (outcome.status === 'rejected' || outcome.status === 'error') break;
+    }
+    return outcomes;
+  }
+
+  async runInput(
+    inputId: string,
+    options: ThreadHostRunOptions = {},
+  ): Promise<ThreadHostCallOutcome> {
+    const startedAt = this.now();
+    this.ensureNotDisposed();
+    if (!this.llm) {
+      throw new ThreadHostError(
+        'invalid_options',
+        'ThreadHost.runInput requires an LLMClient (options.llm or options.config.llm)',
+      );
+    }
+    const projection = await this.store.readProjection(this.threadId);
+    const authority = this.authorityRejection(projection);
+    if (authority) {
+      return this.rejectedOutcome(authority.reason, authority.message, startedAt, inputId);
+    }
+    if (!projection.pendingInputIds.includes(inputId)) {
+      return this.rejectedOutcome(
+        'input_not_pending',
+        `input "${inputId}" is not pending in thread "${this.threadId}"`,
+        startedAt,
+        inputId,
+      );
+    }
+    const pending = this.pendingInputs.get(inputId);
+    if (!pending) {
+      return this.rejectedOutcome(
+        'input_not_pending',
+        `input "${inputId}" content is not available in this host runtime (input body is host-owned and not present in the committed event ledger)`,
+        startedAt,
+        inputId,
+      );
+    }
+
+    const consume = await this.runtime.consumeInput(inputId, this.nextMeta('input.consume'));
+    if (consume.status === 'rejected') {
+      return this.rejectedOutcome(consume.reason, consume.message, startedAt, inputId);
+    }
+    if (consume.status === 'duplicate') {
+      return this.rejectedOutcome(
+        'input_not_pending',
+        `input "${inputId}" was already consumed`,
+        startedAt,
+        inputId,
+      );
+    }
+    this.pendingInputs.delete(inputId);
+    const facts: EventEnvelope[] = [consume.fact];
+    const decisionIds: string[] = [];
+    const toolCallIds: string[] = [];
+
+    try {
+      return await this.executeCall({
+        pending,
+        options,
+        startedAt,
+        facts,
+        decisionIds,
+        toolCallIds,
+      });
+    } catch (error) {
+      if (error instanceof ThreadHostError) {
+        return {
+          status: 'error',
+          reason: error.code,
+          inputId,
+          response: '',
+          steps: 0,
+          decisionIds,
+          toolCallIds,
+          facts,
+          error: { code: error.code, message: error.message },
+          startedAt,
+          finishedAt: this.now(),
+        };
+      }
+      throw error;
+    }
+  }
+
+  async captureFeatureStates(
+    reason = 'host-capture',
+  ): Promise<ThreadHostFeatureStateCaptureResult[]> {
+    this.ensureNotDisposed();
+    const captured = await this.captureFeatureStatesInternal(reason);
+    const projection = await this.store.readFeatureStates(this.threadId);
+    return this.orderedFeatures
+      .filter((feature) => typeof feature.captureState === 'function')
+      .map((feature) => {
+        const view = projection.views.find(
+          (candidate) =>
+            candidate.featureId === feature.name && candidate.scope === this.featureStateScope,
+        );
+        const fact = captured.facts.find(
+          (candidate) =>
+            candidate.kind === 'feature.state.captured' &&
+            (candidate.payload as { readonly featureId?: string }).featureId === feature.name,
+        );
+        return {
+          featureId: feature.name,
+          scope: this.featureStateScope,
+          status: view?.status ?? 'unproven',
+          version: view?.version ?? null,
+          ...(fact ? { fact } : {}),
+        };
+      });
+  }
+
+  async restoreFeatureStates(
+    reason: string,
+    options: ThreadHostRestoreFeatureStateOptions = {},
+  ): Promise<ThreadHostRestoreFeatureStateResult[]> {
+    this.ensureNotDisposed();
+    const projection = await this.store.readFeatureStates(this.threadId);
+    const selected = new Set(
+      options.featureIds ??
+        this.orderedFeatures
+          .filter((feature) => typeof feature.captureState === 'function')
+          .map((feature) => feature.name),
+    );
+    const results: ThreadHostRestoreFeatureStateResult[] = [];
+    for (const feature of this.orderedFeatures) {
+      if (!selected.has(feature.name)) continue;
+      if (typeof feature.captureState !== 'function') {
+        results.push({
+          featureId: feature.name,
+          scope: this.featureStateScope,
+          status: 'skipped',
+          version: null,
+          reason: 'not_stateful',
+        });
+        continue;
+      }
+      const versions = projection.versions.filter(
+        (version) =>
+          version.featureId === feature.name && version.scope === this.featureStateScope,
+      );
+      if (versions.length === 0) {
+        results.push({
+          featureId: feature.name,
+          scope: this.featureStateScope,
+          status: 'skipped',
+          version: null,
+          reason: 'no_captured_state',
+        });
+        continue;
+      }
+      const wantedVersion = options.versions?.[feature.name];
+      const target =
+        wantedVersion === undefined
+          ? versions[versions.length - 1]
+          : versions.find((version) => version.version === wantedVersion);
+      if (!target) {
+        results.push({
+          featureId: feature.name,
+          scope: this.featureStateScope,
+          status: 'skipped',
+          version: null,
+          reason: 'version_not_found',
+        });
+        continue;
+      }
+      const origin: RestoreOrigin = options.restoreOrigin ?? { kind: 'session-revive' };
+      const result = await this.composition.restoreFeatureState(
+        {
+          featureId: feature.name,
+          scope: this.featureStateScope,
+          reason,
+          version: target.version,
+          parentVersion: target.parentVersion,
+          source: target.source,
+          adapter: {
+            restore: async (request) => {
+              if (typeof feature.restoreState !== 'function') {
+                return { status: 'stateless', reason: 'feature declares no restoreState' };
+              }
+              try {
+                await feature.restoreState(request.snapshot, { origin });
+                return { status: 'proven' };
+              } catch (error) {
+                return {
+                  status: 'failed',
+                  reason: errorMessage(error).trim() || 'restore_state_failed',
+                };
+              }
+            },
+          },
+        },
+        this.nextMeta('feature.restore'),
+      );
+      if (result.status === 'rejected') {
+        results.push({
+          featureId: feature.name,
+          scope: this.featureStateScope,
+          status: 'rejected',
+          version: target.version,
+          reason: result.reason,
+          detail: result.message,
+        });
+        continue;
+      }
+      results.push({
+        featureId: feature.name,
+        scope: this.featureStateScope,
+        status: result.status,
+        version: result.view.version,
+        ...(result.status !== 'restored' && result.view.detail
+          ? { detail: result.view.detail }
+          : {}),
+        fact: result.fact,
+        view: result.view,
+      });
+    }
+    return results;
+  }
+
+  async stopRuntime(
+    reason: string,
+    meta: RuntimeFactMeta = this.nextMeta('runtime.stop'),
+  ): Promise<ThreadEventCommitResult> {
+    this.ensureNotDisposed();
+    return this.runtime.stop(reason, meta);
+  }
+
+  async recoverRuntime(
+    meta: RuntimeFactMeta = this.nextMeta('runtime.recover'),
+  ): Promise<RuntimeRecoveryResult> {
+    this.ensureNotDisposed();
+    return recoverThreadRuntime({
+      store: this.store,
+      threadId: this.threadId,
+      fromGeneration: this.generation,
+      meta,
+    });
+  }
+
+  // ========== 内部：装配 ==========
+
+  private async initialize(): Promise<void> {
+    const projection = await this.store.readProjection(this.threadId).catch((error) => {
+      throw new ThreadHostError(
+        'thread_not_found',
+        `thread "${this.threadId}" cannot be read: ${errorMessage(error)}`,
+        { reason: 'missing_thread' },
+      );
+    });
+    const authority = this.authorityRejection(projection);
+    if (authority) {
+      throw new ThreadHostError('thread_not_authorized', authority.message, {
+        reason: authority.reason,
+      });
+    }
+
+    for (const feature of this.orderedFeatures) {
+      await this.initSingleFeature(feature);
+    }
+
+    const allTools = this.tools.getAll();
+    const declarations = this.orderedFeatures.map((feature) =>
+      describeOfficialFeature(feature, this.featureTools.get(feature.name) ?? []),
+    );
+    const built = buildOfficialCompositionSpec({
+      features: this.orderedFeatures,
+      declarations,
+      tools: allTools,
+    });
+
+    const compositionProjection = await this.store.readComposition(this.threadId);
+    let effective = compositionProjection.effectiveRevision;
+    if (effective === null) {
+      const established = await this.composition.establishComposition(
+        built.spec,
+        this.nextMeta('composition.establish'),
+      );
+      if (established.status === 'rejected') {
+        throw new ThreadHostError('composition_failed', established.message, {
+          reason: established.reason,
+        });
+      }
+      effective = established.projection.effectiveRevision;
+    } else if (effective.digest !== built.digest) {
+      const staged = await this.composition.stageCompositionCandidate(
+        built.spec,
+        this.nextMeta('composition.stage'),
+      );
+      if (staged.status === 'rejected') {
+        throw new ThreadHostError('composition_failed', staged.message, {
+          reason: staged.reason,
+        });
+      }
+      const committed = await this.composition.commitCompositionCandidate(
+        (candidate) =>
+          candidate.digest === built.digest
+            ? { valid: true }
+            : { valid: false, reason: 'composition_digest_mismatch' },
+        this.nextMeta('composition.commit'),
+      );
+      if (committed.status === 'rejected') {
+        throw new ThreadHostError('composition_failed', committed.message, {
+          reason: committed.reason,
+        });
+      }
+      if (committed.status === 'rolled_back') {
+        throw new ThreadHostError(
+          'composition_failed',
+          `composition candidate validation failed: ${committed.reason}`,
+          { reason: 'composition_rolled_back' },
+        );
+      }
+      effective = committed.projection.effectiveRevision;
+    }
+    if (!effective) {
+      throw new ThreadHostError(
+        'composition_failed',
+        'composition revision was not established for this host',
+      );
+    }
+    const revision = effective.revision;
+    this.effectiveRevision = revision;
+    this.declarationValue = Object.freeze({
+      agentId: this.agentId,
+      features: Object.freeze(declarations),
+      hooks: Object.freeze(declarations.flatMap((declaration) => [...declaration.hooks])),
+      tools: Object.freeze(allTools.map((tool) => tool.name)),
+      compositionSpec: built.spec,
+      compositionDigest: built.digest,
+      compositionRevision: revision,
+    });
+  }
+
+  private async initSingleFeature(feature: AgentFeature): Promise<void> {
+    const name = feature.name;
+    const featureLogger = createLogger(`feature.${name}`, {
+      agentId: this.agentId,
+      feature: name,
+      tags: [`feature:${name}`],
+    });
+    const initContext: FeatureInitContext = {
+      agentId: this.agentId,
+      config: this.configValue,
+      logger: featureLogger,
+      featureConfig: (this.configValue.features as Record<string, unknown> | undefined)?.[name],
+      getFeature: <T extends AgentFeature>(featureName: string): T | undefined =>
+        this.features.get(featureName) as T | undefined,
+      registerTool: (tool) => {
+        this.tools.register(tool, name);
+        const list = this.featureTools.get(name) ?? [];
+        list.push(tool);
+        this.featureTools.set(name, list);
+      },
+      dataSourceRegistry: this.dataSourceRegistry as DataSourceRegistryType,
+      modelControl: this.getModelControl(),
+    };
+
+    let stage: 'getTools' | 'getAsyncTools' | 'onInitiate' | 'hooks' = 'getTools';
+    try {
+      const syncTools = feature.getTools?.() ?? [];
+      for (const tool of syncTools) {
+        this.tools.register(tool, name);
+        const list = this.featureTools.get(name) ?? [];
+        list.push(tool);
+        this.featureTools.set(name, list);
+      }
+      stage = 'getAsyncTools';
+      if (feature.getAsyncTools) {
+        const asyncTools = await runWithLogScope(
+          { feature: name, namespace: `feature.${name}`, tags: [`feature:${name}`] },
+          () => feature.getAsyncTools!(initContext),
+        );
+        for (const tool of asyncTools ?? []) {
+          this.tools.register(tool, name);
+          const list = this.featureTools.get(name) ?? [];
+          list.push(tool);
+          this.featureTools.set(name, list);
+        }
+      }
+      stage = 'onInitiate';
+      if (feature.onInitiate) {
+        await runWithLogScope(
+          { feature: name, namespace: `feature.${name}`, tags: [`feature:${name}`] },
+          () => feature.onInitiate!(initContext),
+        );
+      }
+      stage = 'hooks';
+      this.hooksRegistry.collectFromFeature(feature);
+      if (feature.getContextInjectors) {
+        for (const [pattern, injector] of feature.getContextInjectors()) {
+          this.contextInjectors.push({ pattern, injector });
+        }
+      }
+      this.initializedFeatures.push(feature);
+    } catch (error) {
+      throw new ThreadHostError(
+        'feature_init_failed',
+        `feature "${name}" failed during ${stage}: ${errorMessage(error)}`,
+        { feature: name, stage, cause: errorMessage(error) },
+      );
+    }
+  }
+
+  // ========== 内部：call 循环 ==========
+
+  private async executeCall(input: {
+    readonly pending: ThreadHostPendingInput;
+    readonly options: ThreadHostRunOptions;
+    readonly startedAt: number;
+    readonly facts: EventEnvelope[];
+    readonly decisionIds: string[];
+    readonly toolCallIds: string[];
+  }): Promise<ThreadHostCallOutcome> {
+    const { pending, options, startedAt, facts, decisionIds, toolCallIds } = input;
+    const callIndex = this.callCounter;
+    this.callCounter += 1;
+    this.turnCounter += 1;
+    const turnId = this.makeId('turn');
+    this.currentTurnId = turnId;
+
+    await this.ensureContextConstructed(callIndex);
+
+    const metadata = {
+      ...(pending.metadata ?? {}),
+      ...(options.metadata ?? {}),
+    };
+    const turnKind: TurnKind = options.turnKind ?? pending.turnKind ?? 'user';
+
+    this.facade.setCurrentInput(pending.text);
+    await this.dispatchObserveHooks(CoreLifecycle.CallStart, {
+      input: pending.text,
+      context: this.context,
+      isFirstCall: callIndex === 0,
+      agent: this.facade,
+      ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
+      turnKind,
+    });
+    const effectiveInput = this.facade.getCurrentInput();
+    this.context.addUserMessage(effectiveInput, callIndex);
+
+    const maxSteps = options.maxSteps ?? this.maxSteps;
+    let lastResponse = '';
+    let steps = 0;
+
+    try {
+      for (let step = 0; step < maxSteps; step += 1) {
+        if (options.signal?.aborted) {
+          this.currentTurnId = null;
+          return this.finishCall({
+            status: 'cancelled',
+            reason: 'cancelled',
+            inputId: pending.inputId,
+            response: lastResponse,
+            steps,
+            facts,
+            decisionIds,
+            toolCallIds,
+            startedAt,
+            input: effectiveInput,
+            callIndex,
+            turnId,
+          });
+        }
+        await this.dispatchObserveHooks(CoreLifecycle.StepStart, {
+          step,
+          callIndex,
+          context: this.context,
+          input: effectiveInput,
+          agent: this.facade,
+        });
+
+        const captured = await this.captureFeatureStatesInternal(
+          `before-decision:${callIndex}:${step}`,
+        );
+        facts.push(...captured.facts);
+        if (captured.refs.length === 0) {
+          throw new ThreadHostError(
+            'decision_state_unavailable',
+            'cannot record a model decision without a continuous feature state view; assemble at least one Feature that implements captureState',
+            { stage: 'decision' },
+          );
+        }
+
+        let response: LLMResponse;
+        try {
+          const chatOptions: LLMChatOptions | undefined = options.signal
+            ? { ...(options.llmOptions ?? {}), signal: options.signal }
+            : options.llmOptions;
+          response = await runWithLogScope(
+            { namespace: 'thread.host.llm', tags: ['llm'] },
+            () => this.llm!.chat(this.context.getAll(), this.tools.getAll(), chatOptions),
+          );
+        } catch (error) {
+          const message = errorMessage(error);
+          return this.finishCall({
+            status: 'error',
+            reason: 'model_request_failed',
+            inputId: pending.inputId,
+            response: lastResponse,
+            steps,
+            facts,
+            decisionIds,
+            toolCallIds,
+            startedAt,
+            input: effectiveInput,
+            callIndex,
+            turnId,
+            error: { code: 'model_request_failed', message },
+          });
+        }
+
+        const normalizedResponse: LLMResponse =
+          response.stopReason === 'max_tokens' || response.stopReason === 'length'
+            ? { ...response, toolCalls: undefined }
+            : response;
+        lastResponse = normalizedResponse.content ?? '';
+        this.context.addAssistantMessage(normalizedResponse, callIndex);
+
+        const decisionId = this.makeId('decision');
+        const recorded = await this.composition.recordDecision(
+          {
+            decisionId,
+            featureStateRefs: captured.refs,
+          },
+          this.nextMeta('decision.record'),
+        );
+        if (recorded.status === 'rejected') {
+          throw new ThreadHostError(
+            'decision_state_unavailable',
+            `decision "${decisionId}" rejected: ${recorded.message}`,
+            { reason: recorded.reason, decisionId },
+          );
+        }
+        facts.push(recorded.fact);
+        decisionIds.push(decisionId);
+        const decisionTarget: HookEffectTarget = { kind: 'decision', id: decisionId };
+
+        const toolCalls = (normalizedResponse.toolCalls ?? []).filter(
+          (call): call is ToolCall => isRecord(call) && typeof call.name === 'string',
+        );
+        if (toolCalls.length === 0) {
+          const stepFinishDecision = await this.dispatchGuardHooks(
+            CoreLifecycle.StepFinish,
+            {
+              step,
+              callIndex,
+              context: this.context,
+              input: effectiveInput,
+              agent: this.facade,
+              llmResponse: normalizedResponse,
+              toolCallsCount: 0,
+              hasActiveSubAgents: false,
+              hasPendingMessages: false,
+              hasPendingWakeups: this.collectPendingWakeups().length > 0,
+              waitCalled: false,
+            } satisfies StepFinishDecisionContext,
+            decisionTarget,
+            facts,
+          );
+          steps = step + 1;
+          if (stepFinishDecision.decision === Decision.Approve) {
+            continue;
+          }
+          this.currentTurnId = null;
+          return this.finishCall({
+            status: 'completed',
+            reason:
+              stepFinishDecision.decision === Decision.Deny ? 'hook_denied' : 'completed',
+            inputId: pending.inputId,
+            response: lastResponse,
+            steps,
+            facts,
+            decisionIds,
+            toolCallIds,
+            startedAt,
+            input: effectiveInput,
+            callIndex,
+            turnId,
+          });
+        }
+
+        for (let index = 0; index < toolCalls.length; index += 1) {
+          const toolCall = toolCalls[index];
+          const ledgerCallId = `${decisionId}:${index}:${toolCall.id || 'call'}`;
+          await this.executeSingleTool({
+            toolCall,
+            ledgerCallId,
+            step,
+            callIndex,
+            input: effectiveInput,
+            ...(options.signal ? { signal: options.signal } : {}),
+            facts,
+            decisionIds,
+            toolCallIds,
+          });
+        }
+
+        const stepFinishDecision = await this.dispatchGuardHooks(
+          CoreLifecycle.StepFinish,
+          {
+            step,
+            callIndex,
+            context: this.context,
+            input: effectiveInput,
+            agent: this.facade,
+            llmResponse: normalizedResponse,
+            toolCallsCount: toolCalls.length,
+            hasActiveSubAgents: false,
+            hasPendingMessages: false,
+            hasPendingWakeups: this.collectPendingWakeups().length > 0,
+            waitCalled: false,
+          } satisfies StepFinishDecisionContext,
+          decisionTarget,
+          facts,
+        );
+        steps = step + 1;
+        if (stepFinishDecision.decision === Decision.Deny) {
+          this.currentTurnId = null;
+          return this.finishCall({
+            status: 'completed',
+            reason: 'hook_denied',
+            inputId: pending.inputId,
+            response: lastResponse,
+            steps,
+            facts,
+            decisionIds,
+            toolCallIds,
+            startedAt,
+            input: effectiveInput,
+            callIndex,
+            turnId,
+          });
+        }
+      }
+    } catch (error) {
+      if (error instanceof ThreadHostError) {
+        this.currentTurnId = null;
+        return {
+          status: 'error',
+          reason: error.code,
+          inputId: pending.inputId,
+          response: lastResponse,
+          steps,
+          decisionIds,
+          toolCallIds,
+          facts,
+          error: { code: error.code, message: error.message },
+          startedAt,
+          finishedAt: this.now(),
+        };
+      }
+      throw error;
+    }
+
+    this.currentTurnId = null;
+    return this.finishCall({
+      status: 'limit_reached',
+      reason: 'limit_reached',
+      inputId: pending.inputId,
+      response: lastResponse,
+      steps,
+      facts,
+      decisionIds,
+      toolCallIds,
+      startedAt,
+      input: effectiveInput,
+      callIndex,
+      turnId,
+    });
+  }
+
+  private async ensureContextConstructed(callIndex: number): Promise<void> {
+    if (this.contextConstructed) return;
+    const systemMessage = this.configValue.systemMessage;
+    if (typeof systemMessage === 'string' && systemMessage.trim().length > 0) {
+      this.context.addSystemMessage(systemMessage, callIndex);
+    }
+    await this.dispatchObserveHooks(CoreLifecycle.ContextConstruct, {
+      context: this.context,
+      agent: this.facade,
+    });
+    this.contextConstructed = true;
+  }
+
+  private async finishCall(input: {
+    readonly status: 'completed' | 'error' | 'cancelled' | 'limit_reached';
+    readonly reason: string;
+    readonly inputId: string;
+    readonly response: string;
+    readonly steps: number;
+    readonly facts: EventEnvelope[];
+    readonly decisionIds: string[];
+    readonly toolCallIds: string[];
+    readonly startedAt: number;
+    readonly input: string;
+    readonly callIndex: number;
+    readonly turnId: string;
+    readonly error?: { readonly code: string; readonly message: string };
+  }): Promise<ThreadHostCallOutcome> {
+    const finishedAt = this.now();
+    const executionStatus: ExecutionStatus =
+      input.status === 'completed'
+        ? 'completed'
+        : input.status === 'cancelled'
+          ? 'cancelled'
+          : 'failed';
+    const executionReason: ExecutionReason =
+      input.status === 'completed'
+        ? input.reason === 'hook_denied'
+          ? 'completed'
+          : 'completed'
+        : input.status === 'cancelled'
+          ? 'cancelled'
+          : input.status === 'limit_reached'
+            ? 'limit_reached'
+            : 'error';
+    const executionError: ExecutionError | undefined = input.error
+      ? {
+          category: input.error.code,
+          message: input.error.message,
+        }
+      : undefined;
+    const pendingWakeups = this.collectPendingWakeups();
+    const outcome: CallOutcome = {
+      status: executionStatus,
+      reason: executionReason,
+      response: input.response,
+      steps: input.steps,
+      startedAt: input.startedAt,
+      finishedAt,
+      ...(executionError ? { error: executionError } : {}),
+      ...(pendingWakeups.length > 0 ? { pendingWakeups } : {}),
+    };
+
+    await this.dispatchObserveHooks(CoreLifecycle.CallFinish, {
+      input: input.input,
+      context: this.context,
+      response: input.response,
+      steps: input.steps,
+      completed: executionStatus === 'completed',
+      finishReason: executionReason,
+      outcome,
+    } satisfies CallFinishContext);
+    await this.dispatchObserveHooks(CoreLifecycle.TurnSettled, {
+      turnId: input.turnId,
+      runtimeInstanceId: `${this.threadId}:${this.sessionId}:${this.generation}`,
+      outcome,
+      revoked: false,
+      cause: null,
+      agent: this.facade as unknown as TurnSettledContext['agent'],
+    });
+
+    return {
+      status: input.status,
+      reason: input.reason,
+      inputId: input.inputId,
+      response: input.response,
+      steps: input.steps,
+      decisionIds: input.decisionIds,
+      toolCallIds: input.toolCallIds,
+      facts: input.facts,
+      ...(input.error ? { error: input.error } : {}),
+      startedAt: input.startedAt,
+      finishedAt,
+    };
+  }
+
+  private async executeSingleTool(input: {
+    readonly toolCall: ToolCall;
+    readonly ledgerCallId: string;
+    readonly step: number;
+    readonly callIndex: number;
+    readonly input: string;
+    readonly signal?: AbortSignal;
+    readonly facts: EventEnvelope[];
+    readonly decisionIds: string[];
+    readonly toolCallIds: string[];
+  }): Promise<void> {
+    const { toolCall, ledgerCallId, step, callIndex, input: callInput, facts, toolCallIds } = input;
+    const toolName = toolCall.name;
+    const tool = this.tools.get(toolName);
+    const toolSource = this.tools.getSource(toolName);
+    const hookContext = toolSource
+      ? withMessageSource(this.context, toolSource)
+      : this.context;
+    const toolContextForHook: ToolContext = {
+      call: toolCall,
+      tool: tool as Tool,
+      step,
+      input: callInput,
+      context: hookContext,
+      getFeature: <T extends AgentFeature>(name: string): T | undefined =>
+        this.features.get(name) as T | undefined,
+    };
+    const target: HookEffectTarget = { kind: 'tool-call', id: ledgerCallId };
+
+    const guard = await this.dispatchGuardHooks(
+      CoreLifecycle.ToolUse,
+      toolContextForHook,
+      target,
+      facts,
+    );
+    if (guard.decision === Decision.Deny) {
+      const result = buildErrorExecResult(guard.reason ?? 'Tool blocked by reverse hook');
+      this.deliverToolMessage(toolCall, result, callIndex, toolSource);
+      await this.dispatchToolFinishedObserve({
+        toolCall,
+        tool,
+        step,
+        input: callInput,
+        context: hookContext,
+        result,
+        startedAt: this.now(),
+      });
+      return;
+    }
+    if (!tool || this.tools.isDisabled(toolName)) {
+      const message = !tool
+        ? `Tool "${toolName}" not found`
+        : 'This tool is currently disabled and cannot be used.';
+      const result = buildErrorExecResult(message);
+      this.deliverToolMessage(toolCall, result, callIndex, toolSource);
+      await this.dispatchToolFinishedObserve({
+        toolCall,
+        tool,
+        step,
+        input: callInput,
+        context: hookContext,
+        result,
+        startedAt: this.now(),
+      });
+      return;
+    }
+
+    const startedAt = this.now();
+    let executionContext: ToolExecutionContext | undefined;
+    for (const { pattern, injector } of this.contextInjectors) {
+      const matches =
+        typeof pattern === 'string'
+          ? pattern === toolName
+          : pattern.test(toolName);
+      if (matches) {
+        executionContext = {
+          ...(executionContext ?? {}),
+          ...injector(toolCall),
+        };
+      }
+    }
+    executionContext = {
+      ...(executionContext ?? {}),
+      ...(toolCall.id !== undefined ? { callId: toolCall.id } : {}),
+      ...(input.signal ? { signal: input.signal } : {}),
+      termination: () => null,
+      registerContinuationRequest: () => undefined,
+    };
+
+    const adapter = this.createToolSideEffectAdapter({
+      tool,
+      toolCall,
+      ledgerCallId,
+      toolName,
+      executionContext,
+    });
+    const run = await this.runtime.executeToolCall(
+      {
+        callId: ledgerCallId,
+        toolName,
+        input: toolCall.arguments,
+      },
+      adapter,
+      this.nextMeta('tool.execute'),
+    );
+    if (run.status === 'rejected') {
+      throw new ThreadHostError(
+        'tool_execution_failed',
+        `tool "${toolName}" was rejected before execution: ${run.message}`,
+        { reason: run.reason, callId: ledgerCallId, toolName },
+      );
+    }
+    if (run.status === 'partial') {
+      facts.push(run.started);
+      throw new ThreadHostError(
+        'tool_execution_failed',
+        `tool "${toolName}" started but its result was not persisted: ${run.message}`,
+        { reason: run.reason, callId: ledgerCallId, toolName },
+      );
+    }
+    facts.push(run.started, run.stored);
+    toolCallIds.push(ledgerCallId);
+
+    const entry = this.toolResults.get(ledgerCallId);
+    if (!entry) {
+      throw new ThreadHostError(
+        'tool_execution_failed',
+        `tool "${toolName}" completed without a host result entry`,
+        { callId: ledgerCallId, toolName },
+      );
+    }
+
+    let deliveredResult = entry.result;
+    const transformed = await this.dispatchTransformHooks({
+      toolCall,
+      ledgerCallId,
+      toolName,
+      tool,
+      step,
+      result: deliveredResult,
+      facts,
+    });
+    deliveredResult = transformed;
+
+    if (
+      deliveredResult.effectiveCall &&
+      tool.rewritable === true &&
+      deliveredResult.effectiveCall.id === toolCall.id &&
+      this.tools.has(deliveredResult.effectiveCall.name)
+    ) {
+      this.context.rewriteToolCall(deliveredResult.effectiveCall);
+    }
+
+    this.deliverToolMessage(toolCall, deliveredResult, callIndex, toolSource);
+
+    const delivery = await this.runtime.deliverToolResult(
+      ledgerCallId,
+      this.nextMeta('tool.deliver'),
+    );
+    if (delivery.status === 'rejected') {
+      throw new ThreadHostError(
+        'tool_execution_failed',
+        `tool "${toolName}" result stored but not delivered: ${delivery.message}`,
+        { reason: delivery.reason, callId: ledgerCallId, toolName },
+      );
+    }
+    facts.push(delivery.fact);
+
+    await this.dispatchToolFinishedObserve({
+      toolCall,
+      tool,
+      step,
+      input: callInput,
+      context: hookContext,
+      result: deliveredResult,
+      startedAt,
+    });
+  }
+
+  private createToolSideEffectAdapter(input: {
+    readonly tool: Tool;
+    readonly toolCall: ToolCall;
+    readonly ledgerCallId: string;
+    readonly toolName: string;
+    readonly executionContext: ToolExecutionContext;
+  }): ToolSideEffectAdapter {
+    const { tool, toolCall, ledgerCallId, toolName, executionContext } = input;
+    return {
+      execute: async (
+        request: ToolEffectRequest,
+        checkpoint: ToolEffectCheckpoint,
+      ): Promise<ToolEffectResult> => {
+        const key = request.idempotencyKey;
+        if (this.effectJournal.get(key)?.state === 'completed') {
+         throw new ThreadHostError(
+            'tool_execution_failed',
+            `tool "${toolName}" side effect already completed for idempotency key`,
+            { callId: ledgerCallId, toolName },
+          );
+        }
+        this.effectJournal.set(key, { state: 'started', toolName });
+        await checkpoint('during-side-effect');
+        let result: ToolExecResult;
+        try {
+          const data = await tool.execute(toolCall.arguments ?? {}, executionContext);
+          result = buildSuccessExecResult(data);
+        } catch (error) {
+          result = buildErrorExecResult(errorMessage(error));
+        }
+        const digest = digestToolResult(result);
+        this.effectJournal.set(key, { state: 'completed', digest, toolName });
+        const entry: ThreadHostToolResultEntry = {
+          threadId: this.threadId,
+          callId: ledgerCallId,
+          toolName,
+          resultDigest: digest,
+          result,
+          createdAt: this.now(),
+        };
+        this.toolResults.set(ledgerCallId, entry);
+        await this.toolResultArchive.put(entry);
+        return { resultDigest: digest };
+      },
+      reconcile: async (request: ToolReconcileRequest): Promise<ToolReconcileEvidence> => {
+        if (this.options.toolReconcile) {
+          return this.options.toolReconcile(request);
+        }
+        const journal = this.effectJournal.get(request.idempotencyKey);
+        if (journal?.state === 'completed' && journal.digest) {
+          return { outcome: 'executed', resultDigest: journal.digest };
+        }
+        const entry =
+          this.toolResults.get(request.callId) ??
+          (await this.toolResultArchive.get(this.threadId, request.callId));
+        if (entry) {
+          return { outcome: 'executed', resultDigest: entry.resultDigest };
+        }
+        throw new ThreadHostError(
+          'tool_reconcile_unavailable',
+          `cannot prove whether "${request.toolName}" side effect happened; provide toolReconcile capability evidence`,
+          {
+            callId: request.callId,
+            toolName: request.toolName,
+            idempotencyKey: toolEffectIdempotencyKey(this.threadId, request.callId),
+          },
+        );
+      },
+    };
+  }
+
+  private deliverToolMessage(
+    toolCall: ToolCall,
+    result: ToolExecResult,
+    callIndex: number,
+    source: string | undefined,
+  ): void {
+    const target = source ? withMessageSource(this.context, source) : this.context;
+    target.addToolMessage(toolCall, result, callIndex);
+  }
+
+  private async dispatchToolFinishedObserve(input: {
+    readonly toolCall: ToolCall;
+    readonly tool: Tool | undefined;
+    readonly step: number;
+    readonly input: string;
+    readonly context: Context;
+    readonly result: ToolExecResult;
+    readonly startedAt: number;
+  }): Promise<void> {
+    const { toolCall, tool, step, input: callInput, context, result, startedAt } = input;
+    const decisionContext: ToolFinishedDecisionContext = {
+      success: result.success,
+      delivered: result,
+      data: result.result,
+      ...(result.error !== undefined ? { error: result.error } : {}),
+      duration: Math.max(0, this.now() - startedAt),
+      call: toolCall,
+      tool: tool as Tool,
+      step,
+      input: callInput,
+      context,
+      getFeature: <T extends AgentFeature>(name: string): T | undefined =>
+        this.features.get(name) as T | undefined,
+      toolName: toolCall.name,
+    };
+    await this.dispatchObserveHooks(CoreLifecycle.ToolFinished, decisionContext);
+  }
+
+  // ========== 内部：Hooks ==========
+
+  private async dispatchObserveHooks(
+    lifecycle: CoreLifecycle,
+    context: Record<string, unknown> | object,
+  ): Promise<void> {
+    const hooks = this.hooksRegistry.get(lifecycle).filter((hook) => hook.enabled);
+    if (hooks.length === 0) return;
+    for (const hook of orderHooks(hooks)) {
+      const method = (hook.feature as unknown as Record<string, unknown>)[hook.methodName];
+      if (typeof method !== 'function') continue;
+      const featureContext = this.bindHookContext(hook, context);
+      try {
+        await runWithLogScope(
+          {
+            feature: hook.feature.name,
+            lifecycle,
+            hookMethod: hook.methodName,
+            hookKind: hook.kind,
+            namespace: 'thread.host.hook',
+            tags: [`feature:${hook.feature.name}`, `hook:${lifecycle}`],
+          },
+          () => (method as (this: unknown, ctx: unknown) => unknown).call(hook.feature, featureContext),
+        );
+      } catch (error) {
+        this.logger.warn('observe hook execution failed', {
+          feature: hook.feature.name,
+          lifecycle,
+          method: hook.methodName,
+          message: errorMessage(error),
+        });
+      }
+    }
+  }
+
+  private async dispatchGuardHooks(
+    lifecycle: CoreLifecycle,
+    context: Record<string, unknown> | object,
+    target: HookEffectTarget,
+    facts: EventEnvelope[],
+  ): Promise<{ readonly decision: Decision; readonly reason?: string; readonly metadata?: Record<string, unknown> }> {
+    const hooks = this.hooksRegistry.get(lifecycle).filter((hook) => hook.enabled);
+    if (hooks.length === 0) return { decision: Decision.Continue };
+    for (const hook of orderHooks(hooks)) {
+      const method = (hook.feature as unknown as Record<string, unknown>)[hook.methodName];
+      if (typeof method !== 'function') continue;
+      const featureContext = this.bindHookContext(hook, context);
+      const argumentsBefore = this.snapshotToolArguments(context);
+      let returned: unknown;
+      try {
+        returned = await runWithLogScope(
+          {
+            feature: hook.feature.name,
+            lifecycle,
+            hookMethod: hook.methodName,
+            hookKind: hook.kind,
+            namespace: 'thread.host.hook',
+            tags: [`feature:${hook.feature.name}`, `hook:${lifecycle}`],
+          },
+          () => (method as (this: unknown, ctx: unknown) => unknown).call(hook.feature, featureContext),
+        );
+      } catch (error) {
+        const message = errorMessage(error);
+        this.logger.warn('hook execution failed', {
+          feature: hook.feature.name,
+          lifecycle,
+          method: hook.methodName,
+          message,
+        });
+        if (hook.kind !== 'guard') continue;
+        await this.recordHookEffect(
+          hook,
+          'error',
+          target,
+          { feature: hook.feature.name, method: hook.methodName, message },
+          facts,
+        );
+        continue;
+      }
+      if (hook.kind !== 'guard') continue;
+      const argumentsAfter = this.snapshotToolArguments(context);
+      if (
+        argumentsBefore !== null &&
+        argumentsAfter !== null &&
+        argumentsBefore !== argumentsAfter
+      ) {
+        await this.recordHookEffect(
+          hook,
+          'rewrite',
+          target,
+          {
+            feature: hook.feature.name,
+            method: hook.methodName,
+            ...(isRecord(context) && isRecord(context.call) && typeof context.call.name === 'string'
+              ? { toolName: context.call.name }
+              : {}),
+          },
+          facts,
+        );
+      }
+      const decision = normalizeDecision(returned as DecisionResult);
+      if (decision === Decision.Deny || decision === Decision.Approve) {
+        const reason =
+          isRecord(returned) && typeof returned.reason === 'string'
+            ? returned.reason
+            : undefined;
+        await this.recordHookEffect(
+          hook,
+          decision === Decision.Deny ? 'deny' : 'allow',
+          target,
+          {
+            feature: hook.feature.name,
+            method: hook.methodName,
+            ...(reason ? { reason } : {}),
+          },
+          facts,
+        );
+        return {
+          decision,
+          ...(reason ? { reason } : {}),
+          ...(isRecord(returned) && isRecord(returned.metadata)
+            ? { metadata: returned.metadata }
+            : {}),
+        };
+      }
+    }
+    return { decision: Decision.Continue };
+  }
+
+  private async dispatchTransformHooks(input: {
+    readonly toolCall: ToolCall;
+    readonly ledgerCallId: string;
+    readonly toolName: string;
+    readonly tool: Tool;
+    readonly step: number;
+    readonly result: ToolExecResult;
+    readonly facts: EventEnvelope[];
+  }): Promise<ToolExecResult> {
+    const hooks = this.hooksRegistry
+      .get(CoreLifecycle.ToolResultTransform)
+      .filter((hook) => hook.enabled);
+    if (hooks.length === 0) return input.result;
+    const target: HookEffectTarget = { kind: 'tool-call', id: input.ledgerCallId };
+    let current = input.result;
+    for (const hook of hooks) {
+      const method = (hook.feature as unknown as Record<string, unknown>)[hook.methodName];
+      if (typeof method !== 'function') continue;
+      const transformContext: ToolResultTransformContext = {
+        toolName: input.toolName,
+        call: input.toolCall,
+        result: current,
+        step: input.step,
+      };
+      let returned: unknown;
+      try {
+        returned = await runWithLogScope(
+          {
+            feature: hook.feature.name,
+            lifecycle: CoreLifecycle.ToolResultTransform,
+            hookMethod: hook.methodName,
+            hookKind: 'transform',
+            namespace: 'thread.host.hook',
+            tags: [`feature:${hook.feature.name}`, 'hook:ToolResultTransform'],
+          },
+          () => (method as (this: unknown, ctx: unknown) => unknown).call(hook.feature, transformContext),
+        );
+      } catch (error) {
+        const message = errorMessage(error);
+        this.logger.warn('transform hook execution failed', {
+          feature: hook.feature.name,
+          method: hook.methodName,
+          message,
+        });
+        await this.recordHookEffect(
+          hook,
+          'error',
+          target,
+          { feature: hook.feature.name, method: hook.methodName, message },
+          input.facts,
+        );
+        continue;
+      }
+      if (returned === undefined) continue;
+      const next = returned as ToolExecResult;
+      let changed: boolean;
+      try {
+        changed = sha256Prefixed(current) !== sha256Prefixed(next);
+      } catch {
+        changed = true;
+      }
+      if (changed) {
+        current = next;
+        await this.recordHookEffect(
+          hook,
+          'rewrite',
+          target,
+          {
+            feature: hook.feature.name,
+            method: hook.methodName,
+            toolName: input.toolName,
+          },
+          input.facts,
+        );
+      }
+    }
+    return current;
+  }
+
+  private snapshotToolArguments(context: Record<string, unknown> | object): string | null {
+    if (!isRecord(context) || !isRecord(context.call)) return null;
+    try {
+      return stableStringify(context.call.arguments ?? {});
+    } catch {
+      return null;
+    }
+  }
+
+  private bindHookContext(
+    hook: RegisteredHook,
+    context: Record<string, unknown> | object,
+  ): Record<string, unknown> | object {
+    if (isRecord(context) && 'context' in context && context.context instanceof Context) {
+      return {
+        ...context,
+        context: withMessageSource(context.context, hook.feature.name),
+      };
+    }
+    return context;
+  }
+
+  private async recordHookEffect(
+    hook: RegisteredHook,
+    effect: HookBehaviorEffect,
+    target: HookEffectTarget,
+    detail: unknown,
+    facts: EventEnvelope[],
+  ): Promise<void> {
+    const result = await this.composition.recordHookEffect(
+      {
+        hookName: `${hook.feature.name}.${hook.methodName}`,
+        effect,
+        target,
+        detail,
+      },
+      this.nextMeta('hook.effect'),
+    );
+    if (result.status === 'rejected') {
+      throw new ThreadHostError(
+        'hook_effect_failed',
+        `hook effect "${effect}" could not be recorded: ${result.message}`,
+        { reason: result.reason, hook: `${hook.feature.name}.${hook.methodName}` },
+      );
+    }
+    if (result.status === 'not_recorded') return;
+    facts.push(result.fact);
+  }
+
+  // ========== 内部：Feature 状态 ==========
+
+  private async captureFeatureStatesInternal(reason: string): Promise<{
+    readonly facts: EventEnvelope[];
+    readonly refs: FeatureStateVersionRef[];
+  }> {
+    const stateful = this.orderedFeatures.filter(
+      (feature) => typeof feature.captureState === 'function',
+    );
+    const facts: EventEnvelope[] = [];
+    const automatic = reason.startsWith('before-decision');
+    const before = automatic ? await this.composition.featureStates() : null;
+    for (const feature of stateful) {
+      if (before) {
+        const versions = before.versions.filter(
+          (version) =>
+            version.featureId === feature.name && version.scope === this.featureStateScope,
+        );
+        const view = before.views.find(
+          (candidate) =>
+            candidate.featureId === feature.name && candidate.scope === this.featureStateScope,
+        );
+        if (
+          versions.length > 0 &&
+          view !== undefined &&
+          (view.status === 'unproven' ||
+            view.status === 'migration_failed' ||
+            view.status === 'stateless')
+        ) {
+          // 上下文变化或恢复失败后的自动捕获不得把缺失的连续性伪装成 live；
+          // 必须由宿主显式 restoreFeatureStates 收敛。
+          continue;
+        }
+      }
+      let state: unknown;
+      try {
+        state = feature.captureState!();
+      } catch (error) {
+        throw new ThreadHostError(
+          'state_capture_failed',
+          `feature "${feature.name}" captureState failed: ${errorMessage(error)}`,
+          { feature: feature.name },
+        );
+      }
+      const result = await this.composition.captureFeatureState(
+        {
+          featureId: feature.name,
+          scope: this.featureStateScope,
+          state,
+          restoreReason: reason,
+        },
+        this.nextMeta('feature.capture'),
+      );
+      if (result.status === 'rejected') {
+        throw new ThreadHostError(
+          'state_capture_failed',
+          `feature "${feature.name}" state capture rejected: ${result.message}`,
+          { feature: feature.name, reason: result.reason },
+        );
+      }
+      facts.push(result.fact);
+    }
+    const projection = await this.composition.featureStates();
+    const statefulNames = new Set(stateful.map((feature) => feature.name));
+    const refs: FeatureStateVersionRef[] = [];
+    for (const view of projection.views) {
+      if (
+        !statefulNames.has(view.featureId) ||
+        view.scope !== this.featureStateScope ||
+        (view.status !== 'live' && view.status !== 'restored') ||
+        view.version === null
+      ) {
+        continue;
+      }
+      refs.push({
+        featureId: view.featureId,
+        scope: view.scope,
+        version: view.version,
+      });
+    }
+    return { facts, refs };
+  }
+
+  // ========== 内部：辅助 ==========
+
+  private authorityRejection(
+    projection: Awaited<ReturnType<ThreadEventStore['readProjection']>>,
+  ): { readonly reason: ThreadEventRejectionReason; readonly message: string } | null {
+    if (projection.archived) {
+      return { reason: 'thread_archived', message: `thread "${this.threadId}" is archived` };
+    }
+    if (projection.runtimeGeneration !== this.generation) {
+      return {
+        reason: 'stale_generation',
+        message: `runtime generation ${this.generation} is not the current generation ${projection.runtimeGeneration}`,
+      };
+    }
+    if (projection.runtimeStatus !== 'running') {
+      return {
+        reason: 'runtime_not_running',
+        message: `thread "${this.threadId}" runtime is stopped`,
+      };
+    }
+    if (projection.headFrozen) {
+      return {
+        reason: 'succession_active',
+        message: `thread "${this.threadId}" head is frozen by succession`,
+      };
+    }
+    if (projection.headSessionId !== this.sessionId) {
+      return {
+        reason: 'session_not_authority',
+        message: `session "${this.sessionId}" is not the authoritative head "${projection.headSessionId}"`,
+      };
+    }
+    return null;
+  }
+
+  private rejectedOutcome(
+    reason: ThreadEventRejectionReason | string,
+    message: string,
+    startedAt: number,
+    inputId: string | null,
+  ): ThreadHostCallOutcome {
+    return {
+      status: 'rejected',
+      reason: String(reason),
+      inputId,
+      response: '',
+      steps: 0,
+      decisionIds: [],
+      toolCallIds: [],
+      facts: [],
+      error: { code: String(reason), message },
+      startedAt,
+      finishedAt: this.now(),
+    };
+  }
+
+  private ensureNotDisposed(): void {
+    if (this.disposed) {
+      throw new ThreadHostError('host_disposed', 'ThreadHost has been disposed');
+    }
+  }
+
+  private makeId(prefix: string): string {
+    this.idCounter += 1;
+    if (this.options.idFactory) {
+      return this.options.idFactory(`${prefix}-${this.idCounter}`);
+    }
+    return `${prefix}-${this.idPrefix}-${this.idCounter}`;
+  }
+
+  private nextMeta(cause: string): RuntimeFactMeta {
+    return {
+      eventId: this.makeId('event'),
+      idempotencyKey: this.makeId('key'),
+      cause,
+    };
+  }
+}
+
+export async function assembleThreadHost(options: ThreadHostOptions): Promise<ThreadHost> {
+  return ThreadHost.assemble(options);
+}

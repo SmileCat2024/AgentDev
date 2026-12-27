@@ -31,8 +31,8 @@
 - **新行为**：0.3.0 以新的公共 API、对象模型、生命周期和存储契约为准，不承诺旧 API、旧 Session 文件或旧 WorkThread 记录可直接使用。
 - **原因**：旧对象关系不能继续约束 Thread-Owned Persistence 的事实所有权和生命周期语义。
 - **依据**：ADR-0002；AgentDevClaw ADR-0079 D1。
-- **验证证据**：WO-01 已落地最小新契约导出与类型检查，WO-02 追加 `ThreadEventStore` / `ThreadOwnedStoreError` 最小导出、可重启存储、快照失效回退与子进程崩溃/并发证据，WO-03 追加接续协议事件/投影/重开收口导出与最小类型面，WO-04 追加 `ThreadRuntime` / `recoverThreadRuntime` / `projectToolOutcomes` / `toolEffectIdempotencyKey` 与运行时/工具契约类型导出，WO-05 追加 `ThreadFeatureComposition` / `projectFeatureStates` / `projectComposition` / `projectDecisions` / `projectHookEffects` / `compositionRevisionDigest` 与 Feature/装配/决策/Hook 契约类型导出，WO-06 追加 `ThreadBindings` / `ThreadCursorReconciler` / `branchThread` / `projectBindings` / `projectThreadBranch` / `threadPrefixDigest` 与 Binding/分支/游标对账契约类型导出，见 [Thread-Owned 事件与存储契约](agentdev-030-thread-owned-event-contract.md)、[Runtime 恢复与工具三态契约](agentdev-030-runtime-tool-contract.md)、[Feature 状态与装配历史契约](agentdev-030-feature-composition-contract.md) 与 [Binding、分支隔离与游标对账契约](agentdev-030-binding-branch-contract.md)；完整导出面、官方包契约测试和旧内部字段依赖检查待补。
-- **状态**：accepted
+- **验证证据**：WO-01 已落地最小新契约导出与类型检查，WO-02 追加 `ThreadEventStore` / `ThreadOwnedStoreError` 最小导出、可重启存储、快照失效回退与子进程崩溃/并发证据，WO-03 追加接续协议事件/投影/重开收口导出与最小类型面，WO-04 追加 `ThreadRuntime` / `recoverThreadRuntime` / `projectToolOutcomes` / `toolEffectIdempotencyKey` 与运行时/工具契约类型导出，WO-05 追加 `ThreadFeatureComposition` / `projectFeatureStates` / `projectComposition` / `projectDecisions` / `projectHookEffects` / `compositionRevisionDigest` 与 Feature/装配/决策/Hook 契约类型导出，WO-06 追加 `ThreadBindings` / `ThreadCursorReconciler` / `branchThread` / `projectBindings` / `projectThreadBranch` / `threadPrefixDigest` 与 Binding/分支/游标对账契约类型导出，见 [Thread-Owned 事件与存储契约](agentdev-030-thread-owned-event-contract.md)、[Runtime 恢复与工具三态契约](agentdev-030-runtime-tool-contract.md)、[Feature 状态与装配历史契约](agentdev-030-feature-composition-contract.md) 与 [Binding、分支隔离与游标对账契约](agentdev-030-binding-branch-contract.md)；WO-07 追加 `ThreadHost` / `ThreadHostAgentFacade` / `assembleThreadHost` / `describeOfficialFeature` / `validateOfficialFeatureAssembly` / `buildOfficialCompositionSpec` 等新公共宿主装配导出，全部官方 workspace 包经 `scripts/verify-official-packages.mjs` 逐包 build/严格 typecheck/真实装配契约测试（含加载来源 `packageName/packageVersion/packageRoot/source` 核销），`host.ts` / `official.ts` 不导入旧 `AgentSession` / `FileSessionStore` / `WorkThread`，见 [官方运行包接入契约与逐包矩阵](agentdev-030-official-package-contract.md)；完整导出面、官方包契约测试和旧内部字段依赖检查已由 WO-07 提供，WO-08 长链路验收仍待完成。
+- **状态**：implemented
 
 ### BC-002：持续工作的持久化根从 Session 提升为 Thread
 
@@ -75,7 +75,7 @@
 - **新行为**：工具和外部副作用显式保留 executed、delivered 和 unknown；unknown 不得静默重做或伪装成确定结果。
 - **原因**：崩溃可能发生在副作用和结果交付之间。
 - **依据**：ADR-0002 不变量 8。
-- **验证证据**：WO-04 已落地 Core 契约与真实可调用接口：`tool.call.started` / `tool.result.stored` / `tool.result.delivered` 证据分离，`unknown` 由崩溃/换代后无结果证据的 started 读取面派生且只能由 `tool.outcome.reconciled` 凭能力方证据显式收敛；`ToolSideEffectAdapter` 提供稳定幂等键与核对证据，外部副作用计数与调用日志位于账本之外。固定判据、独立 reference 与真实 store fast-check、真实子进程屏障覆盖副作用前/执行中/生效后存结果前/存结果后交付前/交付后确认前崩溃及重复恢复不重做，详见 [Runtime 恢复与工具三态契约](agentdev-030-runtime-tool-contract.md) 与 `runtime-contract` / `runtime-properties` / `runtime-process`。官方工具包接入、大面积 Feature 重接与 V6 场景 3 完整长链路（含模型请求与 Binding）仍待 WO-07/WO-08 复验，未标 `verified`。
+- **验证证据**：WO-04 已落地 Core 契约与真实可调用接口：`tool.call.started` / `tool.result.stored` / `tool.result.delivered` 证据分离，`unknown` 由崩溃/换代后无结果证据的 started 读取面派生且只能由 `tool.outcome.reconciled` 凭能力方证据显式收敛；`ToolSideEffectAdapter` 提供稳定幂等键与核对证据，外部副作用计数与调用日志位于账本之外。固定判据、独立 reference 与真实 store fast-check、真实子进程屏障覆盖副作用前/执行中/生效后存结果前/存结果后交付前/交付后确认前崩溃及重复恢复不重做，详见 [Runtime 恢复与工具三态契约](agentdev-030-runtime-tool-contract.md) 与 `runtime-contract` / `runtime-properties` / `runtime-process`。WO-07 追加官方工具包真实接入证据：MCPFeature 真实 stdio 工具执行/结果交付与 server 进程退出后的真实重连，ShellFeature `safe_trash_delete/list` 真实文件移动，ImageReaderFeature 真实 PNG 受管快照注入，AuditFeature ToolUse guard 拒绝/放行与 Hook effect `deny`/`allow` 关联，TTS/WebSearch/Visual 错误边界均经 `ThreadHost` 验证，见 [官方运行包接入契约与逐包矩阵](agentdev-030-official-package-contract.md)；V6 场景 3 完整长链路（含模型请求与 Binding）仍待 WO-08 复验，未标 `verified`。
 - **状态**：implemented
 
 ### BC-006：Feature 业务状态由 Feature 解释，Core 保存版本关系
@@ -97,7 +97,7 @@
 - **新行为**：CompositionRevision 区分声明版本、实现身份、有效行为和模型可见 AX surface；历史决策可以回指当时的装配身份。
 - **原因**：实现、行为和工具表面可能独立变化。
 - **依据**：ADR-0002 不变量 9。
-- **验证证据**：WO-05 已落地 `CompositionRevision` 四维身份（`declaredVersions`、`implementationIdentity`、`behaviorIdentity`、`axSurface`）与 `compositionRevisionDigest`；四维逐一变更分别得到不同摘要与 revision，历史 revision 与决策回指保持稳定；真实可调用 `establishComposition` / `stageCompositionCandidate` / `commitCompositionCandidate(validator)` / `rollbackCompositionCandidate` 实现候选、验证、提交与回退，校验失败或抛错只提交 `composition.revision.rolled_back`，候选绝不投影为有效装配；行为 Hook 允许/拒绝/改写/异常/重试关联具体决策或工具调用，纯观察 `observe` 不落事实且直连契约拒绝；`ThreadEventStore.readComposition` / `readDecisions` / `readHookEffects` 与对应投影从权威前缀重建，重启与旧代 fence、嵌套值隔离已测；固定回归、独立 reference fast-check 与真实 store fast-check 详见 `feature-composition-contract` / `feature-composition-properties` / `feature-composition-store-properties` 与 [Feature 状态与装配历史契约](agentdev-030-feature-composition-contract.md)。WO-07 官方包装配接入与 WO-08 长链路复验仍待完成，未标 `verified`。
+- **验证证据**：WO-05 已落地 `CompositionRevision` 四维身份（`declaredVersions`、`implementationIdentity`、`behaviorIdentity`、`axSurface`）与 `compositionRevisionDigest`；四维逐一变更分别得到不同摘要与 revision，历史 revision 与决策回指保持稳定；真实可调用 `establishComposition` / `stageCompositionCandidate` / `commitCompositionCandidate(validator)` / `rollbackCompositionCandidate` 实现候选、验证、提交与回退，校验失败或抛错只提交 `composition.revision.rolled_back`，候选绝不投影为有效装配；行为 Hook 允许/拒绝/改写/异常/重试关联具体决策或工具调用，纯观察 `observe` 不落事实且直连契约拒绝；`ThreadEventStore.readComposition` / `readDecisions` / `readHookEffects` 与对应投影从权威前缀重建，重启与旧代 fence、嵌套值隔离已测；固定回归、独立 reference fast-check 与真实 store fast-check 详见 `feature-composition-contract` / `feature-composition-properties` / `feature-composition-store-properties` 与 [Feature 状态与装配历史契约](agentdev-030-feature-composition-contract.md)。WO-07 追加官方运行包装配接入证据：`ThreadHost` 从真实 `AgentFeature` 声明与已注册工具构造 `declaredVersions` / `implementationIdentity` / `behaviorIdentity` / `axSurface` 四维身份，摘要一致复用有效 revision，变更走 stage→validate→commit 并保留历史；模型决策记录回指当时 revision，`getDeclaration()` 逐 Feature 核销实际加载来源（`packageName/packageVersion/packageRoot/source`），并修正 audit/audio-feedback/plugin-compat 缺失包信息与 plugin 工具注册、Windows 插件入口导入、visual 配置保留问题，见 [官方运行包接入契约与逐包矩阵](agentdev-030-official-package-contract.md)；WO-08 长链路复验仍待完成，未标 `verified`。
 - **状态**：implemented
 
 ### BC-008：Core 不负责 Claw 产品层和用户数据迁移
@@ -108,8 +108,8 @@
 - **新行为**：AgentDev Core 只提供共同运行语义；Claw UI、IM、桌面、平台路由、数据根和旧数据迁移属于宿主工程。
 - **原因**：框架必须能被多个宿主托管，且 0.3.0 不把旧用户数据作为 Core 正确性的隐含前提。
 - **依据**：ADR-0002；AgentDevClaw ADR-0079 D12、D14。
-- **验证证据**：待补充包依赖审计、宿主替身接入和零旧数据读取检查。
-- **状态**：accepted
+- **验证证据**：WO-07 提供宿主替身接入和零旧数据读取证据：`ThreadHost` / `official.ts` 仅消费 Thread-Owned 公共契约，不导入旧 `AgentSession` / `FileSessionStore` / `WorkThread`；`scripts/verify-official-packages.mjs` 清除 `AGENTDEV_*` / `PROTOCLAW_*` / `XIAOMI_TTS_API_KEY` 环境变量后逐包 build/严格 typecheck/契约测试；Viewer 仅回环、外部平台使用确定性 metadata + `facade.onCall` 替身、模型与网络使用本地确定性替身，不依赖 Claw UI、真实账号或真实网络，见 [官方运行包接入契约与逐包矩阵](agentdev-030-official-package-contract.md)；完整包依赖审计与 WO-08 长链路收口仍待完成，未标 `verified`。
+- **状态**：implemented
 
 ## 维护记录
 
@@ -123,3 +123,4 @@
 | 2026-12-27 | WO-05 Feature 状态版本/视图、迁移恢复降级、装配四维身份与热重载回退、决策历史回指、行为 Hook 关联、值隔离与独立 fast-check/真实 store 证据登记；BC-006/BC-007 标 implemented、未标 verified | [Feature 状态与装配历史契约](agentdev-030-feature-composition-contract.md) |
 | 2026-12-27 | WO-06 Binding 归属/程序与模型已知/恢复核对、分支独立 Thread 与不可变祖先前缀、游标断线对账、快照重放与独立/真实 store fast-check 证据登记；BC-004 标 implemented、BC-001/BC-002 补证据，未标 verified | [Binding、分支隔离与游标对账契约](agentdev-030-binding-branch-contract.md) |
 | 2026-12-27 | WO-06 修复分支谱系可见窗口：分支身份/祖先引用/初始 head 并入 `thread.created` 首事实原子发布，移除事后谱系事件；补真实子进程发布前/后终止、重试 duplicate、并发唯一胜者与冲突证据；登记默认并发 fsync 争用调查与受控并发入口，不调高超时/不减少覆盖 | [Binding、分支隔离与游标对账契约](agentdev-030-binding-branch-contract.md)、[测试并发与 fsync 争用调查](../investigations/2026-12-27-agentdev-030-test-fsync-concurrency.md) |
+| 2026-12-27 | WO-07 落地 `ThreadHost` 公共宿主装配、全部官方 workspace 包逐包真实接入与契约测试、共享生命周期 fast-check、MCP 真实断连重连与受控并发入口；修正 audit/audio/plugin-compat 包信息与 plugin 工具注册/导入、visual 配置保留问题；补逐包加载来源与外部替身/剩余限制矩阵；BC-001、BC-005、BC-007、BC-008 补证据，BC-001/BC-008 标 implemented、未标 verified | [官方运行包接入契约与逐包矩阵](agentdev-030-official-package-contract.md) |

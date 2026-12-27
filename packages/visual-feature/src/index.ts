@@ -157,11 +157,12 @@ export class VisualFeature implements AgentFeature {
       lastForegroundHwnd: null,
     };
     this.config = {
+      ...config,
       baseUrl: config.baseUrl ?? DEFAULT_BASE_URL,
       model: config.model ?? DEFAULT_MODEL,
       advancedBaseUrl: config.advancedVision?.baseUrl ?? DEFAULT_ADVANCED_BASE_URL,
       advancedModel: config.advancedVision?.model ?? DEFAULT_ADVANCED_MODEL,
-      pythonPath: config.pythonPath ?? getDefaultPythonPath(),
+      pythonPath: config.pythonPath ?? getDefaultPythonPath(config.workspaceDir),
       pythonArgs: config.pythonArgs,
       enableWindowInfo: config.enableWindowInfo ?? true,
       checkPythonEnv: config.checkPythonEnv ?? true,

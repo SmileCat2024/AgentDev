@@ -4,11 +4,11 @@
  * 负责加载和管理 OpenClaw 风格的插件
  */
 
-import { fileURLToPath } from 'url';
+import { fileURLToPath, pathToFileURL } from 'url';
 import { resolve } from 'path';
-import { CoreLifecycle } from '@agentdevjs/core';
+import { CoreLifecycle, getPackageInfoFromSource } from '@agentdevjs/core';
 import type { HookDeclarations } from '@agentdevjs/core';
-import type { AgentFeature, FeatureInitContext, FeatureContext } from '@agentdevjs/core';
+import type { AgentFeature, FeatureInitContext, FeatureContext, PackageInfo } from '@agentdevjs/core';
 import type { Tool } from '@agentdevjs/core';
 import { type ToolRegistry } from '@agentdevjs/core';
 import type {
@@ -70,6 +70,18 @@ export class PluginCompatFeature implements AgentFeature {
   /** 注册的工具列表（用于 getAsyncTools） */
   private registeredTools: Tool[] = [];
 
+  /** 初始化上下文；插件在 onInitiate 阶段注册的工具经此进入宿主注册表。 */
+  private initContext?: FeatureInitContext;
+
+  private _packageInfo: PackageInfo | null = null;
+
+  getPackageInfo(): PackageInfo | null {
+    if (!this._packageInfo) {
+      this._packageInfo = getPackageInfoFromSource(this.source);
+    }
+    return this._packageInfo;
+  }
+
   /**
    * 初始化 Feature
    */
@@ -77,6 +89,7 @@ export class PluginCompatFeature implements AgentFeature {
     const config = ctx.featureConfig as PluginCompatConfig | undefined;
     this.enabled = config?.enabled ?? false;
     this.agentId = ctx.agentId;
+    this.initContext = ctx;
 
     if (!this.enabled) {
       return;
@@ -139,9 +152,9 @@ export class PluginCompatFeature implements AgentFeature {
         source: pluginRoot,
       });
 
-      // 动态导入插件入口
+      // 动态导入插件入口（Windows 绝对路径必须转换为 file URL）
       const entryPath = resolve(pluginRoot, manifest.main);
-      const pluginModule = await import(entryPath);
+      const pluginModule = await import(pathToFileURL(entryPath).href);
 
       // 获取插件注册函数
       const registerFn = pluginModule.register || pluginModule.default;
@@ -183,6 +196,8 @@ export class PluginCompatFeature implements AgentFeature {
   private registerTool(pluginId: string, tool: Tool): void {
     // 记录到本地列表
     this.registeredTools.push(tool);
+    // getAsyncTools 先于 onInitiate 被宿主调用，插件工具在初始化阶段直接注册到宿主。
+    this.initContext?.registerTool(tool);
 
     // 如果有 agentToolRegistry，也注册到那里
     if (this.agentToolRegistry) {
@@ -251,6 +266,7 @@ export class PluginCompatFeature implements AgentFeature {
     this.diagnostics.clear();
     this.loadedPlugins.clear();
     this.registeredTools = [];
+    this.initContext = undefined;
   }
 
   getHookDescription(lifecycle: string, methodName: string): string | undefined {

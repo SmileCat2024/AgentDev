@@ -4,7 +4,7 @@
  * 实现兼容 OpenClaw 插件的 API 接口
  */
 
-import { isAbsolute } from 'path';
+import { isAbsolute, resolve } from 'path';
 import type {
   AgentDevOpenClawCompatApi,
   PluginLogger,
@@ -58,8 +58,6 @@ export function createChildLogger(
  * 路径解析器
  */
 export function createPathResolver(pluginRoot: string): (input: string) => string {
-  const { resolve } = require('path');
-
   return (input: string) => {
     // 绝对路径直接返回（跨平台兼容）
     if (isAbsolute(input)) {

@@ -28,7 +28,8 @@ export function createWebFetchTool(): Tool {
       required: ['url'],
     },
     render: { call: 'web-fetch', result: 'web-fetch' },
-    execute: async ({ url }, context) => {
+    execute: async (args, context) => {
+      const url = typeof args.url === 'string' ? args.url : String(args.url ?? '');
       console.log(`[web_fetch] ${url}`);
       const throwAborted = () => {
         // 以标准 AbortError 形状抛出，执行器可据此归类为中断（timeout/user）

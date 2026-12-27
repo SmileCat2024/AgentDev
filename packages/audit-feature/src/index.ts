@@ -20,8 +20,9 @@ import type {
   AgentFeature,
   FeatureInitContext,
   FeatureContext,
+  PackageInfo,
 } from '@agentdevjs/core';
-import { CoreLifecycle } from '@agentdevjs/core';
+import { CoreLifecycle, getPackageInfoFromSource } from '@agentdevjs/core';
 import type { HookDeclarations } from '@agentdevjs/core';
 import type { Tool } from '@agentdevjs/core';
 import type { ToolContext } from '@agentdevjs/core';
@@ -143,6 +144,7 @@ export class AuditFeature implements AgentFeature {
   private db?: Database.Database | null;
   private dbPath: string;
   private logger: any;
+  private _packageInfo: PackageInfo | null = null;
 
   constructor(config: AuditFeatureConfig = {}) {
     this.config = {
@@ -165,6 +167,13 @@ export class AuditFeature implements AgentFeature {
   }
 
   // ========== AgentFeature 接口实现 ==========
+
+  getPackageInfo(): PackageInfo | null {
+    if (!this._packageInfo) {
+      this._packageInfo = getPackageInfoFromSource(this.source);
+    }
+    return this._packageInfo;
+  }
 
   getTools(): Tool[] {
     // AuditFeature 不暴露任何工具

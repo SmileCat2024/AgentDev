@@ -34,6 +34,42 @@ export { branchThread, projectThreadBranch } from './branch.js';
 export type { BranchThreadOptions, BranchThreadResult } from './branch.js';
 
 export { ThreadCursorReconciler } from './cursor.js';
+
+export {
+  ThreadHost,
+  ThreadHostAgentFacade,
+  ThreadHostError,
+  InMemoryThreadHostToolResultArchive,
+  assembleThreadHost,
+} from './host.js';
+export type {
+  ThreadHostAcceptInputResult,
+  ThreadHostCallOutcome,
+  ThreadHostDeclaration,
+  ThreadHostFeatureStateCaptureResult,
+  ThreadHostInputOptions,
+  ThreadHostOptions,
+  ThreadHostPendingInput,
+  ThreadHostRestoreFeatureStateOptions,
+  ThreadHostRestoreFeatureStateResult,
+  ThreadHostRunOptions,
+  ThreadHostToolResultArchive,
+  ThreadHostToolResultEntry,
+} from './host.js';
+
+export {
+  buildOfficialCompositionSpec,
+  describeOfficialFeature,
+  validateOfficialFeatureAssembly,
+} from './official.js';
+export type {
+  OfficialFeatureAssemblyValidation,
+  OfficialFeatureDeclaration,
+  OfficialHookDeclaration,
+  OfficialCompositionInputs,
+  ThreadHostErrorCode,
+  ThreadHostErrorDetails,
+} from './official.js';
 export type {
   ThreadCursorApplyResult,
   ThreadCursorHandlerContext,

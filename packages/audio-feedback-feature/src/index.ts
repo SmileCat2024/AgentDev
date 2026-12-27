@@ -8,8 +8,9 @@ import type {
   FeatureContext,
   FeatureInitContext,
   FeatureStateSnapshot,
+  PackageInfo,
 } from '@agentdevjs/core';
-import { CoreLifecycle } from '@agentdevjs/core';
+import { CoreLifecycle, getPackageInfoFromSource } from '@agentdevjs/core';
 import type { HookDeclarations } from '@agentdevjs/core';
 import type { CallFinishContext } from '@agentdevjs/core';
 import type {
@@ -47,6 +48,7 @@ export class AudioFeedbackFeature implements AgentFeature {
     activeMode: null,
   };
   private logger?: FeatureInitContext['logger'];
+  private _packageInfo: PackageInfo | null = null;
 
   constructor() {
     this.config = {
@@ -59,6 +61,13 @@ export class AudioFeedbackFeature implements AgentFeature {
     this.runtime.volume = this.config.volume;
     this.runtime.audioPath = this.config.audioPath;
     this.runtime.errorAudioPath = this.config.errorAudioPath;
+  }
+
+  getPackageInfo(): PackageInfo | null {
+    if (!this._packageInfo) {
+      this._packageInfo = getPackageInfoFromSource(this.source);
+    }
+    return this._packageInfo;
   }
 
   getFeatureManifest() {

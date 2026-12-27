@@ -8,6 +8,9 @@
 import type {
   EventEnvelope,
   FrameworkControlProjection,
+  RuntimeRecoveredPayload,
+  RuntimeStatus,
+  RuntimeStoppedPayload,
   SessionSuccessorPreparedPayload,
   SessionSuccessorReadyPayload,
   SuccessionFailedPayload,
@@ -19,6 +22,10 @@ import type {
   ThreadHeadAdvancedPayload,
   InputAcceptedPayload,
   InputConsumedPayload,
+  ToolCallStartedPayload,
+  ToolOutcomeReconciledPayload,
+  ToolResultDeliveredPayload,
+  ToolResultStoredPayload,
 } from '../../src/core/thread-owned/index.js';
 import {
   commitThreadEvent,
@@ -32,6 +39,7 @@ export const THREAD_B = 'thread-b';
 interface RequestOptions {
   threadId?: string;
   expectedPosition?: number;
+  expectedGeneration?: number;
   idempotencyKey?: string;
   eventId?: string;
   cause?: string;
@@ -45,6 +53,9 @@ function buildRequest(
   return {
     threadId: options.threadId ?? THREAD_A,
     expectedPosition: options.expectedPosition ?? 1,
+    ...(options.expectedGeneration !== undefined
+      ? { expectedGeneration: options.expectedGeneration }
+      : {}),
     idempotencyKey: options.idempotencyKey ?? `key-${kind}`,
     eventId: options.eventId ?? `evt-${kind}`,
     cause: options.cause ?? 'test',
@@ -152,6 +163,99 @@ export function threadArchived(options: RequestOptions): ThreadEventCommitReques
   return buildRequest(options, 'thread.archived', {});
 }
 
+export function runtimeStopped(
+  options: RequestOptions & { generation: number; reason?: string },
+): ThreadEventCommitRequest {
+  const payload: RuntimeStoppedPayload = {
+    generation: options.generation,
+    reason: options.reason ?? 'stopped',
+  };
+  return buildRequest(options, 'runtime.stopped', payload as unknown as Record<string, unknown>);
+}
+
+export function runtimeRecovered(
+  options: RequestOptions & { fromGeneration: number; generation: number },
+): ThreadEventCommitRequest {
+  const payload: RuntimeRecoveredPayload = {
+    fromGeneration: options.fromGeneration,
+    generation: options.generation,
+  };
+  return buildRequest(options, 'runtime.recovered', payload as unknown as Record<string, unknown>);
+}
+
+export function toolCallStarted(
+  options: RequestOptions & {
+    callId: string;
+    generation: number;
+    sessionId: string;
+    toolName?: string;
+  },
+): ThreadEventCommitRequest {
+  const payload: ToolCallStartedPayload = {
+    callId: options.callId,
+    generation: options.generation,
+    sessionId: options.sessionId,
+    toolName: options.toolName ?? 'controlled-tool',
+  };
+  return buildRequest(options, 'tool.call.started', payload as unknown as Record<string, unknown>);
+}
+
+export function toolResultStored(
+  options: RequestOptions & {
+    callId: string;
+    generation: number;
+    sessionId: string;
+    resultDigest: string;
+  },
+): ThreadEventCommitRequest {
+  const payload: ToolResultStoredPayload = {
+    callId: options.callId,
+    generation: options.generation,
+    sessionId: options.sessionId,
+    resultDigest: options.resultDigest,
+  };
+  return buildRequest(options, 'tool.result.stored', payload as unknown as Record<string, unknown>);
+}
+
+export function toolResultDelivered(
+  options: RequestOptions & { callId: string; generation: number; sessionId: string },
+): ThreadEventCommitRequest {
+  const payload: ToolResultDeliveredPayload = {
+    callId: options.callId,
+    generation: options.generation,
+    sessionId: options.sessionId,
+  };
+  return buildRequest(
+    options,
+    'tool.result.delivered',
+    payload as unknown as Record<string, unknown>,
+  );
+}
+
+export function toolOutcomeReconciled(
+  options: RequestOptions & {
+    callId: string;
+    generation: number;
+    sessionId: string;
+    outcome: 'executed' | 'absent';
+    resultDigest?: string | null;
+  },
+): ThreadEventCommitRequest {
+  const payload: ToolOutcomeReconciledPayload = {
+    callId: options.callId,
+    generation: options.generation,
+    sessionId: options.sessionId,
+    outcome: options.outcome,
+    resultDigest:
+      options.outcome === 'executed' ? (options.resultDigest ?? 'digest-reconciled') : null,
+  };
+  return buildRequest(
+    options,
+    'tool.outcome.reconciled',
+    payload as unknown as Record<string, unknown>,
+  );
+}
+
 /**
  * 独立投影判据：直接扫描事实求最后 head、历史 head、进行中的接续候选、
  * 待处理输入与归档事实，不调用生产投影/提交实现。
@@ -167,7 +271,8 @@ export function oracleProjection(prefix: readonly EventEnvelope[]): FrameworkCon
 
   const threadId = first.threadId;
   let headSessionId = first.payload.initialSessionId;
-  const generation = first.payload.generation;
+  let generation = first.payload.generation;
+  let runtimeStatus: RuntimeStatus = 'running';
   const historicalSessionIds: string[] = [];
   let succession: SuccessionProjection | null = null;
   const acceptedInputIds: string[] = [];
@@ -211,6 +316,13 @@ export function oracleProjection(prefix: readonly EventEnvelope[]): FrameworkCon
       case 'succession.failed':
         succession = null;
         break;
+      case 'runtime.stopped':
+        runtimeStatus = 'stopped';
+        break;
+      case 'runtime.recovered':
+        generation = fact.payload.generation;
+        runtimeStatus = 'running';
+        break;
       case 'input.accepted':
         acceptedInputIds.push(fact.payload.inputId);
         break;
@@ -230,7 +342,7 @@ export function oracleProjection(prefix: readonly EventEnvelope[]): FrameworkCon
     through: prefix.length,
     headSessionId,
     authority:
-      archived || headFrozen
+      archived || headFrozen || runtimeStatus !== 'running'
         ? null
         : { threadId, sessionId: headSessionId, generation },
     pendingInputIds: acceptedInputIds.filter((inputId) => !consumedInputIds.has(inputId)),
@@ -238,6 +350,8 @@ export function oracleProjection(prefix: readonly EventEnvelope[]): FrameworkCon
     headFrozen,
     succession,
     historicalSessionIds,
+    runtimeGeneration: generation,
+    runtimeStatus,
   };
 }
 

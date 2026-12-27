@@ -380,16 +380,20 @@ export type {
   WorkThreadDeliveryOutcome,
 } from './core/workthread/index.js';
 
-// Thread-Owned Persistence 0.3.0 最小事实契约（WO-01）、可重启事件存储（WO-02）与接续协议（WO-03；不接旧运行路径）
+// Thread-Owned Persistence 0.3.0 最小事实契约（WO-01）、可重启事件存储（WO-02）、接续协议（WO-03）与运行时恢复/工具三态（WO-04；不接旧运行路径）
 export {
   ThreadOwnedValidationError,
   ThreadEventStore,
   ThreadOwnedStoreError,
+  ThreadRuntime,
   commitThreadEvent,
   createInputReceipt,
   planSuccessionSettlementAfterReopen,
+  projectToolOutcomes,
   rebuildFrameworkControlProjection,
+  recoverThreadRuntime,
   settleSuccessionAfterReopen,
+  toolEffectIdempotencyKey,
   validateCommittedPrefix,
 } from './core/thread-owned/index.js';
 export type {
@@ -400,7 +404,17 @@ export type {
   InputAcceptedPayload,
   InputConsumedPayload,
   InputReceipt,
+  RuntimeAuthorityCheck,
+  RuntimeBarrier,
+  RuntimeBarrierContext,
+  RuntimeBarrierPhase,
+  RuntimeFactMeta,
   RuntimeGeneration,
+  RuntimeRecoveredPayload,
+  RuntimeRecoveryOptions,
+  RuntimeRecoveryResult,
+  RuntimeStatus,
+  RuntimeStoppedPayload,
   Session,
   SessionSuccessorPreparedPayload,
   SessionSuccessorReadyPayload,
@@ -430,6 +444,23 @@ export type {
   ThreadProjectionRecovery,
   ThreadProjectionRecoverySource,
   ThreadProjectionSnapshotStatus,
+  ThreadRuntimeOptions,
+  ToolCallProjection,
+  ToolCallRunResult,
+  ToolCallStartedPayload,
+  ToolCallStatus,
+  ToolEffectCheckpoint,
+  ToolEffectRequest,
+  ToolEffectResult,
+  ToolOutcomeProjection,
+  ToolOutcomeReconciledPayload,
+  ToolReconcileEvidence,
+  ToolReconcileOutcome,
+  ToolReconcileRequest,
+  ToolReconcileResult,
+  ToolResultDeliveredPayload,
+  ToolResultStoredPayload,
+  ToolSideEffectAdapter,
   SessionId,
 } from './core/thread-owned/index.js';
 

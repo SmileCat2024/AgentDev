@@ -188,7 +188,9 @@
 
 下表的模型列只列已经检查的抽象关系，范围见[模型矩阵](../plans/2026-12-27-agentdev-030-tla-model-matrix.md)。右侧是**待实现**的测试任务，工单见[派发包](../dispatch/agentdev-030-work-order-bundle.md)，场景号对应[验证计划 V6](../plans/2026-12-27-agentdev-030-verification-and-dispatch-plan.md)。模型结果不改变卡片的 `confirmed` 状态。
 
-> WO-01 最小事件契约、WO-02 可重启事件存储/快照/故障证据与 WO-03 Session succession 原子协议、重开收口、快照格式 v2 及限制见 [Thread-Owned 事件与存储契约](agentdev-030-thread-owned-event-contract.md)。WO-03 已提供 INV-002、003、009 的 Core 侧纯函数、真实账本/快照/重放（含 `successionId` Thread 内一次尝试唯一与重开后不可重用）、独立 fast-check、固定回归、竞争唯一胜者与真实子进程屏障崩溃证据，可用于 V6 场景 1、2 的局部实现证据；但仍不改变下表性质卡片状态，也不提前标记 `verified`：WO-04（Runtime 恢复/工具三态）、WO-06（Binding/branch）与 WO-08 长链路复验仍待后续工单。
+> WO-01 最小事件契约、WO-02 可重启事件存储/快照/故障证据与 WO-03 Session succession 原子协议、重开收口、快照格式 v2 及限制见 [Thread-Owned 事件与存储契约](agentdev-030-thread-owned-event-contract.md)。WO-03 已提供 INV-002、003、009 的 Core 侧纯函数、真实账本/快照/重放（含 `successionId` Thread 内一次尝试唯一与重开后不可重用）、独立 fast-check、固定回归、竞争唯一胜者与真实子进程屏障崩溃证据，可用于 V6 场景 1、2 的局部实现证据；但仍不改变下表性质卡片状态，也不提前标记 `verified`：WO-06（Binding/branch）与 WO-08 长链路复验仍待后续工单。
+
+> WO-04 Runtime 恢复、世代 fence 与工具三态的实现契约、快照格式 v4 与限制见 [Runtime 恢复与工具三态契约](agentdev-030-runtime-tool-contract.md)。WO-04 已提供 INV-001、003、010、011 的 Core 侧局部证据：真实可调用的 `recoverThreadRuntime` / `ThreadRuntime` / `executeToolCall` / `reconcileToolCall` / `deliverToolResult` 接口，崩溃/停机恢复生成新 generation 且保持 Thread、当前 Session、Inbox 与接续候选；完整世代隔离覆盖输入、接续、工具、停止与竞争恢复（竞争唯一胜者、迟到旧代请求 `stale_generation` 且不写账本）；工具执行、结果持久化与模型交付证据分离，`unknown` 仅能由能力方核对证据显式收敛，禁止静默重做；真实子进程屏障覆盖副作用前/执行中/生效后存结果前/存结果后交付前/交付后确认前崩溃，外部副作用计数与调用日志位于账本之外并逐项对照，另有独立 reference 与真实 store 两组 fast-check。这些证据可用于 V3 与 V6 场景 3 的 Core 侧部分，但仍不改变上表性质卡片状态，也不提前标记 `verified`：未执行 WO-08 长链路验收，未复跑 TLC（由派发方负责），未覆盖 WO-06 Binding/branch 与宿主认证/租约。
 
 | 性质 | 已检查的有限模型关系 | 实现性质测试的独立判据 | 工单 / V6 场景 |
 |---|---|---|---|

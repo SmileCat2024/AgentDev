@@ -129,6 +129,8 @@ describe('thread-owned event contract (WO-01)', () => {
       headFrozen: false,
       succession: null,
       historicalSessionIds: [],
+      runtimeGeneration: 2,
+      runtimeStatus: 'running',
     });
     expect(created.projection).toEqual(oracleProjection([created.fact]));
     expect(rebuildFrameworkControlProjection([created.fact])).toEqual(oracleProjection([created.fact]));

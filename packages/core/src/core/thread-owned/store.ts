@@ -1,5 +1,5 @@
 /**
- * Thread-Owned Persistence 0.3.0 可重启事实存储（WO-02 / WO-03）。
+ * Thread-Owned Persistence 0.3.0 可重启事实存储（WO-02 / WO-03 / WO-04）。
  *
  * 存储形态：per-thread 目录下按 position 命名的不可变事实文件
  * （`events/<position>.json`）。一次提交先把规范化事实写入临时文件并 fflush，
@@ -7,11 +7,12 @@
  * 已有胜者。该原语在 POSIX 与 Windows 上均由文件系统保证原子性，不需要跨进程
  * 锁，也不会留下半行或半提交事实。
  *
- * 投影快照 `projection.json` 只是缓存：它带格式版本、Thread 绑定、覆盖位置
- * 摘要与内容摘要。读取时只有在摘要和事实前缀都匹配时才用“快照 + 尾部重放”，
- * 否则从已提交事实前缀从零重建并修复缓存。提交路径从不读取快照，幂等、顺序
- * 与归档判定全部来自已提交事实前缀。账本损坏（非法 JSON、缺号、越序、重复键、
- * 跨线程内容等）显式抛出 ThreadOwnedStoreError，不静默截断或回退到缓存。
+ * 投影快照 `projection.json` 只是缓存：它带格式版本（当前 4）、Thread 绑定、
+ * 覆盖位置摘要与内容摘要。读取时只有在摘要和事实前缀都匹配时才用“快照 +
+ * 尾部重放”，否则从已提交事实前缀从零重建并修复缓存。提交路径从不读取快照，
+ * 幂等、顺序、世代 fence 与归档判定全部来自已提交事实前缀。账本损坏（非法
+ * JSON、缺号、越序、重复键、跨线程内容等）显式抛出 ThreadOwnedStoreError，
+ * 不静默截断或回退到缓存。工具三态读取面不进入快照缓存，始终从权威前缀重建。
  */
 
 import { createHash, randomUUID } from 'crypto';
@@ -23,6 +24,7 @@ import {
   applyCommittedFactToState,
   commitThreadEvent,
   projectThreadEventFoldState,
+  projectToolOutcomes,
   scanCommittedPrefix,
 } from './contract.js';
 import type { ThreadEventFoldState } from './contract.js';
@@ -34,6 +36,7 @@ import type {
 import type {
   EventEnvelope,
   FrameworkControlProjection,
+  RuntimeStatus,
   SessionId,
   SuccessionPhase,
   ThreadEventCommitRequest,
@@ -41,6 +44,7 @@ import type {
   ThreadEventKind,
   ThreadEventRejectionReason,
   ThreadId,
+  ToolOutcomeProjection,
 } from './types.js';
 
 export type ThreadEventCommitPhase = 'before-publish' | 'after-publish' | 'after-projection';
@@ -104,7 +108,7 @@ export interface ThreadProjectionRecovery {
   readonly snapshotThrough: number | null;
 }
 
-const SNAPSHOT_FORMAT_VERSION = 3;
+const SNAPSHOT_FORMAT_VERSION = 4;
 const EVENT_FILE_PATTERN = /^([1-9][0-9]*)\.json$/;
 const DIGEST_PATTERN = /^sha256:[0-9a-f]{64}$/;
 const FACT_KEYS = [
@@ -125,12 +129,19 @@ const PAYLOAD_KEYS: Record<ThreadEventKind, readonly string[]> = {
   'session.successor.ready': ['successionId', 'candidateSessionId'],
   'thread.head.advanced': ['successionId', 'fromSessionId', 'toSessionId'],
   'succession.failed': ['successionId', 'candidateSessionId', 'reason'],
+  'runtime.stopped': ['generation', 'reason'],
+  'runtime.recovered': ['fromGeneration', 'generation'],
+  'tool.call.started': ['callId', 'generation', 'sessionId', 'toolName'],
+  'tool.result.stored': ['callId', 'generation', 'sessionId', 'resultDigest'],
+  'tool.result.delivered': ['callId', 'generation', 'sessionId'],
+  'tool.outcome.reconciled': ['callId', 'generation', 'sessionId', 'outcome', 'resultDigest'],
   'thread.archived': [],
 };
 const SNAPSHOT_KEYS = ['formatVersion', 'threadId', 'through', 'prefixDigest', 'state', 'digest'] as const;
 const SNAPSHOT_STATE_KEYS = [
   'headSessionId',
   'generation',
+  'runtimeStatus',
   'archived',
   'succession',
   'usedSuccessionIds',
@@ -142,6 +153,7 @@ const SNAPSHOT_STATE_KEYS = [
 ] as const;
 const SNAPSHOT_SUCCESSION_KEYS = ['successionId', 'candidateSessionId', 'phase'] as const;
 const SUCCESSION_PHASES: readonly SuccessionPhase[] = ['preparing', 'prepared', 'ready'];
+const RUNTIME_STATUSES: readonly RuntimeStatus[] = ['running', 'stopped'];
 
 interface SnapshotSuccessionFields {
   readonly successionId: string;
@@ -152,6 +164,7 @@ interface SnapshotSuccessionFields {
 interface SnapshotStateFields {
   readonly headSessionId: SessionId;
   readonly generation: number;
+  readonly runtimeStatus: RuntimeStatus;
   readonly archived: boolean;
   readonly succession: SnapshotSuccessionFields | null;
   readonly usedSuccessionIds: readonly string[];
@@ -163,7 +176,7 @@ interface SnapshotStateFields {
 }
 
 interface SnapshotFields {
-  readonly formatVersion: 3;
+  readonly formatVersion: 4;
   readonly threadId: ThreadId;
   readonly through: number;
   readonly prefixDigest: string;
@@ -220,6 +233,7 @@ function captureCommitRequest(request: unknown): unknown {
   return {
     threadId: request.threadId,
     expectedPosition: request.expectedPosition,
+    expectedGeneration: request.expectedGeneration,
     idempotencyKey: request.idempotencyKey,
     eventId: request.eventId,
     cause: request.cause,
@@ -285,6 +299,7 @@ function snapshotDigestOf(fields: SnapshotFields): string {
       fields.prefixDigest,
       fields.state.headSessionId,
       fields.state.generation,
+      fields.state.runtimeStatus,
       fields.state.archived,
       fields.state.succession === null
         ? null
@@ -335,6 +350,12 @@ function validateSnapshot(raw: unknown, threadId: ThreadId): SnapshotFile | stri
   const stateRaw = raw.state;
   if (!isNonEmptyString(stateRaw.headSessionId)) return 'snapshot headSessionId is invalid';
   if (!isPositiveSafeInteger(stateRaw.generation)) return 'snapshot generation is invalid';
+  if (
+    typeof stateRaw.runtimeStatus !== 'string'
+    || !RUNTIME_STATUSES.includes(stateRaw.runtimeStatus as RuntimeStatus)
+  ) {
+    return 'snapshot runtimeStatus is invalid';
+  }
   if (typeof stateRaw.archived !== 'boolean') return 'snapshot archived flag is invalid';
 
   let succession: SnapshotSuccessionFields | null = null;
@@ -429,6 +450,7 @@ function validateSnapshot(raw: unknown, threadId: ThreadId): SnapshotFile | stri
     state: {
       headSessionId: stateRaw.headSessionId,
       generation: stateRaw.generation,
+      runtimeStatus: stateRaw.runtimeStatus as RuntimeStatus,
       archived: stateRaw.archived,
       succession,
       usedSuccessionIds,
@@ -457,6 +479,7 @@ function buildSnapshot(
     state: {
       headSessionId: state.headSessionId,
       generation: state.generation,
+      runtimeStatus: state.runtimeStatus,
       archived: state.archived,
       succession: state.succession === null
         ? null
@@ -497,6 +520,7 @@ function snapshotStateMatches(
 ): boolean {
   if (state.headSessionId !== snapshotState.headSessionId) return false;
   if (state.generation !== snapshotState.generation) return false;
+  if (state.runtimeStatus !== snapshotState.runtimeStatus) return false;
   if (state.archived !== snapshotState.archived) return false;
   if (state.succession === null) {
     if (snapshotState.succession !== null) return false;
@@ -775,6 +799,15 @@ export class ThreadEventStore {
   async readProjection(threadId: ThreadId): Promise<FrameworkControlProjection> {
     const recovery = await this.recoverProjection(threadId);
     return recovery.projection;
+  }
+
+  /**
+   * 读取工具三态读取面：始终从已提交事实前缀重建，不读取快照缓存。
+   * 因此不存在“陈旧工具缓存”被当成真相的问题。
+   */
+  async readToolOutcomes(threadId: ThreadId): Promise<ToolOutcomeProjection> {
+    const prefix = await this.readCommittedPrefix(threadId);
+    return projectToolOutcomes(prefix);
   }
 
   /**

@@ -1,7 +1,7 @@
 # AgentDev 0.3.0 Thread-Owned 事件与存储契约（WO-01 / WO-02 / WO-03）
 
 - 日期：2026-12-27
-- 状态：WO-01 最小事件契约、WO-02 可重启事件存储/投影恢复与 WO-03 Session succession 原子协议已实现并带独立判据、性质与故障测试；不把任何性质卡片标记为 `verified`，也不提前标全链验收
+- 状态：WO-01 最小事件契约、WO-02 可重启事件存储/投影恢复与 WO-03 Session succession 原子协议已实现并带独立判据、性质与故障测试；WO-04 Runtime 恢复与工具三态见 [Runtime 恢复与工具三态契约](agentdev-030-runtime-tool-contract.md)。不把任何性质卡片标记为 `verified`，也不提前标全链验收
 - 范围：`packages/core/src/core/thread-owned/`、`packages/core/test/thread-owned/`、`packages/core/src/index.ts` 最小导出
 - 依据：本仓库 ADR-0002；AgentDevClaw-0.3.0 ADR-0079 D8；[WO-01/WO-02/WO-03](../dispatch/agentdev-030-work-order-bundle.md)；INV-001、002、003、005、006、007、009、010；[验证计划 V0/V1/V2/V6 场景 1、2、9](../plans/2026-12-27-agentdev-030-verification-and-dispatch-plan.md)
 - 行为变化：新增 0.3.0 新契约导出面与同 Runtime 接续协议，属于 BC-001、BC-002、BC-003 的局部实现/验证证据；不修改旧 AgentSession、FileSessionStore、WorkThread 运行路径
@@ -99,7 +99,7 @@ WO-01 的类型与纯函数位于 `packages/core/src/core/thread-owned/`，不�
 - **事实层与原子发布**：每条事实先把规范化 JSON 写入 `tmp/` 下唯一临时文件并 `sync`，再用 `fs.link` 原子发布到 `events/<position>.json`。链接成功是唯一提交点；链接 `EEXIST` 表示同一位置已有胜者。不会出现半行、半提交文件或需要恢复的过期锁。`events/` 中只接受匹配 `^[1-9][0-9]*\.json$` 的普通文件，位置必须从 1 连续递增。
 - **请求快照**：`commit(request)` 在任何 `await` 之前同步捕获一次请求值（`threadId`、`expectedPosition`、`idempotencyKey`、`eventId`、`cause`、`kind` 与 payload 浅拷贝，不冻结调用方）。目录布局、契约判定、并发失败后的重判都只使用这一快照；调用方随后修改原对象、替换/修改 payload 或改 `threadId` 不影响本次调用，也不会把 B 线程事实写进 A 账本。
 - **提交与判定**：`commit` 先读取并完整校验已提交事实前缀，再调用 WO-01 `commitThreadEvent`；`duplicate` / 拒绝不写入任何事实文件。投影快照不参与判定。并发同位置竞争由原子链接裁决：唯一胜者发布事实；失败者重新读取前缀，并用同一请求快照再次判定（可能得到 `duplicate`、`out_of_order`、冲突或其它拒绝）。
-- **快照格式与有效性**：`projection.json` 保存 `formatVersion: 3`、`threadId`、`through`、`prefixDigest`（前 `through` 个事实文件原始字节的长度前缀 SHA-256）、折叠状态字段（`headSessionId`、`generation`、`archived`、`succession`（`null` 或 `{ successionId, candidateSessionId, phase }`）、有序 `usedSuccessionIds`、有序 `historicalSessionIds`、有序 `pendingInputIds`、`acceptedInputIds`、`eventIds`、`idempotencyKeys`）与 `digest`（上述字段的规范数组 SHA-256）。读取时先校验结构/类型/唯一性/数量、候选与 head/历史/归档/已用 ID 约束（活动候选的 `successionId` 必须已在 `usedSuccessionIds` 中）、`digest`、`through <= 已提交事实数` 与 `prefixDigest`；随后**独立**用权威事实前缀重新折叠，逐字段对照快照状态（含 succession、已用 `successionId` 集合、历史顺序、pending 顺序与各集合内容）。只有全部吻合才执行“快照 + 尾部重放”；否则快照判为失效/缺失，从零重建并尽力修复缓存（`formatVersion` 不为 3 的旧快照同样按失效回退）。因此摘要自洽但状态错写的缓存不会成为第二真相。提交路径从不读取快照，缓存写入失败也不影响已提交结果。
+- **快照格式与有效性**：`projection.json` 保存 `formatVersion: 4`（WO-04 追加 `runtimeStatus`；历史 v3 快照按失效回退）、`threadId`、`through`、`prefixDigest`（前 `through` 个事实文件原始字节的长度前缀 SHA-256）、折叠状态字段（`headSessionId`、`generation`、`runtimeStatus`、`archived`、`succession`（`null` 或 `{ successionId, candidateSessionId, phase }`）、有序 `usedSuccessionIds`、有序 `historicalSessionIds`、有序 `pendingInputIds`、`acceptedInputIds`、`eventIds`、`idempotencyKeys`）与 `digest`（上述字段的规范数组 SHA-256）。读取时先校验结构/类型/唯一性/数量、候选与 head/历史/归档/已用 ID 约束（活动候选的 `successionId` 必须已在 `usedSuccessionIds` 中）、`digest`、`through <= 已提交事实数` 与 `prefixDigest`；随后**独立**用权威事实前缀重新折叠，逐字段对照快照状态（含 succession、已用 `successionId` 集合、历史顺序、pending 顺序与各集合内容）。只有全部吻合才执行“快照 + 尾部重放”；否则快照判为失效/缺失，从零重建并尽力修复缓存（`formatVersion` 不为 4 的旧快照同样按失效回退）。因此摘要自洽但状态错写的缓存不会成为第二真相。提交路径从不读取快照，缓存写入失败也不影响已提交结果。工具三态读取面不进入快照缓存，始终从已提交前缀重建（见 [Runtime 恢复与工具三态契约](agentdev-030-runtime-tool-contract.md)）。
 - **损坏账本**：非法 JSON、意外/缺失/非连续事件文件名、存储记录或 payload 多余/缺失字段、越序、跨线程、重复幂等键/事件 ID、非法输入迁移等都会抛出 `ThreadOwnedStoreError`（`code = 'corrupted_ledger'`，可带稳定 `reason`），不会静默截断、跳过或让快照掩盖损坏。读取不存在的 Thread 的投影与 WO-01 一致抛 `ThreadOwnedValidationError('missing_thread')`；`readCommittedPrefix` 对无事实 Thread 返回空数组。
 - **隔离与重启**：Thread 目录名使用 `threadId` 的 SHA-256，目录内事实仍校验 `threadId` 归属；不同 Thread 的同位置、同 `eventId`、同 `idempotencyKey` 互不影响。新实例只从已提交事实文件恢复，不依赖旧进程内存或旧 JSON index。
 
@@ -137,7 +137,7 @@ WO-02 的 `ThreadEventStore` 方法：`commit(request)`、`readCommittedPrefix(t
 
 ### WO-01 / WO-02 / WO-03 明确不做
 
-- 不做 WO-04 Runtime crash/recover 新 generation 事件、authority fence 或工具三态；
+- WO-04 Runtime crash/recover 新 generation 事件、authority fence 与工具三态已由 [Runtime 恢复与工具三态契约](agentdev-030-runtime-tool-contract.md) 单独承接，不在本文范围；
 - 不做 WO-05 FeatureStateVersion / CompositionRevision 与 WO-06 Binding / branch；
 - 不实现 V0 草案中 `versionRefs`、`bindingRefs`、`decisions`、`externalEffectCounts` 等后续投影字段；
 - 不改旧 `AgentSession`、`FileSessionStore`、`WorkThread` 或它们的数据格式，也不把这些旧存储升级成新事实账本；
@@ -152,7 +152,7 @@ WO-02 的 `ThreadEventStore` 方法：`commit(request)`、`readCommittedPrefix(t
 - **归档与未收口候选**：`thread.archived` 保留 head 与待处理输入，清空未提交候选并置 `authority = null`，之后不得追加事实（包括 `succession.failed`）。归档后待处理输入是否应转移、清空或只读展示，留给后续工单/裁决；若改变必须更新本文与实现前先走文档决策。
 - **head 事实语义**：`session.head.committed` 已移除；head 只能通过 `succession.requested`/`ready`/`thread.head.advanced` 协议推进。历史 head 通过 `historicalSessionIds` 暴露并禁止复活；候选 Session 可以在新 `successionId` 下重试，但不能等于当前或历史 head；`successionId` 本身在 Thread 内不可重用（含不同候选）。
 - **准备阶段**：`session.successor.prepared` 是可选的显式中间状态；`ready` 允许从 `preparing` 或 `prepared` 进入，要求与 TLA `ThreadSuccession` 的 `Begin → Ready → Commit` 状态序列保持一致；`prepared` 仍不等于可提交，只有 `ready` 才允许 `thread.head.advanced`。
-- **RuntimeGeneration 事件**：当前只在 `thread.created` 记录初始 generation；恢复换代的事实形状、authority 撤销/重授与 fence 规则留待 WO-04。
+- **RuntimeGeneration 事件**：WO-03 只在 `thread.created` 记录初始 generation；恢复换代的事实形状、authority 撤销/重授与 fence 规则在 [WO-04 契约](agentdev-030-runtime-tool-contract.md) 中定义。
 - **幂等键作用域**：当前按 Thread 作用域唯一，独立 Thread 复用同一 key/eventId 互不影响；若宿主需要全局幂等键，必须先裁决再改契约。
 - **幂等内容**：当前比较 `kind + cause + 规范化 payload`，不包含 `expectedPosition` 与 `eventId`。这保证重试在后续提交或归档后仍被识别为 duplicate；若未来需要把 eventId 纳入幂等身份，必须修订契约。重复提交 `thread.head.advanced` 返回 duplicate，不重复写历史。
 - **输入身份与消费归属**：`input.accepted` 的 `inputId` 在 Thread 内一次性使用（pending 或 consumed 后都不得再次接纳），重复接纳返回 `input_conflict`；`input.consumed` 必须声明 `sessionId` 且等于当前 head 且在非冻结期执行，旧 Session 消费返回 `session_not_authority`。
@@ -170,7 +170,7 @@ WO-02 的 `ThreadEventStore` 方法：`commit(request)`、`readCommittedPrefix(t
 | `git diff --check` | 通过：退出码 0（无空白错误） |
 | `npx tsc --noEmit --strict --target ES2022 --module ESNext --moduleResolution bundler --esModuleInterop --skipLibCheck --types vitest/globals,node packages/core/test/thread-owned/*.ts packages/core/test/thread-owned/fixtures/*.ts packages/core/src/core/thread-owned/*.ts` | 通过：退出码 0 |
 
-说明：仓库现有 `packages/core/tsconfig.test.json` 将 `test/**/*` 纳入但继承 `rootDir: ./src`，直接运行会产生既有 `TS6059` 配置错误，与本工单无关；因此测试文件类型另行用上述直接 tsc 命令核对（不修改既有配置）。测试运行器与 fast-check 来自现有依赖；子进程替身使用既有 `tsx` devDependency 经 Node `--import`/`--loader` 加载，不新增依赖。既有 WO-01/WO-02 测试已适配 succession 事件协议（`session.head.committed` 移除、`input.consumed` 声明 `sessionId`、快照 formatVersion 3、投影新增字段），覆盖保持不变。
+说明：仓库现有 `packages/core/tsconfig.test.json` 将 `test/**/*` 纳入但继承 `rootDir: ./src`，直接运行会产生既有 `TS6059` 配置错误，与本工单无关；因此测试文件类型另行用上述直接 tsc 命令核对（不修改既有配置）。测试运行器与 fast-check 来自现有依赖；子进程替身使用既有 `tsx` devDependency 经 Node `--import`/`--loader` 加载，不新增依赖。既有 WO-01/WO-02 测试已适配 succession 事件协议（`session.head.committed` 移除、`input.consumed` 声明 `sessionId`、投影新增字段）与 WO-04 快照 formatVersion 4（追加 `runtimeStatus`，见 [Runtime 恢复与工具三态契约](agentdev-030-runtime-tool-contract.md)），覆盖保持不变。
 
 ### 测试资产与判据
 
@@ -191,8 +191,8 @@ WO-02 的 `ThreadEventStore` 方法：`commit(request)`、`readCommittedPrefix(t
 ### 未验证项（不得据此标记性质 verified）
 
 - INV-002、INV-003、INV-009 仍保持 `confirmed`：WO-03 已提供 Core 事件契约、真实账本、快照/重放、独立 fast-check、固定回归、竞争唯一胜者与真实子进程屏障崩溃的局部实现证据，可用于 V6 场景 1、2 的 Core 侧部分；但未执行 WO-08 的长链路复验，且工具执行、外部结果与 Binding 尚不在本工单范围。
-- INV-005、INV-006、INV-007、INV-010 仍保持 `confirmed`：WO-02/03 的本地存储、进程重启、快照命中/滞后/失效回退、子进程崩溃与同位置并发证据可继续使用；仍未覆盖 WO-04 的 recovery generation/authority fence、工具三态，WO-06 的 Binding、branch，跨主机存储或真实断电。
+- INV-005、INV-006、INV-007、INV-010 仍保持 `confirmed`：WO-02/03 的本地存储、进程重启、快照命中/滞后/失效回退、子进程崩溃与同位置并发证据可继续使用；WO-04 已追加恢复 generation / authority fence / 工具三态局部实现证据（见 [WO-04 契约](agentdev-030-runtime-tool-contract.md)），仍未覆盖 WO-06 的 Binding、branch，跨主机存储或真实断电。
 - 未在本工单复跑 TLA+/TLC；模型矩阵结果仍只是 V0 设计证据。实现状态映射说明：TLA `Begin` 对应 `succession.requested`（`preparing`），`Ready` 对应 `session.successor.ready`（`ready`），`Abort` 对应 `succession.failed`，`Commit` 对应 `thread.head.advanced`；`session.successor.prepared` 是可选中间状态，不引入额外可提交阶段。
-- 未做官方运行包接入、旧数据边界审计或真实断电/网络文件系统测试；`formatVersion` 不为 3 的旧快照按失效回退，不作为兼容输入。
+- 未做官方运行包接入、旧数据边界审计或真实断电/网络文件系统测试；`formatVersion` 不为 4 的旧快照按失效回退，不作为兼容输入。
 - fast-check 未固定 seed；失败时按 fast-check 输出保留 seed、path 与最小命令序列；当前成功运行只证明生成域内行为。成功运行中的确定性到达分支不能外推为随机域之外的保证。
-- 未覆盖边界：最高位置事实文件被删除且无缺号时退化为更短有效历史；`tmp/` 孤儿不自动清理；快照独立校验带来前缀重放成本，不保证加速；事件文件无签名，整段存储被一致性重写不在本工单可信边界内；不自动在读取路径收口候选、不实现候选上下文/模型/工具/Feature 状态构造与校验、不新增 Runtime generation；`sessionId` 与 `successionId` 是调用方声明的身份/持有者约束，不是密码学认证，真实执行权 fencing、旧运行代请求隔离与宿主认证留待 WO-04/宿主适配。
+- 未覆盖边界：最高位置事实文件被删除且无缺号时退化为更短有效历史；`tmp/` 孤儿不自动清理；快照独立校验带来前缀重放成本，不保证加速；事件文件无签名，整段存储被一致性重写不在本工单可信边界内；不自动在读取路径收口候选、不实现候选上下文/模型/工具/Feature 状态构造与校验；`sessionId` 与 `successionId` 是调用方声明的身份/持有者约束，不是密码学认证。Runtime generation 事件、authority fence 与工具三态的实现证据与剩余边界见 [WO-04 契约](agentdev-030-runtime-tool-contract.md)，真实宿主认证与租约仍不在本切片范围。

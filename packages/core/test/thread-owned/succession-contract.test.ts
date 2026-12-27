@@ -1142,7 +1142,7 @@ describe('thread-owned session succession contract (WO-03)', () => {
     const layout = store.layoutFor(THREAD_A);
     const snapshotText = await readFile(layout.snapshotFile, 'utf8');
     expect(JSON.parse(snapshotText)).toMatchObject({
-      formatVersion: 3,
+      formatVersion: 4,
       state: {
         headSessionId: 's2',
         usedSuccessionIds: ['succ-1', 'succ-2'],
@@ -1507,7 +1507,7 @@ describe('thread-owned session succession contract (WO-03)', () => {
     );
     const snapshotAtR2Active = await readFile(layout.snapshotFile, 'utf8');
     expect(JSON.parse(snapshotAtR2Active)).toMatchObject({
-      formatVersion: 3,
+      formatVersion: 4,
       state: { usedSuccessionIds: ['r', 'r2'] },
     });
 
@@ -1631,7 +1631,7 @@ describe('thread-owned session succession contract (WO-03)', () => {
       ),
     ).toMatchObject({ status: 'rejected', reason: 'succession_id_conflict' });
     expect(JSON.parse(await readFile(layout.snapshotFile, 'utf8'))).toMatchObject({
-      formatVersion: 3,
+      formatVersion: 4,
       state: { usedSuccessionIds: ['r', 'r2', 'r3'] },
     });
 
@@ -1655,7 +1655,7 @@ describe('thread-owned session succession contract (WO-03)', () => {
       ),
     ).toMatchObject({ status: 'rejected', reason: 'succession_id_conflict' });
     expect(JSON.parse(await readFile(layout.snapshotFile, 'utf8'))).toMatchObject({
-      formatVersion: 3,
+      formatVersion: 4,
       state: { usedSuccessionIds: ['r', 'r2', 'r3'] },
     });
     void settledProjection;

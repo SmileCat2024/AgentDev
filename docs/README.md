@@ -26,5 +26,5 @@
 - 上位架构裁决：AgentDevClaw-0.3.0 的 `docs/adr/0079-thread-owned-persistence-agentdev-030.md`。
 - 实施蓝图：AgentDevClaw-0.3.0 的 `docs/plans/2026-12-26-thread-owned-persistence-rearchitecture.md`。
 - [框架 ADR 索引](adr/README.md)与[旧 Core 事实调查](investigations/2026-12-27-agentdev-030-core-fact-survey.md)。
-- [行为变化登记册](reference/agentdev-030-behavior-change-register.md)、[不变量目录](reference/agentdev-030-invariant-catalog.md)与 [Thread-Owned 事件与存储契约（WO-01/WO-02/WO-03）](reference/agentdev-030-thread-owned-event-contract.md)。
+- [行为变化登记册](reference/agentdev-030-behavior-change-register.md)、[不变量目录](reference/agentdev-030-invariant-catalog.md)、[Thread-Owned 事件与存储契约（WO-01/WO-02/WO-03）](reference/agentdev-030-thread-owned-event-contract.md)与 [Runtime 恢复与工具三态契约（WO-04）](reference/agentdev-030-runtime-tool-contract.md)。
 - [验证与派发计划](plans/2026-12-27-agentdev-030-verification-and-dispatch-plan.md)与[工单包](dispatch/agentdev-030-work-order-bundle.md)。

@@ -1,8 +1,9 @@
 /**
- * Thread-Owned Persistence 0.3.0 Core 最小事实契约（WO-01 / WO-03）。
+ * Thread-Owned Persistence 0.3.0 Core 最小事实契约（WO-01 / WO-03 / WO-04）。
  *
  * 本模块只定义独立于旧 AgentSession / WorkThread 的最小对象模型、
- * 已提交事件包络、Session succession 事件与 Framework Control Projection
+ * 已提交事件包络、Session succession、Runtime generation 恢复与工具
+ * 三态事件，以及 Framework Control Projection / Tool Outcome Projection
  * 读取面。持久化存储由 WO-02 承接，不改写旧运行路径。
  */
 
@@ -91,6 +92,56 @@ export interface SuccessionFailedPayload {
   readonly reason: string;
 }
 
+/** 运行载体生命周期阶段：只有崩溃/迁移/显式停止后恢复才产生新 generation。 */
+export type RuntimeStatus = 'running' | 'stopped';
+
+export interface RuntimeStoppedPayload {
+  /** 被停止的当前 generation；必须等于已提交 generation。 */
+  readonly generation: number;
+  readonly reason: string;
+}
+
+export interface RuntimeRecoveredPayload {
+  /** 调用方观察到的旧 generation；必须等于已提交 generation。 */
+  readonly fromGeneration: number;
+  /** 新 generation；必须等于 fromGeneration + 1。 */
+  readonly generation: number;
+}
+
+/** 工具调用状态：unknown 由崩溃/换代后无结果证据的 started 派生，必须显式核对收敛。 */
+export type ToolCallStatus = 'started' | 'unknown' | 'stored' | 'delivered' | 'absent';
+
+export type ToolReconcileOutcome = 'executed' | 'absent';
+
+export interface ToolCallStartedPayload {
+  readonly callId: string;
+  readonly generation: number;
+  readonly sessionId: SessionId;
+  readonly toolName: string;
+}
+
+export interface ToolResultStoredPayload {
+  readonly callId: string;
+  readonly generation: number;
+  readonly sessionId: SessionId;
+  readonly resultDigest: string;
+}
+
+export interface ToolResultDeliveredPayload {
+  readonly callId: string;
+  readonly generation: number;
+  readonly sessionId: SessionId;
+}
+
+export interface ToolOutcomeReconciledPayload {
+  readonly callId: string;
+  readonly generation: number;
+  readonly sessionId: SessionId;
+  readonly outcome: ToolReconcileOutcome;
+  /** outcome 为 executed 时必须是实际结果摘要；absent 时为 null。 */
+  readonly resultDigest: string | null;
+}
+
 export interface ThreadEventPayloads {
   readonly 'thread.created': ThreadCreatedPayload;
   readonly 'input.accepted': InputAcceptedPayload;
@@ -100,6 +151,12 @@ export interface ThreadEventPayloads {
   readonly 'session.successor.ready': SessionSuccessorReadyPayload;
   readonly 'thread.head.advanced': ThreadHeadAdvancedPayload;
   readonly 'succession.failed': SuccessionFailedPayload;
+  readonly 'runtime.stopped': RuntimeStoppedPayload;
+  readonly 'runtime.recovered': RuntimeRecoveredPayload;
+  readonly 'tool.call.started': ToolCallStartedPayload;
+  readonly 'tool.result.stored': ToolResultStoredPayload;
+  readonly 'tool.result.delivered': ToolResultDeliveredPayload;
+  readonly 'tool.outcome.reconciled': ToolOutcomeReconciledPayload;
   readonly 'thread.archived': ThreadArchivedPayload;
 }
 
@@ -136,6 +193,12 @@ export type ThreadEventCommitRequest = {
   readonly idempotencyKey: string;
   readonly eventId: string;
   readonly cause: string;
+  /**
+   * 可选世代 fence：调用方声称的当前 Runtime generation。
+   * 提供时必须等于已提交 generation，否则以 `stale_generation` 拒绝，
+   * 旧代请求不追加任何事实。`ThreadRuntime` 的所有调用都会填充该字段。
+   */
+  readonly expectedGeneration?: number;
 } & {
   [K in ThreadEventKind]: {
     readonly kind: K;
@@ -163,7 +226,7 @@ export interface FrameworkControlProjection {
   readonly through: number;
   /** 当前权威 head Session；接续进行中保持旧 head，归档后保留为历史值。 */
   readonly headSessionId: SessionId;
-  /** 当前有效执行权持有者；接续冻结或归档后为 null。 */
+  /** 当前有效执行权持有者；接续冻结、运行时停止或归档后为 null。 */
   readonly authority: Authority | null;
   /** 尚未消费的已接纳输入 ID，按接纳顺序排列。 */
   readonly pendingInputIds: readonly string[];
@@ -174,6 +237,30 @@ export interface FrameworkControlProjection {
   readonly succession: SuccessionProjection | null;
   /** 已退位的旧 head Session，按退位顺序排列；不得再被复活为 head 或候选。 */
   readonly historicalSessionIds: readonly SessionId[];
+  /** 当前 Runtime generation；只在 runtime.recovered 后递增，正常接续不改变。 */
+  readonly runtimeGeneration: number;
+  /** 运行载体阶段；stopped 时撤销执行权，旧代请求被拒绝，直到恢复出新一代。 */
+  readonly runtimeStatus: RuntimeStatus;
+}
+
+/** 单次工具调用在读取面上的状态；unknown 必须由能力方核对后显式收敛。 */
+export interface ToolCallProjection {
+  readonly callId: string;
+  readonly toolName: string;
+  readonly sessionId: SessionId;
+  /** 开始该调用的 Runtime generation。 */
+  readonly generation: number;
+  readonly status: ToolCallStatus;
+  readonly resultDigest: string | null;
+}
+
+/** 工具三态读取面：完全由已提交事实前缀重建，不缓存为第二真相。 */
+export interface ToolOutcomeProjection {
+  readonly threadId: ThreadId;
+  readonly through: number;
+  readonly runtimeGeneration: number;
+  readonly runtimeStatus: RuntimeStatus;
+  readonly calls: readonly ToolCallProjection[];
 }
 
 export type ThreadEventRejectionReason =
@@ -193,7 +280,14 @@ export type ThreadEventRejectionReason =
   | 'succession_not_ready'
   | 'succession_id_conflict'
   | 'session_not_authority'
-  | 'session_history_conflict';
+  | 'session_history_conflict'
+  | 'stale_generation'
+  | 'runtime_not_running'
+  | 'runtime_phase_conflict'
+  | 'runtime_generation_conflict'
+  | 'tool_call_conflict'
+  | 'tool_call_not_found'
+  | 'tool_state_conflict';
 
 export interface ThreadEventRejection {
   readonly status: 'rejected';

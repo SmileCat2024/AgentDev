@@ -1,14 +1,15 @@
 /**
- * Thread-Owned Persistence 0.3.0 最小事实契约（WO-01 / WO-03）。
+ * Thread-Owned Persistence 0.3.0 最小事实契约（WO-01 / WO-03 / WO-04）。
  *
- * 仅暴露新内核需要的最小事件边界、Session succession 收口、校验与派生
- * 投影；不接入旧运行路径。
+ * 仅暴露新内核需要的最小事件边界、Session succession 与 Runtime 恢复、
+ * 工具三态接口、校验与派生投影；不接入旧运行路径。
  */
 
 export {
   ThreadOwnedValidationError,
   commitThreadEvent,
   createInputReceipt,
+  projectToolOutcomes,
   rebuildFrameworkControlProjection,
   validateCommittedPrefix,
 } from './contract.js';
@@ -35,6 +36,30 @@ export type {
   SuccessionReopenSettlementPlan,
 } from './succession.js';
 
+export {
+  ThreadRuntime,
+  recoverThreadRuntime,
+  toolEffectIdempotencyKey,
+} from './runtime.js';
+export type {
+  RuntimeAuthorityCheck,
+  RuntimeBarrier,
+  RuntimeBarrierContext,
+  RuntimeBarrierPhase,
+  RuntimeFactMeta,
+  RuntimeRecoveryOptions,
+  RuntimeRecoveryResult,
+  ThreadRuntimeOptions,
+  ToolCallRunResult,
+  ToolEffectCheckpoint,
+  ToolEffectRequest,
+  ToolEffectResult,
+  ToolReconcileEvidence,
+  ToolReconcileRequest,
+  ToolReconcileResult,
+  ToolSideEffectAdapter,
+} from './runtime.js';
+
 export type {
   Authority,
   CommittedPrefixValidation,
@@ -44,6 +69,9 @@ export type {
   InputConsumedPayload,
   InputReceipt,
   RuntimeGeneration,
+  RuntimeRecoveredPayload,
+  RuntimeStatus,
+  RuntimeStoppedPayload,
   Session,
   SessionSuccessorPreparedPayload,
   SessionSuccessorReadyPayload,
@@ -63,4 +91,12 @@ export type {
   ThreadHeadAdvancedPayload,
   ThreadId,
   SessionId,
+  ToolCallProjection,
+  ToolCallStartedPayload,
+  ToolCallStatus,
+  ToolOutcomeProjection,
+  ToolOutcomeReconciledPayload,
+  ToolReconcileOutcome,
+  ToolResultDeliveredPayload,
+  ToolResultStoredPayload,
 } from './types.js';

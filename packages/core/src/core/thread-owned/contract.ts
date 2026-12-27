@@ -1,9 +1,10 @@
 /**
- * Thread-Owned Persistence 0.3.0 Core 最小事件边界（WO-01 / WO-03）。
+ * Thread-Owned Persistence 0.3.0 Core 最小事件边界（WO-01 / WO-03 / WO-04）。
  *
- * 提供纯函数形式的已提交前缀校验、幂等/顺序/归属判定、Session succession
- * 状态机与确定性控制投影。所有投影都从已提交事实前缀重新求出，不接受
- * 外部投影或内存状态作为写入依据；持久化存储与重启回放由 WO-02 承接。
+ * 提供纯函数形式的已提交前缀校验、幂等/顺序/归属判定、Session succession、
+ * Runtime generation 恢复与工具三态状态机、世代 fence 与确定性投影。所有
+ * 投影都从已提交事实前缀重新求出，不接受外部投影或内存状态作为写入依据；
+ * 持久化存储与重启回放由 WO-02 承接。
  */
 
 import type {
@@ -13,6 +14,9 @@ import type {
   InputAcceptedPayload,
   InputConsumedPayload,
   InputReceipt,
+  RuntimeRecoveredPayload,
+  RuntimeStatus,
+  RuntimeStoppedPayload,
   SessionSuccessorPreparedPayload,
   SessionSuccessorReadyPayload,
   SuccessionFailedPayload,
@@ -27,6 +31,13 @@ import type {
   ThreadEventRejectionReason,
   ThreadHeadAdvancedPayload,
   ThreadId,
+  ToolCallProjection,
+  ToolCallStartedPayload,
+  ToolCallStatus,
+  ToolOutcomeProjection,
+  ToolOutcomeReconciledPayload,
+  ToolResultDeliveredPayload,
+  ToolResultStoredPayload,
 } from './types.js';
 
 /** 非预期的事件契约输入（损坏前缀、非法类型等）以显式错误拒绝。 */
@@ -60,10 +71,24 @@ export interface SuccessionFoldState {
   phase: SuccessionPhase;
 }
 
+/** 折叠状态中的工具调用原始事实；unknown 不在事实中伪造，只由读取面派生。 */
+export interface ToolCallFoldState {
+  readonly callId: string;
+  readonly toolName: string;
+  readonly sessionId: string;
+  /** 开始该调用的 Runtime generation。 */
+  readonly generation: number;
+  status: 'started' | 'stored' | 'delivered' | 'absent';
+  resultDigest: string | null;
+}
+
 export interface ThreadEventFoldState {
   readonly threadId: ThreadId;
   headSessionId: string;
-  readonly generation: number;
+  /** 当前 Runtime generation；只能由 runtime.recovered 递增。 */
+  generation: number;
+  /** 运行载体阶段；stopped 时撤销执行权并拒绝旧代写入。 */
+  runtimeStatus: RuntimeStatus;
   archived: boolean;
   /** 进行中的接续候选；未提交候选不成为 head。 */
   succession: SuccessionFoldState | null;
@@ -75,6 +100,8 @@ export interface ThreadEventFoldState {
   readonly pendingInputIds: Set<string>;
   /** 已接纳过的输入 ID（pending 或已消费），阻止二次接纳。 */
   readonly acceptedInputIds: Set<string>;
+  /** 工具调用状态；按开始顺序保存，callId 在 Thread 内唯一。 */
+  readonly toolCalls: Map<string, ToolCallFoldState>;
   readonly eventIds: Set<string>;
   readonly idempotencyKeys: Set<string>;
   readonly factsByIdempotencyKey: Map<string, EventEnvelope>;
@@ -111,6 +138,12 @@ const EVENT_KINDS: ReadonlySet<string> = new Set<ThreadEventKind>([
   'session.successor.ready',
   'thread.head.advanced',
   'succession.failed',
+  'runtime.stopped',
+  'runtime.recovered',
+  'tool.call.started',
+  'tool.result.stored',
+  'tool.result.delivered',
+  'tool.outcome.reconciled',
   'thread.archived',
 ]);
 
@@ -298,6 +331,153 @@ function normalizePayload(kind: unknown, payload: unknown): NormalizedPayloadRes
         },
       };
     }
+    case 'runtime.stopped': {
+      if (!isPositiveInteger(payload.generation)) {
+        return { ok: false, message: 'runtime.stopped.generation must be a positive safe integer' };
+      }
+      if (!isNonEmptyString(payload.reason)) {
+        return { ok: false, message: 'runtime.stopped.reason must be a non-empty string' };
+      }
+      return {
+        ok: true,
+        kind,
+        payload: { generation: payload.generation, reason: payload.reason },
+      };
+    }
+    case 'runtime.recovered': {
+      if (!isPositiveInteger(payload.fromGeneration)) {
+        return { ok: false, message: 'runtime.recovered.fromGeneration must be a positive safe integer' };
+      }
+      if (!isPositiveInteger(payload.generation)) {
+        return { ok: false, message: 'runtime.recovered.generation must be a positive safe integer' };
+      }
+      return {
+        ok: true,
+        kind,
+        payload: {
+          fromGeneration: payload.fromGeneration,
+          generation: payload.generation,
+        },
+      };
+    }
+    case 'tool.call.started': {
+      if (!isNonEmptyString(payload.callId)) {
+        return { ok: false, message: 'tool.call.started.callId must be a non-empty string' };
+      }
+      if (!isPositiveInteger(payload.generation)) {
+        return { ok: false, message: 'tool.call.started.generation must be a positive safe integer' };
+      }
+      if (!isNonEmptyString(payload.sessionId)) {
+        return { ok: false, message: 'tool.call.started.sessionId must be a non-empty string' };
+      }
+      if (!isNonEmptyString(payload.toolName)) {
+        return { ok: false, message: 'tool.call.started.toolName must be a non-empty string' };
+      }
+      return {
+        ok: true,
+        kind,
+        payload: {
+          callId: payload.callId,
+          generation: payload.generation,
+          sessionId: payload.sessionId,
+          toolName: payload.toolName,
+        },
+      };
+    }
+    case 'tool.result.stored': {
+      if (!isNonEmptyString(payload.callId)) {
+        return { ok: false, message: 'tool.result.stored.callId must be a non-empty string' };
+      }
+      if (!isPositiveInteger(payload.generation)) {
+        return { ok: false, message: 'tool.result.stored.generation must be a positive safe integer' };
+      }
+      if (!isNonEmptyString(payload.sessionId)) {
+        return { ok: false, message: 'tool.result.stored.sessionId must be a non-empty string' };
+      }
+      if (!isNonEmptyString(payload.resultDigest)) {
+        return { ok: false, message: 'tool.result.stored.resultDigest must be a non-empty string' };
+      }
+      return {
+        ok: true,
+        kind,
+        payload: {
+          callId: payload.callId,
+          generation: payload.generation,
+          sessionId: payload.sessionId,
+          resultDigest: payload.resultDigest,
+        },
+      };
+    }
+    case 'tool.result.delivered': {
+      if (!isNonEmptyString(payload.callId)) {
+        return { ok: false, message: 'tool.result.delivered.callId must be a non-empty string' };
+      }
+      if (!isPositiveInteger(payload.generation)) {
+        return { ok: false, message: 'tool.result.delivered.generation must be a positive safe integer' };
+      }
+      if (!isNonEmptyString(payload.sessionId)) {
+        return { ok: false, message: 'tool.result.delivered.sessionId must be a non-empty string' };
+      }
+      return {
+        ok: true,
+        kind,
+        payload: {
+          callId: payload.callId,
+          generation: payload.generation,
+          sessionId: payload.sessionId,
+        },
+      };
+    }
+    case 'tool.outcome.reconciled': {
+      if (!isNonEmptyString(payload.callId)) {
+        return { ok: false, message: 'tool.outcome.reconciled.callId must be a non-empty string' };
+      }
+      if (!isPositiveInteger(payload.generation)) {
+        return { ok: false, message: 'tool.outcome.reconciled.generation must be a positive safe integer' };
+      }
+      if (!isNonEmptyString(payload.sessionId)) {
+        return { ok: false, message: 'tool.outcome.reconciled.sessionId must be a non-empty string' };
+      }
+      if (payload.outcome !== 'executed' && payload.outcome !== 'absent') {
+        return { ok: false, message: 'tool.outcome.reconciled.outcome must be "executed" or "absent"' };
+      }
+      if (payload.outcome === 'executed') {
+        if (!isNonEmptyString(payload.resultDigest)) {
+          return {
+            ok: false,
+            message: 'tool.outcome.reconciled.resultDigest must be a non-empty string when executed',
+          };
+        }
+        return {
+          ok: true,
+          kind,
+          payload: {
+            callId: payload.callId,
+            generation: payload.generation,
+            sessionId: payload.sessionId,
+            outcome: 'executed',
+            resultDigest: payload.resultDigest,
+          },
+        };
+      }
+      if (payload.resultDigest !== null) {
+        return {
+          ok: false,
+          message: 'tool.outcome.reconciled.resultDigest must be null when absent',
+        };
+      }
+      return {
+        ok: true,
+        kind,
+        payload: {
+          callId: payload.callId,
+          generation: payload.generation,
+          sessionId: payload.sessionId,
+          outcome: 'absent',
+          resultDigest: null,
+        },
+      };
+    }
     case 'thread.archived': {
       return { ok: true, kind, payload: {} };
     }
@@ -342,6 +522,36 @@ function payloadSignature(kind: ThreadEventKind, payload: unknown): string {
     case 'succession.failed': {
       const value = normalized.payload as SuccessionFailedPayload;
       return JSON.stringify([value.successionId, value.candidateSessionId, value.reason]);
+    }
+    case 'runtime.stopped': {
+      const value = normalized.payload as RuntimeStoppedPayload;
+      return JSON.stringify([value.generation, value.reason]);
+    }
+    case 'runtime.recovered': {
+      const value = normalized.payload as RuntimeRecoveredPayload;
+      return JSON.stringify([value.fromGeneration, value.generation]);
+    }
+    case 'tool.call.started': {
+      const value = normalized.payload as ToolCallStartedPayload;
+      return JSON.stringify([value.callId, value.generation, value.sessionId, value.toolName]);
+    }
+    case 'tool.result.stored': {
+      const value = normalized.payload as ToolResultStoredPayload;
+      return JSON.stringify([value.callId, value.generation, value.sessionId, value.resultDigest]);
+    }
+    case 'tool.result.delivered': {
+      const value = normalized.payload as ToolResultDeliveredPayload;
+      return JSON.stringify([value.callId, value.generation, value.sessionId]);
+    }
+    case 'tool.outcome.reconciled': {
+      const value = normalized.payload as ToolOutcomeReconciledPayload;
+      return JSON.stringify([
+        value.callId,
+        value.generation,
+        value.sessionId,
+        value.outcome,
+        value.resultDigest,
+      ]);
     }
     case 'thread.archived':
       return '{}';
@@ -407,7 +617,7 @@ export function projectThreadEventFoldState(
         })
       : null;
   const authority =
-    state.archived || headFrozen
+    state.archived || headFrozen || state.runtimeStatus !== 'running'
       ? null
       : Object.freeze({
           threadId: state.threadId,
@@ -424,7 +634,95 @@ export function projectThreadEventFoldState(
     headFrozen,
     succession,
     historicalSessionIds,
+    runtimeGeneration: state.generation,
+    runtimeStatus: state.runtimeStatus,
   });
+}
+
+/**
+ * 工具调用的读取面状态。
+ *
+ * 崩溃不会追加业务事实：`started` 调用一旦跨越运行时停止或 generation 变化
+ * （或线程归档），其结果证据不足，读取面派生为 `unknown`，必须由能力方核对
+ * 显式收敛，不能自动视为成功、失败或可重做。
+ */
+function effectiveToolCallStatus(
+  state: ThreadEventFoldState,
+  call: ToolCallFoldState,
+): ToolCallStatus {
+  if (call.status !== 'started') {
+    return call.status;
+  }
+  if (state.archived || state.runtimeStatus === 'stopped' || state.generation !== call.generation) {
+    return 'unknown';
+  }
+  return 'started';
+}
+
+/** 工具三态读取面：完全从已提交事实前缀重建，不依赖或写入快照缓存。 */
+export function projectToolOutcomes(prefix: readonly EventEnvelope[]): ToolOutcomeProjection {
+  const scan = scanCommittedPrefix(prefix);
+  if (!scan.ok) {
+    throw new ThreadOwnedValidationError(scan.reason, scan.message);
+  }
+  const calls: ToolCallProjection[] = [];
+  for (const call of scan.state.toolCalls.values()) {
+    calls.push(
+      Object.freeze({
+        callId: call.callId,
+        toolName: call.toolName,
+        sessionId: call.sessionId,
+        generation: call.generation,
+        status: effectiveToolCallStatus(scan.state, call),
+        resultDigest: call.resultDigest,
+      }),
+    );
+  }
+  return Object.freeze({
+    threadId: scan.threadId,
+    through: prefix.length,
+    runtimeGeneration: scan.state.generation,
+    runtimeStatus: scan.state.runtimeStatus,
+    calls: Object.freeze(calls),
+  });
+}
+
+/** 工具/运行时绑定事件的统一执行权校验：运行中、当前 generation、未冻结、当前 head。 */
+function checkRuntimeBoundAuthority(
+  state: ThreadEventFoldState,
+  generation: number,
+  sessionId: string,
+  where: string,
+): ApplyStateResult {
+  if (state.runtimeStatus !== 'running') {
+    return {
+      ok: false,
+      reason: 'runtime_not_running',
+      message: `${where} requires a running runtime (runtime is stopped)`,
+    };
+  }
+  if (generation !== state.generation) {
+    return {
+      ok: false,
+      reason: 'stale_generation',
+      message: `${where} generation ${generation} is not the current runtime generation ${state.generation}`,
+    };
+  }
+  if (state.succession !== null) {
+    return {
+      ok: false,
+      reason: 'succession_active',
+      message: `${where} cannot run while head is frozen by succession "${state.succession.successionId}"`,
+    };
+  }
+  if (sessionId !== state.headSessionId) {
+    return {
+      ok: false,
+      reason: 'session_not_authority',
+      message: `${where} session "${sessionId}" is not the authoritative head "${state.headSessionId}"`,
+    };
+  }
+  return { ok: true };
 }
 
 /**
@@ -447,6 +745,13 @@ function applyPayloadToState(
     }
     case 'succession.requested': {
       const value = payload as SuccessionRequestedPayload;
+      if (state.runtimeStatus !== 'running') {
+        return {
+          ok: false,
+          reason: 'runtime_not_running',
+          message: `${where} requests succession while runtime is stopped`,
+        };
+      }
       if (state.usedSuccessionIds.has(value.successionId)) {
         return {
           ok: false,
@@ -481,6 +786,13 @@ function applyPayloadToState(
     }
     case 'session.successor.prepared': {
       const value = payload as SessionSuccessorPreparedPayload;
+      if (state.runtimeStatus !== 'running') {
+        return {
+          ok: false,
+          reason: 'runtime_not_running',
+          message: `${where} prepares successor while runtime is stopped`,
+        };
+      }
       const active = state.succession;
       if (active === null) {
         return {
@@ -511,6 +823,13 @@ function applyPayloadToState(
     }
     case 'session.successor.ready': {
       const value = payload as SessionSuccessorReadyPayload;
+      if (state.runtimeStatus !== 'running') {
+        return {
+          ok: false,
+          reason: 'runtime_not_running',
+          message: `${where} marks successor ready while runtime is stopped`,
+        };
+      }
       const active = state.succession;
       if (active === null) {
         return {
@@ -541,6 +860,13 @@ function applyPayloadToState(
     }
     case 'thread.head.advanced': {
       const value = payload as ThreadHeadAdvancedPayload;
+      if (state.runtimeStatus !== 'running') {
+        return {
+          ok: false,
+          reason: 'runtime_not_running',
+          message: `${where} advances head while runtime is stopped`,
+        };
+      }
       const active = state.succession;
       if (active === null) {
         return {
@@ -584,6 +910,13 @@ function applyPayloadToState(
     }
     case 'succession.failed': {
       const value = payload as SuccessionFailedPayload;
+      if (state.runtimeStatus !== 'running') {
+        return {
+          ok: false,
+          reason: 'runtime_not_running',
+          message: `${where} fails succession while runtime is stopped`,
+        };
+      }
       const active = state.succession;
       if (active === null) {
         return {
@@ -605,6 +938,159 @@ function applyPayloadToState(
       state.succession = null;
       return { ok: true };
     }
+    case 'runtime.stopped': {
+      const value = payload as RuntimeStoppedPayload;
+      if (value.generation !== state.generation) {
+        return {
+          ok: false,
+          reason: 'stale_generation',
+          message: `${where} stops generation ${value.generation}, current is ${state.generation}`,
+        };
+      }
+      if (state.runtimeStatus !== 'running') {
+        return {
+          ok: false,
+          reason: 'runtime_phase_conflict',
+          message: `${where} cannot stop a runtime that is already stopped`,
+        };
+      }
+      state.runtimeStatus = 'stopped';
+      return { ok: true };
+    }
+    case 'runtime.recovered': {
+      const value = payload as RuntimeRecoveredPayload;
+      if (value.fromGeneration !== state.generation) {
+        return {
+          ok: false,
+          reason: 'stale_generation',
+          message: `${where} recovers from generation ${value.fromGeneration}, current is ${state.generation}`,
+        };
+      }
+      if (value.generation !== state.generation + 1) {
+        return {
+          ok: false,
+          reason: 'runtime_generation_conflict',
+          message: `${where} must recover to generation ${state.generation + 1}, got ${value.generation}`,
+        };
+      }
+      state.generation = value.generation;
+      state.runtimeStatus = 'running';
+      return { ok: true };
+    }
+    case 'tool.call.started': {
+      const value = payload as ToolCallStartedPayload;
+      const authority = checkRuntimeBoundAuthority(
+        state,
+        value.generation,
+        value.sessionId,
+        where,
+      );
+      if (!authority.ok) return authority;
+      if (state.toolCalls.has(value.callId)) {
+        return {
+          ok: false,
+          reason: 'tool_call_conflict',
+          message: `${where} reuses tool callId "${value.callId}"`,
+        };
+      }
+      state.toolCalls.set(value.callId, {
+        callId: value.callId,
+        toolName: value.toolName,
+        sessionId: value.sessionId,
+        generation: value.generation,
+        status: 'started',
+        resultDigest: null,
+      });
+      return { ok: true };
+    }
+    case 'tool.result.stored': {
+      const value = payload as ToolResultStoredPayload;
+      const authority = checkRuntimeBoundAuthority(
+        state,
+        value.generation,
+        value.sessionId,
+        where,
+      );
+      if (!authority.ok) return authority;
+      const call = state.toolCalls.get(value.callId);
+      if (!call) {
+        return {
+          ok: false,
+          reason: 'tool_call_not_found',
+          message: `${where} stores a result for unknown tool call "${value.callId}"`,
+        };
+      }
+      if (effectiveToolCallStatus(state, call) !== 'started') {
+        return {
+          ok: false,
+          reason: 'tool_state_conflict',
+          message: `${where} cannot store a result while tool call "${value.callId}" is not in started state`,
+        };
+      }
+      call.status = 'stored';
+      call.resultDigest = value.resultDigest;
+      return { ok: true };
+    }
+    case 'tool.result.delivered': {
+      const value = payload as ToolResultDeliveredPayload;
+      const authority = checkRuntimeBoundAuthority(
+        state,
+        value.generation,
+        value.sessionId,
+        where,
+      );
+      if (!authority.ok) return authority;
+      const call = state.toolCalls.get(value.callId);
+      if (!call) {
+        return {
+          ok: false,
+          reason: 'tool_call_not_found',
+          message: `${where} delivers a result for unknown tool call "${value.callId}"`,
+        };
+      }
+      if (call.status !== 'stored') {
+        return {
+          ok: false,
+          reason: 'tool_state_conflict',
+          message: `${where} cannot deliver a result while tool call "${value.callId}" is not stored`,
+        };
+      }
+      call.status = 'delivered';
+      return { ok: true };
+    }
+    case 'tool.outcome.reconciled': {
+      const value = payload as ToolOutcomeReconciledPayload;
+      const authority = checkRuntimeBoundAuthority(
+        state,
+        value.generation,
+        value.sessionId,
+        where,
+      );
+      if (!authority.ok) return authority;
+      const call = state.toolCalls.get(value.callId);
+      if (!call) {
+        return {
+          ok: false,
+          reason: 'tool_call_not_found',
+          message: `${where} reconciles an unknown tool call "${value.callId}"`,
+        };
+      }
+      if (effectiveToolCallStatus(state, call) !== 'unknown') {
+        return {
+          ok: false,
+          reason: 'tool_state_conflict',
+          message: `${where} can only reconcile a tool call whose outcome is unknown`,
+        };
+      }
+      if (value.outcome === 'executed') {
+        call.status = 'stored';
+        call.resultDigest = value.resultDigest;
+      } else {
+        call.status = 'absent';
+        call.resultDigest = null;
+      }
+      return { ok: true };
+    }
     case 'input.accepted': {
       const value = payload as InputAcceptedPayload;
       if (state.acceptedInputIds.has(value.inputId)) {
@@ -620,6 +1106,13 @@ function applyPayloadToState(
     }
     case 'input.consumed': {
       const value = payload as InputConsumedPayload;
+      if (state.runtimeStatus !== 'running') {
+        return {
+          ok: false,
+          reason: 'runtime_not_running',
+          message: `${where} cannot consume input while runtime is stopped`,
+        };
+      }
       if (state.succession !== null) {
         return {
           ok: false,
@@ -792,12 +1285,14 @@ export function applyCommittedFactToState(
       threadId: factThreadId,
       headSessionId: createdPayload.initialSessionId,
       generation: createdPayload.generation,
+      runtimeStatus: 'running',
       archived: false,
       succession: null,
       usedSuccessionIds: new Set<string>(),
       historicalSessionIds: new Set<string>(),
       pendingInputIds: new Set<string>(),
       acceptedInputIds: new Set<string>(),
+      toolCalls: new Map(),
       eventIds: new Set<string>([fact.eventId]),
       idempotencyKeys: new Set<string>([fact.idempotencyKey]),
       factsByIdempotencyKey: new Map<string, EventEnvelope>([[fact.idempotencyKey, fact]]),
@@ -966,6 +1461,18 @@ export function commitThreadEvent(
     }
   }
 
+  if (state !== null && request.expectedGeneration !== undefined) {
+    if (!isPositiveInteger(request.expectedGeneration)) {
+      return reject('invalid_event', 'expectedGeneration must be a positive safe integer');
+    }
+    if (request.expectedGeneration !== state.generation) {
+      return reject(
+        'stale_generation',
+        `expected generation ${state.generation}, got ${describeValue(request.expectedGeneration)}`,
+      );
+    }
+  }
+
   const expectedPosition = committedPrefix.length + 1;
 
   if (state === null) {
@@ -1015,12 +1522,14 @@ export function commitThreadEvent(
       threadId: fact.threadId,
       headSessionId: createdPayload.initialSessionId,
       generation: createdPayload.generation,
+      runtimeStatus: 'running',
       archived: false,
       succession: null,
       usedSuccessionIds: new Set<string>(),
       historicalSessionIds: new Set<string>(),
       pendingInputIds: new Set<string>(),
       acceptedInputIds: new Set<string>(),
+      toolCalls: new Map(),
       eventIds: new Set<string>([fact.eventId]),
       idempotencyKeys: new Set<string>([fact.idempotencyKey]),
       factsByIdempotencyKey: new Map<string, EventEnvelope>([[fact.idempotencyKey, fact]]),

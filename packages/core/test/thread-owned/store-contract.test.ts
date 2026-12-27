@@ -212,6 +212,7 @@ interface SnapshotJson {
   state: {
     headSessionId: string;
     generation: number;
+    runtimeStatus: string;
     archived: boolean;
     succession: {
       successionId: string;
@@ -239,6 +240,7 @@ function recomputeSnapshotDigest(snapshot: Omit<SnapshotJson, 'digest'>): string
       snapshot.prefixDigest,
       snapshot.state.headSessionId,
       snapshot.state.generation,
+      snapshot.state.runtimeStatus,
       snapshot.state.archived,
       snapshot.state.succession === null
         ? null

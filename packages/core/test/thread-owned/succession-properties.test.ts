@@ -111,6 +111,8 @@ function buildProjection(ref: RefState, through: number): FrameworkControlProjec
     headFrozen,
     succession: ref.succession === null ? null : { ...ref.succession },
     historicalSessionIds: [...ref.history],
+    runtimeGeneration: ref.generation,
+    runtimeStatus: 'running',
   };
 }
 

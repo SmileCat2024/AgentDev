@@ -22,6 +22,8 @@ import {
   Decision,
   ThreadEventStore,
   type AgentFeature,
+  type Context,
+  type ContextBoundaryV2,
   type DecisionResult,
   type HookDeclarations,
   type LLMClient,
@@ -385,6 +387,77 @@ export class HookBehaviorFeature implements AgentFeature {
 
   observeCallStart(): void {
     this.observed += 1;
+  }
+}
+
+/** 在第二次模型请求的 StepStart 触发确定性屏障/故障窗口（工具结果已存且待确认）。 */
+export class StepStartGateFeature implements AgentFeature {
+  readonly name = 'wo08-step-gate';
+  readonly description = 'WO-08 step start barrier probe';
+  static hooks: HookDeclarations = {
+    stepStartGate: { lifecycle: CoreLifecycle.StepStart, kind: 'observe' },
+  };
+  private readonly onSecondStepStart: (() => void | Promise<void>) | undefined;
+
+  constructor(options: { readonly onSecondStepStart?: () => void | Promise<void> } = {}) {
+    this.onSecondStepStart = options.onSecondStepStart;
+  }
+
+  getPackageInfo() {
+    return { name: '@agentdevjs/wo08-step-gate', version: '1.0.0', root: 'D:/wo08-step-gate' };
+  }
+
+  stepStartGate(context: { readonly step?: number }): void | Promise<void> {
+    if ((context.step ?? 0) === 1) return this.onSecondStepStart?.();
+    return undefined;
+  }
+}
+
+/**
+ * Hook 在第二次模型请求前删除当前上下文尾部（含刚写入的工具结果），
+ * 用于验证请求不含目标工具结果时不得确认交付。
+ */
+export class DeleteToolResultFeature implements AgentFeature {
+  readonly name = 'wo08-delete-result';
+  readonly description = 'WO-08 hook deletes tool result before next model request';
+  static hooks: HookDeclarations = {
+    deleteToolResultBeforeNextRequest: { lifecycle: CoreLifecycle.StepStart, kind: 'observe' },
+  };
+  private boundary: ContextBoundaryV2 | null = null;
+
+  getPackageInfo() {
+    return null;
+  }
+
+  deleteToolResultBeforeNextRequest(context: {
+    readonly step?: number;
+    readonly context?: Context;
+  }): void {
+    if (!context.context) return;
+    if ((context.step ?? 0) === 0) {
+      this.boundary = context.context.captureBoundary();
+      return;
+    }
+    if ((context.step ?? 0) === 1 && this.boundary) {
+      context.context.truncateToBoundary(this.boundary);
+    }
+  }
+}
+
+/** StepFinish guard 拒绝继续，从而跳过下一次模型请求（结果保持 stored）。 */
+export class DenyStepFinishFeature implements AgentFeature {
+  readonly name = 'wo08-deny-step-finish';
+  readonly description = 'WO-08 StepFinish guard stops next model request';
+  static hooks: HookDeclarations = {
+    denyAfterTools: { lifecycle: CoreLifecycle.StepFinish, kind: 'guard', role: 'advisor' },
+  };
+
+  getPackageInfo() {
+    return null;
+  }
+
+  denyAfterTools(): DecisionResult {
+    return { action: Decision.Deny, reason: 'wo08-no-next-request' };
   }
 }
 

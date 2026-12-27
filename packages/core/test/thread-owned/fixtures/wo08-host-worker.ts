@@ -14,12 +14,13 @@ import { join } from 'node:path';
 import {
   ThreadEventStore,
   assembleThreadHost,
+  type AgentFeature,
   type LLMClient,
   type LLMResponse,
   type Message,
   type Tool,
 } from '../../../src/index.js';
-import { FileEffectToolFeature } from '../wo08-helpers.js';
+import { FileEffectToolFeature, StepStartGateFeature } from '../wo08-helpers.js';
 
 const LINE_PREFIX = '@@WO08@@';
 const ENV_KEY = 'WO08_HOST_WORKER_INPUT';
@@ -36,6 +37,8 @@ interface HostWorkerInput {
   readonly gates?: readonly string[];
   readonly crashes?: readonly string[];
   readonly idPrefix?: string;
+  readonly gateBeforeNextModelRequest?: boolean;
+  readonly failSecondModelRequest?: boolean;
 }
 
 type WorkerMessage =
@@ -150,6 +153,9 @@ class WitnessLLM implements LLMClient {
         stopReason: 'tool_calls',
       };
     }
+    if (this.index === 2 && input.failSecondModelRequest) {
+      throw new Error('wo08 worker second model request failed');
+    }
     return { content: 'host worker done', stopReason: 'stop' };
   }
 }
@@ -160,6 +166,14 @@ async function run(): Promise<unknown> {
   const feature = new FileEffectToolFeature({
     effectDir: join(input.witnessDir, 'effects'),
   });
+  const features: AgentFeature[] = [feature];
+  if (input.gateBeforeNextModelRequest) {
+    features.push(
+      new StepStartGateFeature({
+        onSecondStepStart: () => handleBarrier('before-next-model-request', null, null),
+      }),
+    );
+  }
   const llm = new WitnessLLM(join(input.witnessDir, 'model-requests.ndjson'));
   const idPrefix = input.idPrefix ?? 'wo08';
   const host = await assembleThreadHost({
@@ -167,7 +181,7 @@ async function run(): Promise<unknown> {
     threadId: input.threadId,
     sessionId: input.sessionId,
     generation: input.generation,
-    features: [feature],
+    features,
     llm,
     idFactory: (prefix) => `${idPrefix}-${prefix}`,
     runtimeBarrier(context) {

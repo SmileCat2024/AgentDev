@@ -453,6 +453,18 @@ export class ThreadHost {
   private readonly pendingInputs = new Map<string, ThreadHostPendingInput>();
   private readonly pendingWorkProviders = new Map<string, () => PendingWakeup[]>();
   private readonly toolResults = new Map<string, ThreadHostToolResultEntry>();
+  /**
+   * 已存结果但尚未取得模型交付证据的工具消息：只有在后续实际 `llm.chat`
+   * 请求包含对应工具结果且取得响应后，才提交 `tool.result.delivered`。
+   */
+  private readonly pendingToolDeliveries = new Map<
+    string,
+    {
+      readonly toolName: string;
+      readonly toolCallId: string | undefined;
+      readonly content: string;
+    }
+  >();
   private readonly effectJournal = new Map<
     string,
     { state: 'started' | 'completed'; digest?: string; toolName: string }
@@ -1326,13 +1338,15 @@ export class ThreadHost {
         }
 
         let response: LLMResponse;
+        let requestMessages: Message[] = [];
         try {
           const chatOptions: LLMChatOptions | undefined = options.signal
             ? { ...(options.llmOptions ?? {}), signal: options.signal }
             : options.llmOptions;
+          requestMessages = this.context.getAll();
           response = await runWithLogScope(
             { namespace: 'thread.host.llm', tags: ['llm'] },
-            () => this.llm!.chat(this.context.getAll(), this.tools.getAll(), chatOptions),
+            () => this.llm!.chat(requestMessages, this.tools.getAll(), chatOptions),
           );
         } catch (error) {
           const message = errorMessage(error);
@@ -1352,6 +1366,11 @@ export class ThreadHost {
             error: { code: 'model_request_failed', message },
           });
         }
+
+        // 只有包含目标工具结果的实际模型请求成功取得响应，才确认
+        // `tool.result.delivered`；模型请求失败、Hook 删除/跳过结果或无下一次请求
+        // 都不得把已存结果伪造为已交付。
+        await this.confirmPendingToolDeliveries(requestMessages, facts);
 
         const normalizedResponse: LLMResponse =
           response.stopReason === 'max_tokens' || response.stopReason === 'length'
@@ -1753,21 +1772,6 @@ export class ThreadHost {
     });
     deliveredResult = transformed;
 
-    const delivery = await this.runtime.deliverToolResult(
-      ledgerCallId,
-      this.nextMeta('tool.deliver'),
-    );
-    if (delivery.status === 'rejected') {
-      throw new ThreadHostError(
-        'tool_execution_failed',
-        `tool "${toolName}" result stored but not delivered: ${delivery.message}`,
-        { reason: delivery.reason, callId: ledgerCallId, toolName },
-      );
-    }
-    facts.push(delivery.fact);
-
-    // 只有 `tool.result.delivered` 已提交后，模型上下文才出现对应工具消息；
-    // 结果已存但未交付（或交付被拒）时不得让后续模型请求误以为已收到。
     if (
       deliveredResult.effectiveCall &&
       tool.rewritable === true &&
@@ -1777,7 +1781,22 @@ export class ThreadHost {
       this.context.rewriteToolCall(deliveredResult.effectiveCall);
     }
 
+    const messagesBeforeToolResult = this.context.length;
     this.deliverToolMessage(toolCall, deliveredResult, callIndex, toolSource);
+    const messagesAfterToolResult = this.context.getAll();
+    const addedToolMessage = messagesAfterToolResult[messagesBeforeToolResult];
+    if (!addedToolMessage || addedToolMessage.role !== 'tool') {
+      throw new ThreadHostError(
+        'tool_execution_failed',
+        `tool "${toolName}" result message was not added to the model context`,
+        { callId: ledgerCallId, toolName },
+      );
+    }
+    this.pendingToolDeliveries.set(ledgerCallId, {
+      toolName,
+      toolCallId: addedToolMessage.toolCallId,
+      content: addedToolMessage.content,
+    });
 
     await this.dispatchToolFinishedObserve({
       toolCall,
@@ -1788,6 +1807,43 @@ export class ThreadHost {
       result: deliveredResult,
       startedAt,
     });
+  }
+
+  /**
+   * 以“实际发给模型的请求包含目标工具结果且返回了响应”为正向证据，确认对应
+   * 工具调用的 `tool.result.delivered`。Hook 删除/跳过工具消息、请求失败或没有
+   * 下一次请求时保持未确认（账本仍为 stored），绝不伪造交付事实。
+   */
+  private async confirmPendingToolDeliveries(
+    requestMessages: readonly Message[],
+    facts: EventEnvelope[],
+  ): Promise<void> {
+    if (this.pendingToolDeliveries.size === 0) return;
+    const consumedIndexes = new Set<number>();
+    for (const [ledgerCallId, pending] of [...this.pendingToolDeliveries.entries()]) {
+      const matchIndex = requestMessages.findIndex(
+        (message, index) =>
+          !consumedIndexes.has(index)
+          && message.role === 'tool'
+          && message.toolCallId === pending.toolCallId
+          && message.content === pending.content,
+      );
+      if (matchIndex < 0) continue;
+      consumedIndexes.add(matchIndex);
+      const delivery = await this.runtime.deliverToolResult(
+        ledgerCallId,
+        this.nextMeta('tool.deliver'),
+      );
+      if (delivery.status === 'rejected') {
+        throw new ThreadHostError(
+          'tool_execution_failed',
+          `tool "${pending.toolName}" result was sent to the model but delivery evidence was rejected: ${delivery.message}`,
+          { reason: delivery.reason, callId: ledgerCallId, toolName: pending.toolName },
+        );
+      }
+      facts.push(delivery.fact);
+      this.pendingToolDeliveries.delete(ledgerCallId);
+    }
   }
 
   private createToolSideEffectAdapter(input: {

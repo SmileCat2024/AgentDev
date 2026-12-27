@@ -35,6 +35,8 @@ import {
 import {
   BrokenRestoreFeature,
   CounterFeature,
+  DeleteToolResultFeature,
+  DenyStepFinishFeature,
   HookBehaviorFeature,
   RecordingLLM,
   StatelessProbeFeature,
@@ -1563,4 +1565,154 @@ describe('WO-08 V6 long-chain acceptance', () => {
     expect(hostSource).toContain('assembleThreadHost');
     expect(officialSource).toContain('validateOfficialFeatureAssembly');
   });
+
+  it('WO-08 交付确认正反回归：仅下一次含目标工具结果的模型请求成功后才提交 delivered', async () => {
+    const root = await roots.make('agentdev-wo08-delivery-timing-');
+    const store = new ThreadEventStore({ rootDir: root });
+
+    const makeHost = async (
+      threadId: string,
+      features: unknown[],
+      llm: RecordingLLM,
+      extra: { readonly maxSteps?: number } = {},
+    ) =>
+      assembleThreadHost({
+        store,
+        threadId,
+        sessionId: 's0',
+        generation: 1,
+        features: features as never,
+        llm,
+        ...(extra.maxSteps !== undefined ? { maxSteps: extra.maxSteps } : {}),
+        idFactory: (prefix) => `${threadId}-${prefix}`,
+        config: { name: 'wo08-delivery-timing', workspaceDir: root, projectRoot: root },
+      });
+
+    // 正向：下一次模型请求包含目标工具结果且取得响应后才提交 delivered。
+    const positiveThread = 'thread-wo08-delivery-positive';
+    await createThread(store, { threadId: positiveThread, sessionId: 's0', generation: 1 });
+    let deliveredBeforeSecondResponse: number | null = null;
+    let secondRequestHadToolResult = false;
+    const positiveLlm = new RecordingLLM([
+      toolCallStep([{ id: 'positive-inc', name: 'inc_tool', arguments: {} }]),
+      async (messages) => {
+        secondRequestHadToolResult = toolMessagesOf(messages).some(
+          (message) => message.toolCallId === 'positive-inc',
+        );
+        const beforeResponse = await store.readCommittedPrefix(positiveThread);
+        deliveredBeforeSecondResponse = beforeResponse.filter(
+          (fact) => fact.kind === 'tool.result.delivered',
+        ).length;
+        return { content: 'positive final', stopReason: 'stop' };
+      },
+    ]);
+    const positiveHost = await makeHost(positiveThread, [new CounterFeature()], positiveLlm);
+    try {
+      const outcome = await positiveHost.runCall('positive timing');
+      expect(outcome.status, JSON.stringify(outcome.error)).toBe('completed');
+      expect(outcome.response).toBe('positive final');
+      expect(secondRequestHadToolResult).toBe(true);
+      expect(deliveredBeforeSecondResponse).toBe(0);
+      const prefix = await store.readCommittedPrefix(positiveThread);
+      expect(prefix.filter((fact) => fact.kind === 'tool.result.delivered')).toHaveLength(1);
+      expect(projectToolOutcomes(prefix).calls[0]?.status).toBe('delivered');
+    } finally {
+      await positiveHost.dispose();
+    }
+
+    // 负向：下一次模型请求失败（未取得响应）不得提交 delivered。
+    const failedThread = 'thread-wo08-delivery-failed-request';
+    await createThread(store, { threadId: failedThread, sessionId: 's0', generation: 1 });
+    const failedLlm = new RecordingLLM([
+      toolCallStep([{ id: 'failed-inc', name: 'inc_tool', arguments: {} }]),
+      () => {
+        throw new Error('second model request failed');
+      },
+    ]);
+    const failedHost = await makeHost(failedThread, [new CounterFeature()], failedLlm);
+    try {
+      const outcome = await failedHost.runCall('failed next request');
+      expect(outcome.status).toBe('error');
+      expect(outcome.reason).toBe('model_request_failed');
+      expect(failedLlm.requests).toHaveLength(2);
+      const prefix = await store.readCommittedPrefix(failedThread);
+      expect(prefix.some((fact) => fact.kind === 'tool.result.stored')).toBe(true);
+      expect(prefix.some((fact) => fact.kind === 'tool.result.delivered')).toBe(false);
+      expect(projectToolOutcomes(prefix).calls[0]?.status).toBe('stored');
+    } finally {
+      await failedHost.dispose();
+    }
+
+    // 负向：Hook 在下一次模型请求前删除工具结果 → 请求不含目标结果，不得提交 delivered。
+    const deleteThread = 'thread-wo08-delivery-hook-delete';
+    await createThread(store, { threadId: deleteThread, sessionId: 's0', generation: 1 });
+    const deleteLlm = new RecordingLLM([
+      toolCallStep([{ id: 'delete-inc', name: 'inc_tool', arguments: {} }]),
+      finalStep('hook deleted result'),
+    ]);
+    const deleteHost = await makeHost(
+      deleteThread,
+      [new CounterFeature(), new DeleteToolResultFeature()],
+      deleteLlm,
+    );
+    try {
+      const outcome = await deleteHost.runCall('hook deletes result');
+      expect(outcome.status, JSON.stringify(outcome.error)).toBe('completed');
+      expect(deleteLlm.requests).toHaveLength(2);
+      expect(toolMessagesOf(deleteLlm.requests[1]!.messages)).toHaveLength(0);
+      const prefix = await store.readCommittedPrefix(deleteThread);
+      expect(prefix.some((fact) => fact.kind === 'tool.result.stored')).toBe(true);
+      expect(prefix.some((fact) => fact.kind === 'tool.result.delivered')).toBe(false);
+      expect(projectToolOutcomes(prefix).calls[0]?.status).toBe('stored');
+    } finally {
+      await deleteHost.dispose();
+    }
+
+    // 负向：Hook 跳过下一次模型请求（StepFinish guard 拒绝）不得提交 delivered。
+    const skipThread = 'thread-wo08-delivery-hook-skip';
+    await createThread(store, { threadId: skipThread, sessionId: 's0', generation: 1 });
+    const skipLlm = new RecordingLLM([
+      toolCallStep([{ id: 'skip-inc', name: 'inc_tool', arguments: {} }]),
+      finalStep('should never be requested'),
+    ]);
+    const skipHost = await makeHost(
+      skipThread,
+      [new CounterFeature(), new DenyStepFinishFeature()],
+      skipLlm,
+    );
+    try {
+      const outcome = await skipHost.runCall('hook skips next request');
+      expect(outcome.status).toBe('completed');
+      expect(outcome.reason).toBe('hook_denied');
+      expect(skipLlm.requests).toHaveLength(1);
+      const prefix = await store.readCommittedPrefix(skipThread);
+      expect(prefix.some((fact) => fact.kind === 'tool.result.stored')).toBe(true);
+      expect(prefix.some((fact) => fact.kind === 'tool.result.delivered')).toBe(false);
+      expect(projectToolOutcomes(prefix).calls[0]?.status).toBe('stored');
+    } finally {
+      await skipHost.dispose();
+    }
+
+    // 负向：达到最大步数而没有下一次模型请求不得提交 delivered。
+    const noNextThread = 'thread-wo08-delivery-no-next-request';
+    await createThread(store, { threadId: noNextThread, sessionId: 's0', generation: 1 });
+    const noNextLlm = new RecordingLLM([
+      toolCallStep([{ id: 'no-next-inc', name: 'inc_tool', arguments: {} }]),
+      finalStep('should never be requested'),
+    ]);
+    const noNextHost = await makeHost(noNextThread, [new CounterFeature()], noNextLlm, {
+      maxSteps: 1,
+    });
+    try {
+      const outcome = await noNextHost.runCall('no next request');
+      expect(outcome.status).toBe('limit_reached');
+      expect(noNextLlm.requests).toHaveLength(1);
+      const prefix = await store.readCommittedPrefix(noNextThread);
+      expect(prefix.some((fact) => fact.kind === 'tool.result.stored')).toBe(true);
+      expect(prefix.some((fact) => fact.kind === 'tool.result.delivered')).toBe(false);
+      expect(projectToolOutcomes(prefix).calls[0]?.status).toBe('stored');
+    } finally {
+      await noNextHost.dispose();
+    }
+  }, 120_000);
 });

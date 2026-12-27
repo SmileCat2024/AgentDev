@@ -31,6 +31,7 @@ import {
   FileEffectToolFeature,
   LineWorker,
   RecordingLLM,
+  StepStartGateFeature,
   TempRoots,
   createThread,
   effectDigestFor,
@@ -496,10 +497,20 @@ describe('WO-08 V6 long-chain process scenarios', () => {
       expect(await externalEffectInvocations(effectDir)).toBe(testCase.expectedEffects);
 
       const workerRequests = await readModelRequestLog(witnessDir);
-      expect(workerRequests).toHaveLength(1);
+      const expectedWorkerRequests =
+        testCase.phase === 'before-delivery' || testCase.phase === 'after-delivery' ? 2 : 1;
+      expect(workerRequests).toHaveLength(expectedWorkerRequests);
       expect(workerRequests[0]!.messages.map((message) => message.role)).toContain('user');
       expect(workerRequests[0]!.messages.map((message) => message.content)).toContain('trigger tool');
       expect(workerRequests[0]!.messages.every((message) => message.role !== 'tool')).toBe(true);
+      if (expectedWorkerRequests === 2) {
+        const secondRequest = workerRequests[1]!.messages;
+        const toolResultMessage = secondRequest.find(
+          (message) => message.role === 'tool' && message.toolCallId === 'call-effect',
+        );
+        expect(toolResultMessage).toBeDefined();
+        expect(toolResultMessage?.content).toContain('effect-1');
+      }
 
       // 连续恢复两代：保持 Thread、当前 Session 与 Inbox，生成新一代执行权。
       const recover1 = await recoverThreadRuntime({
@@ -803,7 +814,8 @@ describe('WO-08 V6 long-chain process scenarios', () => {
       expect(await totalExternalEffects(effectDir)).toBe(testCase.expectedEffects);
     }
 
-    // 交付前执行权丢失回归：结果已存但交付被拒时，模型上下文不得提前出现工具消息。
+    // 交付证据被拒回归：模型请求虽成功返回，但交付证据提交被运行时停止拒绝时，
+    // 账本不得伪造 delivered；结果保持 stored。
     const rejectRoot = await roots.make('agentdev-wo08-v63-v63-reject-');
     const rejectThread = 'thread-wo08-v63-delivery-rejected';
     const rejectStore = new ThreadEventStore({ rootDir: rejectRoot });
@@ -811,7 +823,7 @@ describe('WO-08 V6 long-chain process scenarios', () => {
     const rejectFeature = new CounterFeature();
     const rejectLlm = new RecordingLLM([
       toolCallStep([{ id: 'v63-reject-inc', name: 'inc_tool', arguments: {} }]),
-      finalStep('never reached'),
+      finalStep('response received before runtime stopped'),
     ]);
     const rejectHost = await assembleThreadHost({
       store: rejectStore,
@@ -838,7 +850,13 @@ describe('WO-08 V6 long-chain process scenarios', () => {
       const rejectOutcome = await rejectHost.runCall('deliver rejection');
       expect(rejectOutcome.status).toBe('error');
       expect(rejectOutcome.reason).toBe('tool_execution_failed');
-      expect(toolMessagesOf(rejectHost.getMessages())).toHaveLength(0);
+      expect(rejectLlm.requests).toHaveLength(2);
+      expect(
+        rejectLlm.requests[1]!.messages.some(
+          (message) => message.role === 'tool' && message.toolCallId === 'v63-reject-inc',
+        ),
+      ).toBe(true);
+      expect(toolMessagesOf(rejectHost.getMessages())).toHaveLength(1);
       const rejectPrefix = await rejectStore.readCommittedPrefix(rejectThread);
       expect(rejectPrefix.some((fact) => fact.kind === 'tool.result.stored')).toBe(true);
       expect(rejectPrefix.some((fact) => fact.kind === 'tool.result.delivered')).toBe(false);
@@ -846,7 +864,203 @@ describe('WO-08 V6 long-chain process scenarios', () => {
     } finally {
       await rejectHost.dispose();
     }
-  }, 240_000);
+
+    // 真实进程窗口 A（正向）：正常宿主工具调用取得下一次包含工具结果的模型响应后
+    // 才提交 delivered。
+    const positiveRoot = await roots.make('agentdev-wo08-v63-positive-');
+    const positiveWitness = await roots.make('agentdev-wo08-v63-positive-witness-');
+    const positiveEffects = join(positiveWitness, 'effects');
+    const positiveThread = 'thread-wo08-v63-positive';
+    const positiveStore = new ThreadEventStore({ rootDir: positiveRoot });
+    await createThread(positiveStore, { threadId: positiveThread, sessionId: 's0', generation: 1 });
+    const positiveWorker = spawnWorker({
+      workerScript: hostWorkerScript(),
+      linePrefix: '@@WO08@@',
+      envKey: 'WO08_HOST_WORKER_INPUT',
+      input: {
+        rootDir: positiveRoot,
+        witnessDir: positiveWitness,
+        threadId: positiveThread,
+        sessionId: 's0',
+        generation: 1,
+        input: 'positive tool request',
+        effectKey: 'effect-1',
+        toolCallId: 'call-effect',
+        crashes: [],
+        idPrefix: 'wo08-positive',
+      },
+    });
+    const positiveResult = resultOf(await positiveWorker.waitResult()) as {
+      readonly status: string;
+      readonly reason: string;
+    };
+    await positiveWorker.waitExit();
+    expect(positiveResult.status).toBe('completed');
+    expect(positiveResult.reason).toBe('completed');
+    const positiveRequests = await readModelRequestLog(positiveWitness);
+    expect(positiveRequests).toHaveLength(2);
+    const positiveSecondRequest = positiveRequests[1]!.messages;
+    expect(
+      positiveSecondRequest.find(
+        (message) => message.role === 'tool' && message.toolCallId === 'call-effect',
+      )?.content,
+    ).toContain('effect-1');
+    const positivePrefix = await positiveStore.readCommittedPrefix(positiveThread);
+    expect(positivePrefix.filter((fact) => fact.kind === 'tool.result.delivered')).toHaveLength(1);
+    expect(projectToolOutcomes(positivePrefix).calls[0]?.status).toBe('delivered');
+    expect(await totalExternalEffects(positiveEffects)).toBe(1);
+
+    // 真实进程窗口 B（负向）：在工具结果已存、已写入上下文但尚未进入下一次
+    // llm.chat 之前终止进程 → 无下一次请求，不得确认 delivered；旧代拒绝且不重做副作用。
+    const beforeReqRoot = await roots.make('agentdev-wo08-v63-before-next-request-');
+    const beforeReqWitness = await roots.make('agentdev-wo08-v63-before-next-request-witness-');
+    const beforeReqEffects = join(beforeReqWitness, 'effects');
+    const beforeReqThread = 'thread-wo08-v63-before-next-request';
+    let beforeReqStore = new ThreadEventStore({ rootDir: beforeReqRoot });
+    await createThread(beforeReqStore, { threadId: beforeReqThread, sessionId: 's0', generation: 1 });
+    const beforeReqWorker = spawnWorker({
+      workerScript: hostWorkerScript(),
+      linePrefix: '@@WO08@@',
+      envKey: 'WO08_HOST_WORKER_INPUT',
+      input: {
+        rootDir: beforeReqRoot,
+        witnessDir: beforeReqWitness,
+        threadId: beforeReqThread,
+        sessionId: 's0',
+        generation: 1,
+        input: 'crash before next model request',
+        effectKey: 'effect-1',
+        toolCallId: 'call-effect',
+        crashes: ['before-next-model-request'],
+        gateBeforeNextModelRequest: true,
+        idPrefix: 'wo08-before-req',
+      },
+    });
+    await beforeReqWorker.waitBarrier('before-next-model-request');
+    await beforeReqWorker.kill();
+    beforeReqStore = new ThreadEventStore({ rootDir: beforeReqRoot });
+    const beforeReqRequests = await readModelRequestLog(beforeReqWitness);
+    expect(beforeReqRequests).toHaveLength(1);
+    const beforeReqPrefix = await beforeReqStore.readCommittedPrefix(beforeReqThread);
+    expect(beforeReqPrefix.some((fact) => fact.kind === 'tool.result.stored')).toBe(true);
+    expect(beforeReqPrefix.some((fact) => fact.kind === 'tool.result.delivered')).toBe(false);
+    expect(projectToolOutcomes(beforeReqPrefix).calls[0]?.status).toBe('stored');
+    expect(await totalExternalEffects(beforeReqEffects)).toBe(1);
+    const beforeReqCallId = projectToolOutcomes(beforeReqPrefix).calls[0]!.callId;
+    const beforeReqRecover = await recoverThreadRuntime({
+      store: beforeReqStore,
+      threadId: beforeReqThread,
+      fromGeneration: 1,
+      meta: meta('v63-before-req-recover'),
+    });
+    expect(beforeReqRecover.status).toBe('recovered');
+    const beforeReqPrefixAfterRecover = await beforeReqStore.readCommittedPrefix(beforeReqThread);
+    expect(
+      beforeReqPrefixAfterRecover.filter((fact) => fact.kind === 'tool.result.delivered'),
+    ).toHaveLength(0);
+    const staleBeforeReqDeliver = await new ThreadRuntime({
+      store: beforeReqStore,
+      threadId: beforeReqThread,
+      sessionId: 's0',
+      generation: 1,
+    }).deliverToolResult(beforeReqCallId, meta('v63-before-req-stale-deliver'));
+    expect(staleBeforeReqDeliver).toMatchObject({ status: 'rejected', reason: 'stale_generation' });
+    let redoCalls = 0;
+    const staleBeforeReqExecute = await new ThreadRuntime({
+      store: beforeReqStore,
+      threadId: beforeReqThread,
+      sessionId: 's0',
+      generation: 1,
+    }).executeToolCall(
+      { callId: beforeReqCallId, toolName: 'controlled_effect', input: { effectKey: 'effect-1' } },
+      {
+        execute: async () => {
+          redoCalls += 1;
+          return { resultDigest: effectDigestFor('effect-1') };
+        },
+        reconcile: async () => ({ outcome: 'absent' }),
+      },
+      meta('v63-before-req-stale-execute'),
+    );
+    expect(staleBeforeReqExecute).toMatchObject({
+      status: 'rejected',
+      reason: 'stale_generation',
+    });
+    expect(redoCalls).toBe(0);
+    expect(await totalExternalEffects(beforeReqEffects)).toBe(1);
+    expect((await beforeReqStore.readCommittedPrefix(beforeReqThread)).length).toBe(
+      beforeReqPrefixAfterRecover.length,
+    );
+    // 新代恢复宿主下一步模型请求不包含旧结果，stored 不会被伪装为 delivered。
+    const beforeReqRecoveryHost = await assembleThreadHost({
+      store: beforeReqStore,
+      threadId: beforeReqThread,
+      sessionId: 's0',
+      generation: 2,
+      features: [new FileEffectToolFeature({ effectDir: beforeReqEffects }), new StepStartGateFeature()],
+      llm: new RecordingLLM([finalStep('after before-request crash')]),
+      idFactory: (prefix) => `v63-before-req-recover-${prefix}`,
+      config: { name: 'wo08-v63-before-req', workspaceDir: beforeReqWitness, projectRoot: beforeReqWitness },
+    });
+    try {
+      await beforeReqRecoveryHost.restoreFeatureStates('runtime-recovery');
+      const beforeReqRecoveredCall = await beforeReqRecoveryHost.runCall('after recovery');
+      expect(beforeReqRecoveredCall.status).toBe('completed');
+      const afterRecoverOutcome = projectToolOutcomes(
+        await beforeReqStore.readCommittedPrefix(beforeReqThread),
+      );
+      expect(afterRecoverOutcome.calls.find((call) => call.callId === beforeReqCallId)?.status).toBe(
+        'stored',
+      );
+    } finally {
+      await beforeReqRecoveryHost.dispose();
+    }
+
+    // 真实进程窗口 C（负向）：下一次模型请求失败未取得响应 → 不得确认 delivered。
+    const failReqRoot = await roots.make('agentdev-wo08-v63-fail-next-request-');
+    const failReqWitness = await roots.make('agentdev-wo08-v63-fail-next-request-witness-');
+    const failReqEffects = join(failReqWitness, 'effects');
+    const failReqThread = 'thread-wo08-v63-fail-next-request';
+    const failReqStore = new ThreadEventStore({ rootDir: failReqRoot });
+    await createThread(failReqStore, { threadId: failReqThread, sessionId: 's0', generation: 1 });
+    const failReqWorker = spawnWorker({
+      workerScript: hostWorkerScript(),
+      linePrefix: '@@WO08@@',
+      envKey: 'WO08_HOST_WORKER_INPUT',
+      input: {
+        rootDir: failReqRoot,
+        witnessDir: failReqWitness,
+        threadId: failReqThread,
+        sessionId: 's0',
+        generation: 1,
+        input: 'second model request fails',
+        effectKey: 'effect-1',
+        toolCallId: 'call-effect',
+        crashes: [],
+        failSecondModelRequest: true,
+        idPrefix: 'wo08-fail-req',
+      },
+    });
+    const failReqResult = resultOf(await failReqWorker.waitResult()) as {
+      readonly status: string;
+      readonly reason: string;
+    };
+    await failReqWorker.waitExit();
+    expect(failReqResult.status).toBe('error');
+    expect(failReqResult.reason).toBe('model_request_failed');
+    const failReqRequests = await readModelRequestLog(failReqWitness);
+    expect(failReqRequests).toHaveLength(2);
+    expect(
+      failReqRequests[1]!.messages.find(
+        (message) => message.role === 'tool' && message.toolCallId === 'call-effect',
+      ),
+    ).toBeDefined();
+    const failReqPrefix = await failReqStore.readCommittedPrefix(failReqThread);
+    expect(failReqPrefix.some((fact) => fact.kind === 'tool.result.stored')).toBe(true);
+    expect(failReqPrefix.some((fact) => fact.kind === 'tool.result.delivered')).toBe(false);
+    expect(projectToolOutcomes(failReqPrefix).calls[0]?.status).toBe('stored');
+    expect(await totalExternalEffects(failReqEffects)).toBe(1);
+  }, 300_000);
 
   it('V6-9 提交前/已提交未投影/投影完成未回执终止，滞后与损坏快照重放及双 head 顺序敏感一致', async () => {
     const templateRoot = await roots.make('agentdev-wo08-v69-template-');

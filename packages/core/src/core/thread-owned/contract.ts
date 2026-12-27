@@ -63,7 +63,6 @@ import type {
   ToolCallStatus,
   ToolOutcomeProjection,
   ToolOutcomeReconciledPayload,
-  ToolReconcileOutcome,
   ToolResultDeliveredPayload,
   ToolResultStoredPayload,
 } from './types.js';
@@ -434,14 +433,6 @@ export function compositionRevisionDigest(spec: CompositionRevisionSpec): string
     ]),
   );
   return `sha256:${hash.digest('hex')}`;
-}
-
-function isFeatureStateSource(value: unknown): value is FeatureStateSource {
-  return (
-    isRecord(value)
-    && isNonEmptyString(value.sessionId)
-    && isPositiveInteger(value.generation)
-  );
 }
 
 export type ScanResult =
@@ -2668,7 +2659,7 @@ function applyPayloadToState(
         return {
           ok: false,
           reason: 'binding_conflict',
-          message: `${where} reuses bindingId \"${value.bindingId}\"`,
+          message: `${where} reuses bindingId "${value.bindingId}"`,
         };
       }
       const externalKey = bindingExternalKey(value.capability, value.externalId);
@@ -2676,7 +2667,7 @@ function applyPayloadToState(
         return {
           ok: false,
           reason: 'binding_external_conflict',
-          message: `${where} reuses external work \"${value.capability}:${value.externalId}\"`,
+          message: `${where} reuses external work "${value.capability}:${value.externalId}"`,
         };
       }
       state.bindingExternalKeys.add(externalKey);
@@ -2708,21 +2699,21 @@ function applyPayloadToState(
         return {
           ok: false,
           reason: 'binding_not_found',
-          message: `${where} receives a result for unknown binding \"${value.bindingId}\"`,
+          message: `${where} receives a result for unknown binding "${value.bindingId}"`,
         };
       }
       if (binding.recipient !== value.recipient) {
         return {
           ok: false,
           reason: 'binding_recipient_mismatch',
-          message: `${where} recipient \"${value.recipient}\" does not match binding \"${value.bindingId}\"`,
+          message: `${where} recipient "${value.recipient}" does not match binding "${value.bindingId}"`,
         };
       }
       if (resolveBindingStatus(state, binding) !== 'created') {
         return {
           ok: false,
           reason: 'binding_state_conflict',
-          message: `${where} cannot receive a result while binding \"${value.bindingId}\" is not awaiting its first result`,
+          message: `${where} cannot receive a result while binding "${value.bindingId}" is not awaiting its first result`,
         };
       }
       binding.status = 'received';
@@ -2744,21 +2735,21 @@ function applyPayloadToState(
         return {
           ok: false,
           reason: 'binding_not_found',
-          message: `${where} delivers a result for unknown binding \"${value.bindingId}\"`,
+          message: `${where} delivers a result for unknown binding "${value.bindingId}"`,
         };
       }
       if (binding.recipient !== value.recipient) {
         return {
           ok: false,
           reason: 'binding_recipient_mismatch',
-          message: `${where} recipient \"${value.recipient}\" does not match binding \"${value.bindingId}\"`,
+          message: `${where} recipient "${value.recipient}" does not match binding "${value.bindingId}"`,
         };
       }
       if (binding.status !== 'received' || binding.resultDigest !== value.resultDigest) {
         return {
           ok: false,
           reason: 'binding_state_conflict',
-          message: `${where} cannot deliver binding \"${value.bindingId}\" without matching received result`,
+          message: `${where} cannot deliver binding "${value.bindingId}" without matching received result`,
         };
       }
       binding.status = 'delivered';
@@ -2781,7 +2772,7 @@ function applyPayloadToState(
         return {
           ok: false,
           reason: 'binding_not_found',
-          message: `${where} reconciles unknown binding \"${value.bindingId}\"`,
+          message: `${where} reconciles unknown binding "${value.bindingId}"`,
         };
       }
       if (resolveBindingStatus(state, binding) !== 'unknown') {

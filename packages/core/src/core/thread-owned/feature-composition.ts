@@ -680,7 +680,6 @@ export class ThreadFeatureComposition {
       }
       if (evidence.status === 'proven') {
         status = 'restored';
-        detail = null;
       } else if (evidence.status === 'stateless') {
         if (!isNonEmptyString(evidence.reason)) {
           throw new ThreadOwnedValidationError(

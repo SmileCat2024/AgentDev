@@ -380,6 +380,38 @@ export type {
   WorkThreadDeliveryOutcome,
 } from './core/workthread/index.js';
 
+// Thread-Owned Persistence 0.3.0 最小事实契约（WO-01；不接旧运行路径）
+export {
+  ThreadOwnedValidationError,
+  commitThreadEvent,
+  createInputReceipt,
+  rebuildFrameworkControlProjection,
+  validateCommittedPrefix,
+} from './core/thread-owned/index.js';
+export type {
+  Authority,
+  CommittedPrefixValidation,
+  EventEnvelope,
+  FrameworkControlProjection,
+  InputAcceptedPayload,
+  InputConsumedPayload,
+  InputReceipt,
+  RuntimeGeneration,
+  Session,
+  SessionHeadCommittedPayload,
+  Thread,
+  ThreadArchivedPayload,
+  ThreadCreatedPayload,
+  ThreadEventCommitRequest,
+  ThreadEventCommitResult,
+  ThreadEventKind,
+  ThreadEventPayloads,
+  ThreadEventRejection,
+  ThreadEventRejectionReason,
+  ThreadId,
+  SessionId,
+} from './core/thread-owned/index.js';
+
 // 状态机统一内核（ADR-0021：纯函数转换求值器，新状态机一律用内核定义）
 export { defineStateMachine, reduce } from './core/state-kernel/index.js';
 export type {

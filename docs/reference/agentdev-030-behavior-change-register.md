@@ -31,7 +31,7 @@
 - **新行为**：0.3.0 以新的公共 API、对象模型、生命周期和存储契约为准，不承诺旧 API、旧 Session 文件或旧 WorkThread 记录可直接使用。
 - **原因**：旧对象关系不能继续约束 Thread-Owned Persistence 的事实所有权和生命周期语义。
 - **依据**：ADR-0002；AgentDevClaw ADR-0079 D1。
-- **验证证据**：待补充导出面、类型检查、官方包契约测试和旧内部字段依赖检查。
+- **验证证据**：WO-01 已落地最小新契约导出与类型检查，见 [Thread-Owned 事件契约](agentdev-030-thread-owned-event-contract.md)；完整导出面、官方包契约测试和旧内部字段依赖检查待补。
 - **状态**：accepted
 
 ### BC-002：持续工作的持久化根从 Session 提升为 Thread
@@ -116,3 +116,4 @@
 | 日期 | 事项 | 证据 |
 |---|---|---|
 | 2026-12-27 | 建立 0.3.0 AgentDev 行为变化登记册 | ADR-0002、事实调查报告 |
+| 2026-12-27 | WO-01 最小事件契约与局部导出证据登记（未标 verified） | [Thread-Owned 事件契约](agentdev-030-thread-owned-event-contract.md) |

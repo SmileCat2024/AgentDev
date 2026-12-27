@@ -1,0 +1,279 @@
+/**
+ * WO-01 thread-owned 测试辅助：请求构造、独立投影参考判据与可达命令序列执行器。
+ *
+ * 独立判据不调用生产折叠/校验函数，只从已提交事实直接求值；生成器只产生
+ * 可达合法命令序列，拒绝与篡改用例单列在固定测试与篡改性质中。
+ */
+
+import type {
+  EventEnvelope,
+  FrameworkControlProjection,
+  SessionHeadCommittedPayload,
+  ThreadCreatedPayload,
+  ThreadEventCommitRequest,
+  ThreadEventKind,
+  InputAcceptedPayload,
+  InputConsumedPayload,
+} from '../../src/core/thread-owned/index.js';
+import {
+  commitThreadEvent,
+  rebuildFrameworkControlProjection,
+  validateCommittedPrefix,
+} from '../../src/core/thread-owned/index.js';
+
+export const THREAD_A = 'thread-a';
+export const THREAD_B = 'thread-b';
+
+interface RequestOptions {
+  threadId?: string;
+  expectedPosition?: number;
+  idempotencyKey?: string;
+  eventId?: string;
+  cause?: string;
+}
+
+function buildRequest(
+  options: RequestOptions,
+  kind: ThreadEventKind,
+  payload: Record<string, unknown>,
+): ThreadEventCommitRequest {
+  return {
+    threadId: options.threadId ?? THREAD_A,
+    expectedPosition: options.expectedPosition ?? 1,
+    idempotencyKey: options.idempotencyKey ?? `key-${kind}`,
+    eventId: options.eventId ?? `evt-${kind}`,
+    cause: options.cause ?? 'test',
+    kind,
+    payload,
+  } as unknown as ThreadEventCommitRequest;
+}
+
+export function threadCreated(
+  options: RequestOptions & { initialSessionId?: string; generation?: number } = {},
+): ThreadEventCommitRequest {
+  const payload: ThreadCreatedPayload = {
+    initialSessionId: options.initialSessionId ?? 'session-0',
+    generation: options.generation ?? 1,
+  };
+  return buildRequest(options, 'thread.created', payload as unknown as Record<string, unknown>);
+}
+
+export function headCommitted(
+  options: RequestOptions & { sessionId: string },
+): ThreadEventCommitRequest {
+  const payload: SessionHeadCommittedPayload = { sessionId: options.sessionId };
+  return buildRequest(options, 'session.head.committed', payload as unknown as Record<string, unknown>);
+}
+
+export function inputAccepted(
+  options: RequestOptions & { inputId: string },
+): ThreadEventCommitRequest {
+  const payload: InputAcceptedPayload = { inputId: options.inputId };
+  return buildRequest(options, 'input.accepted', payload as unknown as Record<string, unknown>);
+}
+
+export function inputConsumed(
+  options: RequestOptions & { inputId: string },
+): ThreadEventCommitRequest {
+  const payload: InputConsumedPayload = { inputId: options.inputId };
+  return buildRequest(options, 'input.consumed', payload as unknown as Record<string, unknown>);
+}
+
+export function threadArchived(options: RequestOptions): ThreadEventCommitRequest {
+  return buildRequest(options, 'thread.archived', {});
+}
+
+/**
+ * 独立投影判据：直接扫描事实求最后 head、待处理输入与归档事实，
+ * 不调用生产投影/提交实现。
+ */
+export function oracleProjection(prefix: readonly EventEnvelope[]): FrameworkControlProjection {
+  if (prefix.length === 0) {
+    throw new Error('oracle requires a non-empty committed prefix');
+  }
+  const first = prefix[0];
+  if (first.kind !== 'thread.created') {
+    throw new Error('oracle requires thread.created as the first fact');
+  }
+
+  const threadId = first.threadId;
+  let headSessionId = first.payload.initialSessionId;
+  const generation = first.payload.generation;
+  const acceptedInputIds: string[] = [];
+  const consumedInputIds = new Set<string>();
+  let archived = false;
+
+  for (const fact of prefix) {
+    switch (fact.kind) {
+      case 'thread.created':
+        break;
+      case 'session.head.committed':
+        headSessionId = fact.payload.sessionId;
+        break;
+      case 'input.accepted':
+        acceptedInputIds.push(fact.payload.inputId);
+        break;
+      case 'input.consumed':
+        consumedInputIds.add(fact.payload.inputId);
+        break;
+      case 'thread.archived':
+        archived = true;
+        break;
+    }
+  }
+
+  return {
+    threadId,
+    through: prefix.length,
+    headSessionId,
+    authority: archived ? null : { threadId, sessionId: headSessionId, generation },
+    pendingInputIds: acceptedInputIds.filter((inputId) => !consumedInputIds.has(inputId)),
+    archived,
+  };
+}
+
+export interface AcceptedRecord {
+  readonly request: ThreadEventCommitRequest;
+  readonly fact: EventEnvelope;
+}
+
+export type RawAction =
+  | { readonly type: 'head'; readonly sessionId: string }
+  | { readonly type: 'accept'; readonly inputId: string }
+  | { readonly type: 'consume'; readonly pick: number }
+  | { readonly type: 'archive' };
+
+export interface HistoryScript {
+  readonly initialSessionId: string;
+  readonly generation: number;
+  readonly actions: readonly RawAction[];
+}
+
+export interface HistoryRun {
+  readonly prefix: readonly EventEnvelope[];
+  readonly records: readonly AcceptedRecord[];
+  readonly branches: {
+    readonly head: number;
+    readonly accept: number;
+    readonly consume: number;
+    readonly archive: number;
+  };
+}
+
+/**
+ * 按可达状态顺序提交一份合法历史；每一步都对照独立判据、零起点重建
+ * 与前缀不变性。无法在当前状态成立的动作被跳过，不制造非法前缀。
+ */
+export function runValidHistory(script: HistoryScript): HistoryRun {
+  let prefix: EventEnvelope[] = [];
+  const records: AcceptedRecord[] = [];
+  const acceptedInputIds = new Set<string>();
+  const pendingInputIds: string[] = [];
+  const branches = { head: 0, accept: 0, consume: 0, archive: 0 };
+  let keyCounter = 0;
+  let eventCounter = 0;
+  let archived = false;
+
+  const commitAccepted = (request: ThreadEventCommitRequest): EventEnvelope => {
+    const before = structuredClone(prefix);
+    const result = commitThreadEvent(prefix, request);
+    if (result.status !== 'committed') {
+      throw new Error(
+        `expected committed, got ${result.status} (${'reason' in result ? result.reason : 'n/a'}): ${
+          'message' in result ? result.message : ''
+        }`,
+      );
+    }
+    if (JSON.stringify(prefix) !== JSON.stringify(before)) {
+      throw new Error('commitThreadEvent mutated the committed prefix');
+    }
+    const nextPrefix = [...prefix, result.fact];
+    const expected = oracleProjection(nextPrefix);
+    if (JSON.stringify(result.projection) !== JSON.stringify(expected)) {
+      throw new Error(
+        `commit projection mismatch at position ${result.fact.position}: ${JSON.stringify(
+          result.projection,
+        )} !== ${JSON.stringify(expected)}`,
+      );
+    }
+    if (JSON.stringify(rebuildFrameworkControlProjection(nextPrefix)) !== JSON.stringify(expected)) {
+      throw new Error(`zero-based rebuild mismatch at position ${result.fact.position}`);
+    }
+    const validation = validateCommittedPrefix(nextPrefix);
+    if (!validation.valid || JSON.stringify(validation.projection) !== JSON.stringify(expected)) {
+      throw new Error(`prefix validation mismatch at position ${result.fact.position}`);
+    }
+    prefix = nextPrefix;
+    records.push({ request, fact: result.fact });
+    return result.fact;
+  };
+
+  const nextRequest = (kind: ThreadEventKind, payload: Record<string, unknown>, cause: string) => {
+    keyCounter += 1;
+    eventCounter += 1;
+    return buildRequest(
+      {
+        expectedPosition: prefix.length + 1,
+        idempotencyKey: `k-${keyCounter}`,
+        eventId: `e-${eventCounter}`,
+        cause,
+      },
+      kind,
+      payload,
+    );
+  };
+
+  commitAccepted(
+    buildRequest(
+      {
+        expectedPosition: 1,
+        idempotencyKey: 'k-create',
+        eventId: 'e-create',
+        cause: 'create',
+      },
+      'thread.created',
+      {
+        initialSessionId: script.initialSessionId,
+        generation: script.generation,
+      },
+    ),
+  );
+
+  for (const action of script.actions) {
+    if (archived) break;
+    switch (action.type) {
+      case 'head': {
+        commitAccepted(
+          nextRequest('session.head.committed', { sessionId: action.sessionId }, 'succession'),
+        );
+        branches.head += 1;
+        break;
+      }
+      case 'accept': {
+        if (acceptedInputIds.has(action.inputId)) break;
+        commitAccepted(nextRequest('input.accepted', { inputId: action.inputId }, 'input'));
+        acceptedInputIds.add(action.inputId);
+        pendingInputIds.push(action.inputId);
+        branches.accept += 1;
+        break;
+      }
+      case 'consume': {
+        if (pendingInputIds.length === 0) break;
+        const index = action.pick % pendingInputIds.length;
+        const inputId = pendingInputIds[index];
+        commitAccepted(nextRequest('input.consumed', { inputId }, 'consume'));
+        pendingInputIds.splice(index, 1);
+        branches.consume += 1;
+        break;
+      }
+      case 'archive': {
+        commitAccepted(nextRequest('thread.archived', {}, 'archive'));
+        branches.archive += 1;
+        archived = true;
+        break;
+      }
+    }
+  }
+
+  return { prefix, records, branches };
+}

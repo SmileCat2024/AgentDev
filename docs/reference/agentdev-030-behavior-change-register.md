@@ -1,7 +1,7 @@
 # AgentDev 0.3.0 行为变化登记册
 
 - 适用范围：AgentDev Core、官方运行包和 Core 公共契约直接影响的宿主适配
-- 状态：设计基线；实现和适用验证完成后逐条更新
+- 状态：WO-01 至 WO-08 已实现；WO-08 长链路验收、逐包复验与受控并发通过后逐条补齐证据并标 `verified`；TLC 复跑与额外全仓回归由派发方负责，本轮未把它们写成通过。逐项证据与限制见 [WO-08 验收报告](agentdev-030-wo08-acceptance-report.md)
 - 上位依据：AgentDevClaw-0.3.0 ADR-0079；本仓库 ADR-0002
 
 ## 使用规则
@@ -31,8 +31,9 @@
 - **新行为**：0.3.0 以新的公共 API、对象模型、生命周期和存储契约为准，不承诺旧 API、旧 Session 文件或旧 WorkThread 记录可直接使用。
 - **原因**：旧对象关系不能继续约束 Thread-Owned Persistence 的事实所有权和生命周期语义。
 - **依据**：ADR-0002；AgentDevClaw ADR-0079 D1。
-- **验证证据**：WO-01 已落地最小新契约导出与类型检查，WO-02 追加 `ThreadEventStore` / `ThreadOwnedStoreError` 最小导出、可重启存储、快照失效回退与子进程崩溃/并发证据，WO-03 追加接续协议事件/投影/重开收口导出与最小类型面，WO-04 追加 `ThreadRuntime` / `recoverThreadRuntime` / `projectToolOutcomes` / `toolEffectIdempotencyKey` 与运行时/工具契约类型导出，WO-05 追加 `ThreadFeatureComposition` / `projectFeatureStates` / `projectComposition` / `projectDecisions` / `projectHookEffects` / `compositionRevisionDigest` 与 Feature/装配/决策/Hook 契约类型导出，WO-06 追加 `ThreadBindings` / `ThreadCursorReconciler` / `branchThread` / `projectBindings` / `projectThreadBranch` / `threadPrefixDigest` 与 Binding/分支/游标对账契约类型导出，见 [Thread-Owned 事件与存储契约](agentdev-030-thread-owned-event-contract.md)、[Runtime 恢复与工具三态契约](agentdev-030-runtime-tool-contract.md)、[Feature 状态与装配历史契约](agentdev-030-feature-composition-contract.md) 与 [Binding、分支隔离与游标对账契约](agentdev-030-binding-branch-contract.md)；WO-07 追加 `ThreadHost` / `ThreadHostAgentFacade` / `assembleThreadHost` / `describeOfficialFeature` / `validateOfficialFeatureAssembly` / `buildOfficialCompositionSpec` 等新公共宿主装配导出，全部官方 workspace 包经 `scripts/verify-official-packages.mjs` 逐包 build/严格 typecheck/真实装配契约测试（含加载来源 `packageName/packageVersion/packageRoot/source` 核销），`host.ts` / `official.ts` 不导入旧 `AgentSession` / `FileSessionStore` / `WorkThread`，见 [官方运行包接入契约与逐包矩阵](agentdev-030-official-package-contract.md)；完整导出面、官方包契约测试和旧内部字段依赖检查已由 WO-07 提供，WO-08 长链路验收仍待完成。
-- **状态**：implemented
+- **验证证据**：WO-01 已落地最小新契约导出与类型检查，WO-02 追加 `ThreadEventStore` / `ThreadOwnedStoreError` 最小导出、可重启存储、快照失效回退与子进程崩溃/并发证据，WO-03 追加接续协议事件/投影/重开收口导出与最小类型面，WO-04 追加 `ThreadRuntime` / `recoverThreadRuntime` / `projectToolOutcomes` / `toolEffectIdempotencyKey` 与运行时/工具契约类型导出，WO-05 追加 `ThreadFeatureComposition` / `projectFeatureStates` / `projectComposition` / `projectDecisions` / `projectHookEffects` / `compositionRevisionDigest` 与 Feature/装配/决策/Hook 契约类型导出，WO-06 追加 `ThreadBindings` / `ThreadCursorReconciler` / `branchThread` / `projectBindings` / `projectThreadBranch` / `threadPrefixDigest` 与 Binding/分支/游标对账契约类型导出，见 [Thread-Owned 事件与存储契约](agentdev-030-thread-owned-event-contract.md)、[Runtime 恢复与工具三态契约](agentdev-030-runtime-tool-contract.md)、[Feature 状态与装配历史契约](agentdev-030-feature-composition-contract.md) 与 [Binding、分支隔离与游标对账契约](agentdev-030-binding-branch-contract.md)；WO-07 追加 `ThreadHost` / `ThreadHostAgentFacade` / `assembleThreadHost` / `describeOfficialFeature` / `validateOfficialFeatureAssembly` / `buildOfficialCompositionSpec` 等新公共宿主装配导出，全部官方 workspace 包经 `scripts/verify-official-packages.mjs` 逐包 build/严格 typecheck/真实装配契约测试（含加载来源 `packageName/packageVersion/packageRoot/source` 核销），`host.ts` / `official.ts` 不导入旧 `AgentSession` / `FileSessionStore` / `WorkThread`，见 [官方运行包接入契约与逐包矩阵](agentdev-030-official-package-contract.md)；完整导出面、官方包契约测试和旧内部字段依赖检查已由 WO-07 提供；WO-08 追加 `ThreadHost.adoptPendingInput` / `ThreadHostPendingInputAdoption` / `ThreadHostAdoptPendingInputResult` 公共导出与工具交付顺序修正，并完成 V6 九场景、19/19 逐包 build/严格 typecheck/官方契约测试与受控并发（见 [WO-08 验收报告](agentdev-030-wo08-acceptance-report.md)）；本轮未改 Claw 仓库、未执行 TLC 复跑。
+- **提交**：`bd8f87b`、`bb3a029`、`6a7b994`、`3269bb0`、`b7c3d78`、`71bedac`、`ff79cab`、`f2a45e6`
+- **状态**：verified
 
 ### BC-002：持续工作的持久化根从 Session 提升为 Thread
 
@@ -42,8 +43,9 @@
 - **新行为**：Thread 拥有持续工作的身份、head、输入关系、Runtime、Feature 状态版本和 Binding；Session 只表示决策阶段。
 - **原因**：输入、后台工作和外部关系需要跨越 Session 继续归属于同一项工作。
 - **依据**：ADR-0002 不变量 1、2、3。
-- **验证证据**：WO-03 已提供 Thread 归属的 head、历史 head、Inbox 输入守恒、接续失败隔离与重开收口的 Core 事件契约/账本实现证据（`succession-contract`、`succession-properties`、`succession-process`）；WO-04 追加 Runtime 恢复保持同一 Thread 身份、当前 Session、Inbox 与接续候选，竞争恢复唯一胜者与旧代 fence 的 Core 实现证据（`runtime-contract`、`runtime-properties`、`runtime-process`）；WO-06 追加 Binding 按 Thread 归属、Session 接续后 `(capability, externalId)` 不重复创建外部工作、程序已知（`binding.result.received`，可发生在接续冻结期）与模型已知（`binding.result.delivered`，要求当前权威 head）分离、恢复换代后 `unknown` 显式核对及多 Thread/分支隔离证据（`binding-branch-contract`、`binding-branch-properties`、`binding-branch-store-properties`），见 [Thread-Owned 事件与存储契约](agentdev-030-thread-owned-event-contract.md)、[Runtime 恢复与工具三态契约](agentdev-030-runtime-tool-contract.md) 与 [Binding、分支隔离与游标对账契约](agentdev-030-binding-branch-contract.md)；V6 场景 1 的完整长链路与外部结果/宿主接线仍待 WO-08 复验。
-- **状态**：accepted
+- **验证证据**：WO-03 已提供 Thread 归属的 head、历史 head、Inbox 输入守恒、接续失败隔离与重开收口的 Core 事件契约/账本实现证据（`succession-contract`、`succession-properties`、`succession-process`）；WO-04 追加 Runtime 恢复保持同一 Thread 身份、当前 Session、Inbox 与接续候选，竞争恢复唯一胜者与旧代 fence 的 Core 实现证据（`runtime-contract`、`runtime-properties`、`runtime-process`）；WO-06 追加 Binding 按 Thread 归属、Session 接续后 `(capability, externalId)` 不重复创建外部工作、程序已知（`binding.result.received`，可发生在接续冻结期）与模型已知（`binding.result.delivered`，要求当前权威 head）分离、恢复换代后 `unknown` 显式核对及多 Thread/分支隔离证据（`binding-branch-contract`、`binding-branch-properties`、`binding-branch-store-properties`），见 [Thread-Owned 事件与存储契约](agentdev-030-thread-owned-event-contract.md)、[Runtime 恢复与工具三态契约](agentdev-030-runtime-tool-contract.md) 与 [Binding、分支隔离与游标对账契约](agentdev-030-binding-branch-contract.md)；WO-08 V6-1（同 Thread 两次接续、交接期输入可消费、外部结果延后跨代交付且 Binding 不重复）、V6-3（连续恢复保持 Thread/Session/Inbox）、V6-6（分支与根隔离及独立恢复）均已通过，见 [WO-08 验收报告](agentdev-030-wo08-acceptance-report.md)。
+- **提交**：`6a7b994`、`3269bb0`、`71bedac`、`f2a45e6`
+- **状态**：verified
 
 ### BC-003：正常 Session 接续不创建新的 Runtime generation
 
@@ -53,8 +55,9 @@
 - **新行为**：正常接续在同一 Runtime 内切换 Session；只有崩溃、迁移、执行环境切换或显式重启才产生新的 Runtime generation。
 - **原因**：阶段切换和运行载体变化是不同事实。
 - **依据**：ADR-0002 不变量 2；AgentDevClaw ADR-0079 D3、D4、D8。
-- **验证证据**：WO-03 已落地同 Runtime 接续协议（`succession.requested` / `successor prepared` / `ready` / `thread.head.advanced` / `failed`），固定回归证明连续两次接续前后 `authority.generation` 不变、旧 head 只读且只有一个 head，并保证 `successionId` 在 Thread 内一次尝试唯一（失败/提交/重开/收口后新键重用拒绝，同幂等键原请求仍 duplicate）；WO-04 进一步提供 generation 只由 `runtime.recovered` 递增、正常接续与记录延迟工具结果不改变 generation 的 Core 实现与真实子进程证据（含接续中途停机恢复后旧代不能 ready/advance、新代可以）。独立 fast-check、真实账本/快照/重放与子进程屏障崩溃证据见 [Thread-Owned 事件与存储契约](agentdev-030-thread-owned-event-contract.md) 与 [Runtime 恢复与工具三态契约](agentdev-030-runtime-tool-contract.md)。V6 场景 1 的完整长链路（含外部结果与 Binding）仍待 WO-06/WO-08 复验，未标 `verified`。
-- **状态**：implemented
+- **验证证据**：WO-03 已落地同 Runtime 接续协议（`succession.requested` / `successor prepared` / `ready` / `thread.head.advanced` / `failed`），固定回归证明连续两次接续前后 `authority.generation` 不变、旧 head 只读且只有一个 head，并保证 `successionId` 在 Thread 内一次尝试唯一（失败/提交/重开/收口后新键重用拒绝，同幂等键原请求仍 duplicate）；WO-04 进一步提供 generation 只由 `runtime.recovered` 递增、正常接续与记录延迟工具结果不改变 generation 的 Core 实现与真实子进程证据（含接续中途停机恢复后旧代不能 ready/advance、新代可以）。独立 fast-check、真实账本/快照/重放与子进程屏障崩溃证据见 [Thread-Owned 事件与存储契约](agentdev-030-thread-owned-event-contract.md) 与 [Runtime 恢复与工具三态契约](agentdev-030-runtime-tool-contract.md)。WO-08 V6-1 证明两次正常接续前后 `runtimeGeneration` 恒为 1 且无 `runtime.recovered`，V6-2 竞争推进头也不产生新一代；见 [WO-08 验收报告](agentdev-030-wo08-acceptance-report.md)。
+- **提交**：`6a7b994`、`3269bb0`、`71bedac`、`f2a45e6`
+- **状态**：verified
 
 ### BC-004：分支创建新的 Thread
 
@@ -64,8 +67,9 @@
 - **新行为**：真正分叉的工作创建新的 Thread；新 Thread 拥有自己的 head、Inbox、Runtime、Feature 状态指针和执行权。
 - **原因**：不同工作不能共享同一个可变 head 或执行权。
 - **依据**：ADR-0002 不变量 10。
-- **验证证据**：WO-06 已落地 Core 分支谱系与隔离契约：`branchThread` 通过单条 `thread.created` 首事实原子发布分支身份、`branchOf` 不可变祖先引用、初始 head 与 Runtime generation（`sourcePrefixDigest` 引用不可变祖先事实前缀，不再有事后谱系事件）；新 Thread 拥有独立 head、Inbox、Feature 状态指针、Binding、Runtime 与 authority，不复制源 Thread 可变状态，源 Thread 后续追加事实不改变祖先摘要；既有普通线程拒绝覆盖与 `thread.branched` 事后谱系；`binding-branch-contract` 固定回归与 `binding-branch-store-properties` 真实 store fast-check 覆盖从同一祖先分叉的两条分支交错接纳输入、启动同 `callId` 工具、捕获同 `(featureId, scope)` 状态、建立同 `bindingId`/外部 ID 的 Binding、分别恢复换代以及正确 Binding 接收者路由，且逐操作断言其它 Thread 前缀不变；`binding-branch-process` 真实子进程屏障覆盖发布前/后终止、重试 duplicate、并发创建唯一胜者与同请求去重、同键不同内容冲突；谱系边界（自指/非法摘要/越界/目标已存在）有固定回归；损坏/滞后快照回退与分支谱系重启重放一致。详见 [Binding、分支隔离与游标对账契约](agentdev-030-binding-branch-contract.md) 与 [测试并发与 fsync 争用调查](../investigations/2026-12-27-agentdev-030-test-fsync-concurrency.md)。WO-08 长链路（含 ContextBlock 共享内容策略、宿主路由）仍待复验，未标 `verified`。
-- **状态**：implemented
+- **验证证据**：WO-06 已落地 Core 分支谱系与隔离契约：`branchThread` 通过单条 `thread.created` 首事实原子发布分支身份、`branchOf` 不可变祖先引用、初始 head 与 Runtime generation（`sourcePrefixDigest` 引用不可变祖先事实前缀，不再有事后谱系事件）；新 Thread 拥有独立 head、Inbox、Feature 状态指针、Binding、Runtime 与 authority，不复制源 Thread 可变状态，源 Thread 后续追加事实不改变祖先摘要；既有普通线程拒绝覆盖与 `thread.branched` 事后谱系；`binding-branch-contract` 固定回归与 `binding-branch-store-properties` 真实 store fast-check 覆盖从同一祖先分叉的两条分支交错接纳输入、启动同 `callId` 工具、捕获同 `(featureId, scope)` 状态、建立同 `bindingId`/外部 ID 的 Binding、分别恢复换代以及正确 Binding 接收者路由，且逐操作断言其它 Thread 前缀不变；`binding-branch-process` 真实子进程屏障覆盖发布前/后终止、重试 duplicate、并发创建唯一胜者与同请求去重、同键不同内容冲突；谱系边界（自指/非法摘要/越界/目标已存在）有固定回归；损坏/滞后快照回退与分支谱系重启重放一致。详见 [Binding、分支隔离与游标对账契约](agentdev-030-binding-branch-contract.md) 与 [测试并发与 fsync 争用调查](../investigations/2026-12-27-agentdev-030-test-fsync-concurrency.md)。WO-08 V6-6 已通过根/分支交错输入、同 callId 工具、同 `(featureId, scope)` 状态版本、同外部身份 Binding、独立恢复换代与不可变祖先摘要的完整长链路；ContextBlock 内容复制/裁剪策略仍按契约留待宿主，见 [WO-08 验收报告](agentdev-030-wo08-acceptance-report.md)。
+- **提交**：`71bedac`、`f2a45e6`
+- **状态**：verified
 
 ### BC-005：工具状态区分已执行、已交付和未知
 
@@ -75,8 +79,9 @@
 - **新行为**：工具和外部副作用显式保留 executed、delivered 和 unknown；unknown 不得静默重做或伪装成确定结果。
 - **原因**：崩溃可能发生在副作用和结果交付之间。
 - **依据**：ADR-0002 不变量 8。
-- **验证证据**：WO-04 已落地 Core 契约与真实可调用接口：`tool.call.started` / `tool.result.stored` / `tool.result.delivered` 证据分离，`unknown` 由崩溃/换代后无结果证据的 started 读取面派生且只能由 `tool.outcome.reconciled` 凭能力方证据显式收敛；`ToolSideEffectAdapter` 提供稳定幂等键与核对证据，外部副作用计数与调用日志位于账本之外。固定判据、独立 reference 与真实 store fast-check、真实子进程屏障覆盖副作用前/执行中/生效后存结果前/存结果后交付前/交付后确认前崩溃及重复恢复不重做，详见 [Runtime 恢复与工具三态契约](agentdev-030-runtime-tool-contract.md) 与 `runtime-contract` / `runtime-properties` / `runtime-process`。WO-07 追加官方工具包真实接入证据：MCPFeature 真实 stdio 工具执行/结果交付与 server 进程退出后的真实重连，ShellFeature `safe_trash_delete/list` 真实文件移动，ImageReaderFeature 真实 PNG 受管快照注入，AuditFeature ToolUse guard 拒绝/放行与 Hook effect `deny`/`allow` 关联，TTS/WebSearch/Visual 错误边界均经 `ThreadHost` 验证，见 [官方运行包接入契约与逐包矩阵](agentdev-030-official-package-contract.md)；V6 场景 3 完整长链路（含模型请求与 Binding）仍待 WO-08 复验，未标 `verified`。
-- **状态**：implemented
+- **验证证据**：WO-04 已落地 Core 契约与真实可调用接口：`tool.call.started` / `tool.result.stored` / `tool.result.delivered` 证据分离，`unknown` 由崩溃/换代后无结果证据的 started 读取面派生且只能由 `tool.outcome.reconciled` 凭能力方证据显式收敛；`ToolSideEffectAdapter` 提供稳定幂等键与核对证据，外部副作用计数与调用日志位于账本之外。固定判据、独立 reference 与真实 store fast-check、真实子进程屏障覆盖副作用前/执行中/生效后存结果前/存结果后交付前/交付后确认前崩溃及重复恢复不重做，详见 [Runtime 恢复与工具三态契约](agentdev-030-runtime-tool-contract.md) 与 `runtime-contract` / `runtime-properties` / `runtime-process`。WO-07 追加官方工具包真实接入证据：MCPFeature 真实 stdio 工具执行/结果交付与 server 进程退出后的真实重连，ShellFeature `safe_trash_delete/list` 真实文件移动，ImageReaderFeature 真实 PNG 受管快照注入，AuditFeature ToolUse guard 拒绝/放行与 Hook effect `deny`/`allow` 关联，TTS/WebSearch/Visual 错误边界均经 `ThreadHost` 验证，见 [官方运行包接入契约与逐包矩阵](agentdev-030-official-package-contract.md)；WO-08 V6-3 在真实宿主子进程四个故障窗口验证外部计数、持久回执与下一次模型请求（`unknown`/`stored`/`delivered` 分离、不静默重做）；V6-5 固定 Hook 拒绝/异常隔离；WO-08 修复“结果已存未交付却提前写入模型上下文”的缺陷并补回归；见 [WO-08 验收报告](agentdev-030-wo08-acceptance-report.md)。
+- **提交**：`3269bb0`、`ff79cab`、`f2a45e6`
+- **状态**：verified
 
 ### BC-006：Feature 业务状态由 Feature 解释，Core 保存版本关系
 
@@ -86,8 +91,9 @@
 - **新行为**：Feature 持有业务状态语义；Core 只保存状态身份、范围、版本、来源、快照引用和恢复关系。
 - **原因**：Core 不应成为所有业务领域的解释器。
 - **依据**：ADR-0002 不变量 7。
-- **验证证据**：WO-05 已落地 Feature 状态版本/视图与真实可调用恢复接口：`feature.state.captured` / `feature.state.restored` 携带 `featureId`、`scope`、`version`、`parentVersion`、`source`、`restoreReason` 与深拷贝冻结值快照；不同 scope 独立版本且跨 scope 恢复 `feature_state_scope_mismatch`，缺来源 `feature_state_source_missing`，缺父版本/无迁移证据 `unproven`、适配器失败 `migration_failed`、声明无状态 `stateless` 彼此区分且只暴露 `unproven`/降级视图；接续或 Runtime 恢复换代后上下文视图自动降级，必须以显式证明恢复；`ThreadEventStore.readFeatureStates` 与 `projectFeatureStates` 从权威前缀重建，重启/旧代 fence 与嵌套值隔离已测；固定回归、独立 reference fast-check 与真实 store fast-check 详见 `feature-composition-contract` / `feature-composition-properties` / `feature-composition-store-properties` 与 [Feature 状态与装配历史契约](agentdev-030-feature-composition-contract.md)。WO-06 分支状态指针与 WO-08 长链路复验仍待完成，未标 `verified`。
-- **状态**：implemented
+- **验证证据**：WO-05 已落地 Feature 状态版本/视图与真实可调用恢复接口：`feature.state.captured` / `feature.state.restored` 携带 `featureId`、`scope`、`version`、`parentVersion`、`source`、`restoreReason` 与深拷贝冻结值快照；不同 scope 独立版本且跨 scope 恢复 `feature_state_scope_mismatch`，缺来源 `feature_state_source_missing`，缺父版本/无迁移证据 `unproven`、适配器失败 `migration_failed`、声明无状态 `stateless` 彼此区分且只暴露 `unproven`/降级视图；接续或 Runtime 恢复换代后上下文视图自动降级，必须以显式证明恢复；`ThreadEventStore.readFeatureStates` 与 `projectFeatureStates` 从权威前缀重建，重启/旧代 fence 与嵌套值隔离已测；固定回归、独立 reference fast-check 与真实 store fast-check 详见 `feature-composition-contract` / `feature-composition-properties` / `feature-composition-store-properties` 与 [Feature 状态与装配历史契约](agentdev-030-feature-composition-contract.md)。WO-08 V6-4 验证多版本来源/父链、错误 scope 与缺来源拒绝、缺父版本/无适配器 `unproven`、迁移失败 `migration_failed` 与无状态 `stateless` 显式降级及恢复回指；V6-6 验证分支同 scope 状态指针独立；见 [WO-08 验收报告](agentdev-030-wo08-acceptance-report.md)。
+- **提交**：`b7c3d78`、`71bedac`、`f2a45e6`
+- **状态**：verified
 
 ### BC-007：Agent 装配具有可回指的历史身份
 
@@ -97,8 +103,9 @@
 - **新行为**：CompositionRevision 区分声明版本、实现身份、有效行为和模型可见 AX surface；历史决策可以回指当时的装配身份。
 - **原因**：实现、行为和工具表面可能独立变化。
 - **依据**：ADR-0002 不变量 9。
-- **验证证据**：WO-05 已落地 `CompositionRevision` 四维身份（`declaredVersions`、`implementationIdentity`、`behaviorIdentity`、`axSurface`）与 `compositionRevisionDigest`；四维逐一变更分别得到不同摘要与 revision，历史 revision 与决策回指保持稳定；真实可调用 `establishComposition` / `stageCompositionCandidate` / `commitCompositionCandidate(validator)` / `rollbackCompositionCandidate` 实现候选、验证、提交与回退，校验失败或抛错只提交 `composition.revision.rolled_back`，候选绝不投影为有效装配；行为 Hook 允许/拒绝/改写/异常/重试关联具体决策或工具调用，纯观察 `observe` 不落事实且直连契约拒绝；`ThreadEventStore.readComposition` / `readDecisions` / `readHookEffects` 与对应投影从权威前缀重建，重启与旧代 fence、嵌套值隔离已测；固定回归、独立 reference fast-check 与真实 store fast-check 详见 `feature-composition-contract` / `feature-composition-properties` / `feature-composition-store-properties` 与 [Feature 状态与装配历史契约](agentdev-030-feature-composition-contract.md)。WO-07 追加官方运行包装配接入证据：`ThreadHost` 从真实 `AgentFeature` 声明与已注册工具构造 `declaredVersions` / `implementationIdentity` / `behaviorIdentity` / `axSurface` 四维身份，摘要一致复用有效 revision，变更走 stage→validate→commit 并保留历史；模型决策记录回指当时 revision，`getDeclaration()` 逐 Feature 核销实际加载来源（`packageName/packageVersion/packageRoot/source`），并修正 audit/audio-feedback/plugin-compat 缺失包信息与 plugin 工具注册、Windows 插件入口导入、visual 配置保留问题，见 [官方运行包接入契约与逐包矩阵](agentdev-030-official-package-contract.md)；WO-08 长链路复验仍待完成，未标 `verified`。
-- **状态**：implemented
+- **验证证据**：WO-05 已落地 `CompositionRevision` 四维身份（`declaredVersions`、`implementationIdentity`、`behaviorIdentity`、`axSurface`）与 `compositionRevisionDigest`；四维逐一变更分别得到不同摘要与 revision，历史 revision 与决策回指保持稳定；真实可调用 `establishComposition` / `stageCompositionCandidate` / `commitCompositionCandidate(validator)` / `rollbackCompositionCandidate` 实现候选、验证、提交与回退，校验失败或抛错只提交 `composition.revision.rolled_back`，候选绝不投影为有效装配；行为 Hook 允许/拒绝/改写/异常/重试关联具体决策或工具调用，纯观察 `observe` 不落事实且直连契约拒绝；`ThreadEventStore.readComposition` / `readDecisions` / `readHookEffects` 与对应投影从权威前缀重建，重启与旧代 fence、嵌套值隔离已测；固定回归、独立 reference fast-check 与真实 store fast-check 详见 `feature-composition-contract` / `feature-composition-properties` / `feature-composition-store-properties` 与 [Feature 状态与装配历史契约](agentdev-030-feature-composition-contract.md)。WO-07 追加官方运行包装配接入证据：`ThreadHost` 从真实 `AgentFeature` 声明与已注册工具构造 `declaredVersions` / `implementationIdentity` / `behaviorIdentity` / `axSurface` 四维身份，摘要一致复用有效 revision，变更走 stage→validate→commit 并保留历史；模型决策记录回指当时 revision，`getDeclaration()` 逐 Feature 核销实际加载来源（`packageName/packageVersion/packageRoot/source`），并修正 audit/audio-feedback/plugin-compat 缺失包信息与 plugin 工具注册、Windows 插件入口导入、visual 配置保留问题，见 [官方运行包接入契约与逐包矩阵](agentdev-030-official-package-contract.md)；WO-08 V6-5 验证声明版本、实现来源、有效行为、AX surface 四维分别变化产生新 revision、历史决策稳定回指当时装配、热重载候选校验失败只回滚且不替换有效 revision，以及行为 Hook 改写/拒绝/异常/变换关联具体调用、纯观察不落事实；V6-8 核对 19 包清单与宿主源码不依赖旧存储；见 [WO-08 验收报告](agentdev-030-wo08-acceptance-report.md)。
+- **提交**：`b7c3d78`、`ff79cab`、`f2a45e6`
+- **状态**：verified
 
 ### BC-008：Core 不负责 Claw 产品层和用户数据迁移
 
@@ -108,8 +115,9 @@
 - **新行为**：AgentDev Core 只提供共同运行语义；Claw UI、IM、桌面、平台路由、数据根和旧数据迁移属于宿主工程。
 - **原因**：框架必须能被多个宿主托管，且 0.3.0 不把旧用户数据作为 Core 正确性的隐含前提。
 - **依据**：ADR-0002；AgentDevClaw ADR-0079 D12、D14。
-- **验证证据**：WO-07 提供宿主替身接入和零旧数据读取证据：`ThreadHost` / `official.ts` 仅消费 Thread-Owned 公共契约，不导入旧 `AgentSession` / `FileSessionStore` / `WorkThread`；`scripts/verify-official-packages.mjs` 清除 `AGENTDEV_*` / `PROTOCLAW_*` / `XIAOMI_TTS_API_KEY` 环境变量后逐包 build/严格 typecheck/契约测试；Viewer 仅回环、外部平台使用确定性 metadata + `facade.onCall` 替身、模型与网络使用本地确定性替身，不依赖 Claw UI、真实账号或真实网络，见 [官方运行包接入契约与逐包矩阵](agentdev-030-official-package-contract.md)；完整包依赖审计与 WO-08 长链路收口仍待完成，未标 `verified`。
-- **状态**：implemented
+- **验证证据**：WO-07 提供宿主替身接入和零旧数据读取证据：`ThreadHost` / `official.ts` 仅消费 Thread-Owned 公共契约，不导入旧 `AgentSession` / `FileSessionStore` / `WorkThread`；`scripts/verify-official-packages.mjs` 清除 `AGENTDEV_*` / `PROTOCLAW_*` / `XIAOMI_TTS_API_KEY` 环境变量后逐包 build/严格 typecheck/契约测试；Viewer 仅回环、外部平台使用确定性 metadata + `facade.onCall` 替身、模型与网络使用本地确定性替身，不依赖 Claw UI、真实账号或真实网络，见 [官方运行包接入契约与逐包矩阵](agentdev-030-official-package-contract.md)；WO-08 V6-8 核对 19 个 workspace 与验证脚本清单一致、逐包构建/严格 typecheck/官方契约测试与加载来源核销；`host.ts`/`official.ts` import 行不引用旧 Session/WorkThread；本轮未修改 Claw 仓库，只定义 Claw 尝试接入步骤与判据（见 [WO-08 验收报告](agentdev-030-wo08-acceptance-report.md) 第 9 节）；完整依赖审计与 Claw 产品层仍属后续宿主工程范围。
+- **提交**：`ff79cab`、`f2a45e6`
+- **状态**：verified
 
 ## 维护记录
 
@@ -124,3 +132,4 @@
 | 2026-12-27 | WO-06 Binding 归属/程序与模型已知/恢复核对、分支独立 Thread 与不可变祖先前缀、游标断线对账、快照重放与独立/真实 store fast-check 证据登记；BC-004 标 implemented、BC-001/BC-002 补证据，未标 verified | [Binding、分支隔离与游标对账契约](agentdev-030-binding-branch-contract.md) |
 | 2026-12-27 | WO-06 修复分支谱系可见窗口：分支身份/祖先引用/初始 head 并入 `thread.created` 首事实原子发布，移除事后谱系事件；补真实子进程发布前/后终止、重试 duplicate、并发唯一胜者与冲突证据；登记默认并发 fsync 争用调查与受控并发入口，不调高超时/不减少覆盖 | [Binding、分支隔离与游标对账契约](agentdev-030-binding-branch-contract.md)、[测试并发与 fsync 争用调查](../investigations/2026-12-27-agentdev-030-test-fsync-concurrency.md) |
 | 2026-12-27 | WO-07 落地 `ThreadHost` 公共宿主装配、全部官方 workspace 包逐包真实接入与契约测试、共享生命周期 fast-check、MCP 真实断连重连与受控并发入口；修正 audit/audio/plugin-compat 包信息与 plugin 工具注册/导入、visual 配置保留问题；补逐包加载来源与外部替身/剩余限制矩阵；BC-001、BC-005、BC-007、BC-008 补证据，BC-001/BC-008 标 implemented、未标 verified | [官方运行包接入契约与逐包矩阵](agentdev-030-official-package-contract.md) |
+| 2026-12-27 | WO-08 执行 V6 九组长链路、逐包 19/19 复验与受控并发；修复交接输入补齐与工具交付前上下文写入顺序两处缺陷并补回归；BC-001 至 BC-008 逐一补齐实现/性质/长链路证据与提交引用并标 verified；记录限制、未执行项与 Claw 尝试接入步骤/判据 | [WO-08 验收报告](agentdev-030-wo08-acceptance-report.md)、`f2a45e6` |

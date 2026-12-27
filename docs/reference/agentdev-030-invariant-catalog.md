@@ -2,7 +2,7 @@
 
 - 适用范围：AgentDev Core、官方运行包和 Core 直接承诺的宿主适配边界
 - 上位依据：AgentDevClaw-0.3.0 `docs/adr/0079-thread-owned-persistence-agentdev-030.md`
-- 状态：规则已确认；有限模型证据见[模型矩阵](../plans/2026-12-27-agentdev-030-tla-model-matrix.md)。实现、性质测试和长链路验收未完成。
+- 状态：规则已确认；有限模型证据见[模型矩阵](../plans/2026-12-27-agentdev-030-tla-model-matrix.md)；实现、性质测试与 WO-08 长链路验收已完成，逐项证据、提交与限制见[WO-08 验收报告](agentdev-030-wo08-acceptance-report.md)。本轮未复跑 TLC（由派发方负责），也未把未运行项写成通过。
 
 本文档把上位 ADR 的架构不变量整理为可执行的性质卡片。它不定义具体表结构，也不把当前实现当成契约。每张卡片都必须在实现后补充测试文件、模型配置、结果和提交引用。
 
@@ -29,7 +29,7 @@
 - **反例**：恢复后生成新 Thread ID，旧 Inbox 或 Binding 无法寻址。
 - **依据**：ADR-0079 D2、D4、D9。
 - **测试层级**：TLA+、实现性质测试、长链路恢复。
-- **状态**：confirmed。
+- **状态**：verified（实现、性质与 WO-08 长链路证据见[WO-08 验收报告](agentdev-030-wo08-acceptance-report.md)）。
 
 ### INV-002：Session 接续不产生 Runtime generation
 
@@ -40,7 +40,7 @@
 - **反例**：`session.successor.ready` 后出现 `runtime.generation.started`，但没有 Runtime 生命周期事件。
 - **依据**：ADR-0079 D3、D4、D8。
 - **测试层级**：TLA+、长链路。
-- **状态**：confirmed。
+- **状态**：verified（实现、性质与 WO-08 长链路证据见[WO-08 验收报告](agentdev-030-wo08-acceptance-report.md)）。
 
 ### INV-003：单一权威 head 与执行权
 
@@ -51,7 +51,7 @@
 - **反例**：旧 head 和新 head 都被投影为可消费状态。
 - **依据**：ADR-0079 不变量 4、D8。
 - **测试层级**：TLA+、并发性质测试。
-- **状态**：confirmed。
+- **状态**：verified（实现、性质与 WO-08 长链路证据见[WO-08 验收报告](agentdev-030-wo08-acceptance-report.md)）。
 
 ### INV-004：分支隔离
 
@@ -62,7 +62,7 @@
 - **反例**：分支 B 的输入出现在 Thread A 的 Inbox。
 - **依据**：ADR-0079 D9。
 - **测试层级**：TLA+、实现性质测试、长链路。
-- **状态**：confirmed。
+- **状态**：verified（实现、性质与 WO-08 长链路证据见[WO-08 验收报告](agentdev-030-wo08-acceptance-report.md)）。
 
 ## 3. 事实、提交和投影
 
@@ -75,7 +75,7 @@
 - **反例**：投影被手工修改后恢复流程接受了它而不核对事实账本。
 - **依据**：ADR-0079 D6、D7，不变量 9、10。
 - **测试层级**：实现性质测试、重建实验。
-- **状态**：confirmed。
+- **状态**：verified（实现、性质与 WO-08 长链路证据见[WO-08 验收报告](agentdev-030-wo08-acceptance-report.md)）。
 
 ### INV-006：提交前状态不可见为事实
 
@@ -86,7 +86,7 @@
 - **反例**：候选 head 未提交却被恢复为当前 head。
 - **依据**：ADR-0079 D6、D8，不变量 9。
 - **测试层级**：TLA+、故障注入长链路。
-- **状态**：confirmed。
+- **状态**：verified（实现、性质与 WO-08 长链路证据见[WO-08 验收报告](agentdev-030-wo08-acceptance-report.md)）。
 
 ### INV-007：控制投影确定性
 
@@ -97,7 +97,7 @@
 - **反例**：从同一事件前缀重建出不同 head。
 - **依据**：ADR-0079 不变量 16。
 - **测试层级**：参考模型差分、重启回放。
-- **状态**：confirmed。
+- **状态**：verified（实现、性质与 WO-08 长链路证据见[WO-08 验收报告](agentdev-030-wo08-acceptance-report.md)）。
 
 ### INV-008：历史行为可回指
 
@@ -107,7 +107,7 @@
 - **允许例外**：纯诊断日志可以短期存在，但影响行为的事实不能缺失。
 - **依据**：ADR-0079 D7、不变量 17。
 - **测试层级**：事件关联性质、composition replay。
-- **状态**：confirmed。
+- **状态**：verified（实现、性质与 WO-08 长链路证据见[WO-08 验收报告](agentdev-030-wo08-acceptance-report.md)）。
 
 ## 4. 接续与恢复
 
@@ -120,7 +120,7 @@
 - **反例**：失败候选出现在控制投影或被 Inbox 消费。
 - **依据**：ADR-0079 D8。
 - **测试层级**：TLA+、性质测试、长链路。
-- **状态**：confirmed。
+- **状态**：verified（实现、性质与 WO-08 长链路证据见[WO-08 验收报告](agentdev-030-wo08-acceptance-report.md)）。
 
 ### INV-010：Runtime 恢复以已提交事实为准
 
@@ -130,7 +130,7 @@
 - **允许例外**：物理快照用于加速，但必须验证覆盖的事件位置。
 - **依据**：ADR-0079 D4、D6，不变量 13。
 - **测试层级**：TLA+、进程级长链路。
-- **状态**：confirmed。
+- **状态**：verified（实现、性质与 WO-08 长链路证据见[WO-08 验收报告](agentdev-030-wo08-acceptance-report.md)）。
 
 ### INV-011：工具执行 / 交付 / 未知三态
 
@@ -140,7 +140,7 @@
 - **允许例外**：能力方提供幂等键或明确核对结果后，才可收敛未知。
 - **依据**：ADR-0079 D10。
 - **测试层级**：TLA+、故障注入长链路。
-- **状态**：confirmed。
+- **状态**：verified（实现、性质与 WO-08 长链路证据见[WO-08 验收报告](agentdev-030-wo08-acceptance-report.md)）。
 
 ### INV-012：Feature 状态恢复带来源
 
@@ -150,7 +150,7 @@
 - **允许例外**：Feature 声明无状态或显式声明丢弃运行态。
 - **依据**：ADR-0079 D5、不变量 15。
 - **测试层级**：Feature contract property、恢复长链路。
-- **状态**：confirmed。
+- **状态**：verified（实现、性质与 WO-08 长链路证据见[WO-08 验收报告](agentdev-030-wo08-acceptance-report.md)）。
 
 ## 5. 装配与观察
 
@@ -162,7 +162,7 @@
 - **允许例外**：未影响有效行为的内部文件变化可以只记录实现身份变化。
 - **依据**：ADR-0079 D7。
 - **测试层级**：composition replay property。
-- **状态**：confirmed。
+- **状态**：verified（实现、性质与 WO-08 长链路证据见[WO-08 验收报告](agentdev-030-wo08-acceptance-report.md)）。
 
 ### INV-014：影响行为的 Hook 可关联
 
@@ -172,7 +172,7 @@
 - **允许例外**：纯诊断结果可以留在短期日志。
 - **依据**：ADR-0079 D7 和 plan §4.5。
 - **测试层级**：Hook contract tests、composition replay。
-- **状态**：confirmed。
+- **状态**：verified（实现、性质与 WO-08 长链路证据见[WO-08 验收报告](agentdev-030-wo08-acceptance-report.md)）。
 
 ### INV-015：实时通道不是事实来源
 
@@ -182,11 +182,13 @@
 - **允许例外**：中间进度通知不保证逐条重放。
 - **依据**：ADR-0079 D6、不变量 20。
 - **测试层级**：transport fault test、reconciliation property。
-- **状态**：confirmed。
+- **状态**：verified（实现、性质与 WO-08 长链路证据见[WO-08 验收报告](agentdev-030-wo08-acceptance-report.md)）。
 
 ## 6. 性质覆盖矩阵
 
-下表的模型列只列已经检查的抽象关系，范围见[模型矩阵](../plans/2026-12-27-agentdev-030-tla-model-matrix.md)。右侧是**待实现**的测试任务，工单见[派发包](../dispatch/agentdev-030-work-order-bundle.md)，场景号对应[验证计划 V6](../plans/2026-12-27-agentdev-030-verification-and-dispatch-plan.md)。模型结果不改变卡片的 `confirmed` 状态。
+> **WO-08 收口**：WO-08 在同一版本上执行 V6 九组长链路（真实公共宿主、真实落盘、真实子进程故障与账本外见证）并通过，同时完成 19/19 逐包 build/严格 typecheck/官方契约测试与受控并发。上表性质卡片的实现、性质测试与长链路证据已齐；INV-014、INV-015 按契约/长链路判定，其余模型列引用 V0 [模型矩阵](../plans/2026-12-27-agentdev-030-tla-model-matrix.md)（模型与配置未改动）。TLC 复跑与额外全仓回归由派发方负责，本轮未把 TLC 复跑写成通过。逐项证据、提交、限制与 Claw 尝试接入步骤/判据见[WO-08 长链路验收与文档收口报告](agentdev-030-wo08-acceptance-report.md)。
+
+下表的模型列只列已经检查的抽象关系，范围见[模型矩阵](../plans/2026-12-27-agentdev-030-tla-model-matrix.md)。右侧是**待实现**的测试任务，工单见[派发包](../dispatch/agentdev-030-work-order-bundle.md)，场景号对应[验证计划 V6](../plans/2026-12-27-agentdev-030-verification-and-dispatch-plan.md)。模型结果不改变卡片的 `verified` 状态（实现与长链路证据见 WO-08 报告）。
 
 > WO-01 最小事件契约、WO-02 可重启事件存储/快照/故障证据与 WO-03 Session succession 原子协议、重开收口、快照格式 v2 及限制见 [Thread-Owned 事件与存储契约](agentdev-030-thread-owned-event-contract.md)。WO-03 已提供 INV-002、003、009 的 Core 侧纯函数、真实账本/快照/重放（含 `successionId` Thread 内一次尝试唯一与重开后不可重用）、独立 fast-check、固定回归、竞争唯一胜者与真实子进程屏障崩溃证据，可用于 V6 场景 1、2 的局部实现证据；但仍不改变下表性质卡片状态，也不提前标记 `verified`：WO-06（Binding/branch）与 WO-08 长链路复验仍待后续工单。
 

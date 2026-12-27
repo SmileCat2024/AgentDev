@@ -115,3 +115,4 @@ node scripts/verify-official-packages.mjs --report=.agentdev/temp/wo07-verify-re
 - **Viewer**：只验证回环 HTTP/UDS/MCP 协议读取同一份宿主声明，不打开浏览器、不接 Claw UI，不清除非回环 Bearer 认证路径（既有测试覆盖）。
 - **create-feature**：属于脚手架 CLI，不实现 `AgentFeature`，不参与 ThreadHost 装配；本工单只验证 build/typecheck 与 scaffold 测试。
 - **未执行 WO-08**：未执行 V6 全场景长链路复验、TLA+ 复跑与行为登记册最终证据收口；不变量卡片保持 `confirmed`，行为变化条目只补 WO-07 局部证据，不标 `verified`。
+- **WO-08 后续修正**：追加 `ThreadHost.adoptPendingInput` / `ThreadHostPendingInputAdoption` / `ThreadHostAdoptPendingInputResult` 以在接续/恢复重新装配后补齐待处理输入正文，并调整工具消息与调用改写在 `tool.result.delivered` 提交后才写入模型上下文；V6 九场景与逐包复验见 [WO-08 长链路验收与文档收口报告](agentdev-030-wo08-acceptance-report.md)。

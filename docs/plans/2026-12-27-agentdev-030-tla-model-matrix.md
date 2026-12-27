@@ -2,7 +2,7 @@
 
 2026-12-27 · [ADR-0002](../adr/0002-thread-owned-persistence-agentdev-030.md) · [性质目录](../reference/agentdev-030-invariant-catalog.md) · [实现验收计划](2026-12-27-agentdev-030-verification-and-dispatch-plan.md)
 
-**结论：四个核心切片、状态版本切片和一个跨线程联合模型均完成有限域检查；八个故障副本均产生预期反例。** 这是 V0 设计证据。Core 尚没有通过这些场景的实现证据。
+**结论：四个核心切片、状态版本切片和一个跨线程联合模型均完成有限域检查；八个故障副本均产生预期反例。** 这是 V0 设计证据。派发方本轮已全量复跑 TLC：退出码 0，六模型八对照通过；Core 实现与 WO-08 长链路验收证据见[WO-08 验收报告](../reference/agentdev-030-wo08-acceptance-report.md)。
 
 ## 1. 复现与判定
 

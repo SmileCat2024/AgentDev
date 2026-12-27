@@ -27,7 +27,7 @@ WO-07 在 `packages/core/src/core/thread-owned/` 新增 `official.ts` 与 `host.
 |---|---|---|
 | 输入接纳/消费 | `acceptInput` / `runCall` / `runInput` / `runNextInput` / `runPendingInputs`；输入正文由宿主内存暂存，账本只保存输入 ID 与消费边界 | `input.accepted` / `input.consumed` |
 | 模型请求 | 每 Step 先捕获连续 Feature State View，再调用注入的 `LLMClient`；模型异常返回 `model_request_failed` 且不伪造决策 | 自动 `feature.state.captured`、`decision.recorded`（回指 `sessionId`、`generation`、`compositionRevision`、`featureStateRefs`） |
-| 工具 | 真实工具注册表 + 上下文注入器；`ThreadRuntime.executeToolCall` / `deliverToolResult` 分离执行、结果持久化与交付 | `tool.call.started` / `tool.result.stored` / `tool.result.delivered` |
+| 工具 | 真实工具注册表 + 上下文注入器；`ThreadRuntime.executeToolCall` / `deliverToolResult` 分离执行、结果持久化与交付；`delivered` 仅在下一次包含目标工具结果的模型请求取得响应后确认 | `tool.call.started` / `tool.result.stored` / `tool.result.delivered` |
 | 影响行为的 Hook | `guard`（ToolUse / StepFinish）与 `transform`（ToolResultTransform）记录 allow/deny/rewrite/error 并关联工具调用或决策；`observe` 仅执行不落事实 | `hook.effect.recorded` |
 | 状态恢复 | `captureFeatureStates` / `restoreFeatureStates(reason, { featureIds?, versions?, restoreOrigin? })`；无状态显式 `skipped/not_stateful`，迁移失败显式 `migration_failed`，缺失连续性不伪装为 live | `feature.state.captured` / `feature.state.restored` |
 | Runtime 换代 | `stopRuntime` / `recoverRuntime` 仅经 `runtime.stopped` / `runtime.recovered` 改变 generation；旧 host 写入被 fence 拒绝 `stale_generation` | 运行代事实 |
@@ -114,5 +114,5 @@ node scripts/verify-official-packages.mjs --report=.agentdev/temp/wo07-verify-re
 - **平台能力**：Visual 关闭 Python/桌面监控、Audio 关闭真实播放、TTS `autoPlay:false`、Audit 关闭 SQLite 缓存、WebSearch 关闭 crawl4ai、Plugin 仅临时确定性插件；这些真实能力与平台差异保持既有包测试/运行环境责任，不在 WO-07 结果中冒称已验证。
 - **Viewer**：只验证回环 HTTP/UDS/MCP 协议读取同一份宿主声明，不打开浏览器、不接 Claw UI，不清除非回环 Bearer 认证路径（既有测试覆盖）。
 - **create-feature**：属于脚手架 CLI，不实现 `AgentFeature`，不参与 ThreadHost 装配；本工单只验证 build/typecheck 与 scaffold 测试。
-- **未执行 WO-08**：未执行 V6 全场景长链路复验、TLA+ 复跑与行为登记册最终证据收口；不变量卡片保持 `confirmed`，行为变化条目只补 WO-07 局部证据，不标 `verified`。
-- **WO-08 后续修正**：追加 `ThreadHost.adoptPendingInput` / `ThreadHostPendingInputAdoption` / `ThreadHostAdoptPendingInputResult` 以在接续/恢复重新装配后补齐待处理输入正文，并调整工具消息与调用改写在 `tool.result.delivered` 提交后才写入模型上下文；V6 九场景与逐包复验见 [WO-08 长链路验收与文档收口报告](agentdev-030-wo08-acceptance-report.md)。
+- **WO-08 已完成收口**：V6 全场景长链路、逐包复验、受控并发与行为登记册/不变量证据均已补齐并标 `verified`；派发方本轮已全量复跑 TLC（退出码 0，六模型八对照通过）；返修后工具 `delivered` 改为下一次含目标结果的实际模型请求成功取得响应后确认，详见 [WO-08 验收报告](agentdev-030-wo08-acceptance-report.md)。
+- **WO-08 后续修正**：追加 `ThreadHost.adoptPendingInput` / `ThreadHostPendingInputAdoption` / `ThreadHostAdoptPendingInputResult` 以在接续/恢复重新装配后补齐待处理输入正文；工具交付证据改为在**下一次包含目标工具结果的实际 `llm.chat` 请求成功取得响应**后才提交 `tool.result.delivered`（请求失败、进程中止、Hook 删除/跳过结果或无下一次请求保持 `stored`，旧代拒绝且不重做副作用）；V6 九场景与逐包复验见 [WO-08 长链路验收与文档收口报告](agentdev-030-wo08-acceptance-report.md)。

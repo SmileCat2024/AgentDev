@@ -4,7 +4,7 @@
 - 适用范围：AgentDev Core、官方运行包和 AgentDev 仓库内的验证资产
 - 上位决策：AgentDevClaw-0.3.0 `docs/adr/0079-thread-owned-persistence-agentdev-030.md`
 - 事实基线：`docs/investigations/2026-12-27-agentdev-030-core-fact-survey.md`
-- 计划状态：WO-01 至 WO-08 已实现；WO-08 已执行 V6 九组长链路、逐包复验与受控并发（结果见[WO-08 验收报告](../reference/agentdev-030-wo08-acceptance-report.md)）。TLC 复跑与额外全仓回归由派发方负责，本轮未执行。
+- 计划状态：WO-01 至 WO-08 已实现；WO-08 已执行 V6 九组长链路、逐包复验与受控并发并在返修后复验（结果见[WO-08 验收报告](../reference/agentdev-030-wo08-acceptance-report.md)）。**派发方本轮已全量复跑 TLC：退出码 0，六模型八对照全部通过**；额外全仓回归由派发方负责。
 
 ## 1. 文档分工
 
@@ -112,7 +112,7 @@ Observation = {committedPrefix, control, decisions, externalEffectCounts, receip
 
 ### V6：长链路验收
 
-以下场景已由 WO-08 在同一版本上执行，逐项操作序列、故障前后提交位置、权威事实、读取结果、外部观察、限制与未覆盖项见[WO-08 验收报告](../reference/agentdev-030-wo08-acceptance-report.md)；TLC 复跑与额外全仓回归由派发方负责，本节不以进程成功退出代替断言。
+以下场景已由 WO-08 在同一版本上执行并在返修后复验，逐项操作序列、故障前后提交位置、权威事实、读取结果、外部观察、限制与未覆盖项见[WO-08 验收报告](../reference/agentdev-030-wo08-acceptance-report.md)；派发方本轮已全量复跑 TLC（退出码 0，六模型八对照通过），额外全仓回归由派发方负责，本节不以进程成功退出代替断言。
 
 | 场景 | 操作与故障注入 | 必须观察到的结果 |
 |---|---|---|

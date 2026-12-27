@@ -26,7 +26,7 @@ WO-04 继续只在 `packages/core/src/core/thread-owned/` 内扩展，不依赖�
 |---|---|---|
 | `tool.call.started` | `{ callId, generation, sessionId, toolName }` | 在运行中、未冻结、当前 generation 与当前 head Session 下登记调用开始证据（`started`）；`callId` 在 Thread 内唯一 |
 | `tool.result.stored` | `{ callId, generation, sessionId, resultDigest }` | 外部结果已持久化的独立证据；要求调用原始状态为 `started` 且属于当前 generation（跨代未知调用必须先核对）；结果摘要非空 |
-| `tool.result.delivered` | `{ callId, generation, sessionId }` | 模型已收到结果的独立证据；要求调用已 `stored`；`stored` 不等于 `delivered`，交付后仍可再次验证 |
+| `tool.result.delivered` | `{ callId, generation, sessionId }` | 模型已收到结果的独立证据；要求调用已 `stored`；`stored` 不等于 `delivered`；宿主必须在**实际发给模型的下一次请求包含该目标工具结果且成功取得响应**后才可提交，模型请求失败、进程中止、Hook 删除/跳过结果或无下一次请求时不得确认交付；交付后仍可再次验证 |
 | `tool.outcome.reconciled` | `{ callId, generation, sessionId, outcome, resultDigest }` | 显式收敛 `unknown`：`outcome = 'executed'` 必须带结果摘要并转为 `stored`；`outcome = 'absent'` 必须 `resultDigest = null` 并转为 `absent`。只允许读取面为 `unknown` 且当前运行代持有执行权的调用 |
 
 `unknown` 不作为事实伪造或覆盖：读取面在调用原始状态为 `started` 且运行时已 `stopped`、generation 已变化或线程已归档时派生为 `unknown`。`unknown` 不会自动变成 `stored`、`absent`、失败或可重做；只有能力方核对证据触发的 `tool.outcome.reconciled` 才能收敛。`absent`（已核实未发生）不授权自动重做同一 `callId`；重做必须是显式新 `callId` 的新调用。
@@ -99,6 +99,7 @@ WO-04 继续只在 `packages/core/src/core/thread-owned/` 内扩展，不依赖�
 - **fence 的作用边界**：`commitThreadEvent` 是纯事实契约，现有 `input.consumed`、`succession.*` 事实 payload 不携带 generation（保持 WO-01/03 事实形状兼容），它们的跨代请求隔离依赖 `ThreadEventCommitRequest.expectedGeneration`。`ThreadRuntime` 的所有调用都会填充该字段；直接调用纯契约并省略 `expectedGeneration` 等价于“不提世代主张的底层调用”，不由 fence 保护。新事件（`runtime.*` 与 `tool.*`）的 generation 写入 payload，因此在账本重放与快照校验中也会被独立检查。
 - **崩溃未提交 stop 的可观察状态**：进程崩溃但尚未恢复前，已提交前缀仍显示原 generation 处于 `running`，尚未跨越字段的工具调用仍是 `started`；调用 `recoverThreadRuntime` 推进 generation 后，无结果证据的 `started` 调用才由读取面派生为 `unknown`，随后才能核对。这是“恢复先建立新代，再收敛未知”的显式协议，不把崩溃前内存状态当成事实。
 - **工具调用跨 Session 接续**：`tool.result.stored` / `delivered` / `outcome.reconciled` 只要求 payload session 等于当前权威 head 且未冻结，不要求等于调用开始时的 session；因此交接后新 head 可以记录延迟返回的外部结果（为 WO-06 留出空间）。调用开始时的 session 仍记录在 `tool.call.started` 中供回查。
+- **交付证据的正向条件**：`tool.result.delivered` 不是“结果已写入上下文”的同义词。宿主应在**实际模型请求（包含目标工具结果）成功取得响应**之后才提交；已存结果在确认前保持 `stored`，不得由模型请求失败、进程中止、Hook 删除/跳过工具消息或没有下一次请求（如 StepFinish guard 拒绝、`maxSteps` 用尽）伪造为 `delivered`。旧代/失权提交被 fence 拒绝且不重做副作用。宿主实现与真实进程窗口回归见 [WO-08 验收报告](agentdev-030-wo08-acceptance-report.md)。
 - **`unknown` 与归档**：线程归档时仍 `started` 的调用在读取面派生为 `unknown`；归档后不再接受追加事实（包括核对、交付），其最终处置留给宿主/后续裁决。本文不新增归档后收敛通道。
 - **并发与重复调用**：`executeToolCall` 允许多个不同 `callId` 共用运行时；同 `callId` 的并发执行由开始事实原子发布与调用前置检查裁决，只有一个能进入副作用；能力方幂等键仍提供第二道保护。`reconcileToolCall` 并发收敛同一 `unknown` 调用时，提交以已提交前缀重新判定，后到者得到 `tool_state_conflict` 或同键 `duplicate`，不会产生第二份收敛事实。
 - **适配器可信边界**：Core 信任适配器返回的证据形状与摘要语义；适配器自身的幂等、外部系统原子性和结果摘要真实性属于宿主/能力方责任。证据字段非法时 Core 显式拒绝而不落事实。

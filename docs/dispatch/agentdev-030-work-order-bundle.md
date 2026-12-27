@@ -2,7 +2,7 @@
 
 - 适用仓库：`D:\code\AgentDev-0.3.0`
 - 上位契约：AgentDevClaw-0.3.0 `docs/adr/0079-thread-owned-persistence-agentdev-030.md`
-- 工单状态：WO-01 至 WO-07 已完成；WO-08 已执行并通过 V6 长链路、逐包复验与受控并发，结果见 [WO-08 验收报告](../reference/agentdev-030-wo08-acceptance-report.md)（TLC 复跑与额外全仓回归由派发方负责）
+- 工单状态：WO-01 至 WO-07 已完成；WO-08 已执行并在返修后通过 V6 长链路、逐包复验与受控并发，结果见 [WO-08 验收报告](../reference/agentdev-030-wo08-acceptance-report.md)（派发方本轮已全量复跑 TLC：退出码 0，六模型八对照通过；额外全仓回归由派发方负责；返修改动保留工作区 diff 等待验收）
 - 规则：每个工单完成后先做阶段验收，再开放依赖它的下一工单
 
 ## 共用验收入口

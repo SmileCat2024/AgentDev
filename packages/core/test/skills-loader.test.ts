@@ -131,9 +131,12 @@ describe('discoverMulti 同名去重', () => {
     const linkRoot = join(tempDir, 'link-skills');
     writeSkill(realRoot, 'stock-investigation', 'stock-investigation');
     mkdirSync(linkRoot, { recursive: true });
+    // Windows 非管理员账户无法创建文件/目录符号链接（EPERM）；目录联接（junction）
+    // 同样作为链接入口参与去重测试，且在本机权限下可创建。
     symlinkSync(
       join(realRoot, 'stock-investigation'),
-      join(linkRoot, 'stock-investigation')
+      join(linkRoot, 'stock-investigation'),
+      process.platform === 'win32' ? 'junction' : 'dir'
     );
 
     const skills = await discoverMulti({

@@ -13,6 +13,7 @@
     "test": "npm test --workspaces --if-present",
     "test:ci": "npm test --workspaces --if-present",
     "test:thread-owned:controlled": "node scripts/test-thread-owned-controlled.mjs",
+    "test:workspaces:isolated": "node scripts/test-workspaces-isolated.mjs",
     "verify:official-packages": "node scripts/verify-official-packages.mjs",
     "verify:wo08-long-chain": "node scripts/verify-wo08-long-chain.mjs",
     "lint": "eslint packages/core/src packages/llm/src packages/viewer/src packages/mcp/src",

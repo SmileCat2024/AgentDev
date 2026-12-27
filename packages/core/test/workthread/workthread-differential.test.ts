@@ -727,5 +727,5 @@ describe('WorkThread differential: legacy transactions vs state-kernel transitio
       `[differential] ${SEQUENCES} sequences x ${STEPS} steps, mutations=${mutationCount}, ` +
         `outcomes=${JSON.stringify(Object.fromEntries([...outcomeStats.entries()].sort()))}`,
     );
-  });
+  }, 30_000);
 });

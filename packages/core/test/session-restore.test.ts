@@ -4,6 +4,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { Agent } from '../src/core/agent.js';
 import { FileSessionStore } from '../src/core/session-store.js';
+import { SESSION_SNAPSHOT_FORMAT_VERSION } from '../src/core/session-format.js';
 import type { AgentFeature } from '../src/core/feature.js';
 import type { LLMClient, LLMResponse, Message, Tool } from '../src/core/types.js';
 
@@ -113,7 +114,7 @@ describe('FileSessionStore atomic write', () => {
     try {
       const stores = [new FileSessionStore(sessionDir), new FileSessionStore(sessionDir)];
       const snapshots = Array.from({ length: 32 }, (_, callIndex) => ({
-        version: 3,
+        version: SESSION_SNAPSHOT_FORMAT_VERSION,
         sessionId: 'concurrent-demo',
         savedAt: callIndex,
         agentType: 'TestAgent',
@@ -137,7 +138,7 @@ describe('FileSessionStore atomic write', () => {
     try {
       const store = new FileSessionStore(sessionDir);
       const snapshot = {
-        version: 3,
+        version: SESSION_SNAPSHOT_FORMAT_VERSION,
         sessionId: 'recover-demo',
         savedAt: 1,
         agentType: 'TestAgent',
@@ -168,7 +169,7 @@ describe('FileSessionStore atomic write', () => {
     const sessionId = 'atomic-demo';
 
     const snapshot: any = {
-      version: 3,
+      version: SESSION_SNAPSHOT_FORMAT_VERSION,
       sessionId,
       savedAt: Date.now(),
       agentType: 'TestAgent',
@@ -193,7 +194,7 @@ describe('FileSessionStore atomic write', () => {
     const sessionId = 'overwrite-demo';
 
     const base = (callIndex: number) => ({
-      version: 3,
+      version: SESSION_SNAPSHOT_FORMAT_VERSION,
       sessionId,
       savedAt: Date.now(),
       agentType: 'TestAgent',

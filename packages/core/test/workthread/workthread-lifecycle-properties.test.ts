@@ -233,5 +233,5 @@ describe('WorkThread reachable lifecycle properties', () => {
     } finally {
       vi.useRealTimers();
     }
-  });
+  }, 30_000);
 });

@@ -43,16 +43,28 @@ afterAll(async () => {
 function makeContext(opts: {
   terminateAfterMs?: number;
   reason?: ToolTerminationReason;
+  /** 仅在就绪标记文件出现后开始终止计时，避免固定延时与进程启动竞态。 */
+  startTerminationOnReadyFile?: string;
 } = {}): ToolExecutionContext & { controller: AbortController } {
   const controller = new AbortController();
-  let reason: ToolTerminationReason | null = null;
+  let reason: ToolTerminationReason | null = opts.reason ?? null;
   let deadline: number | null = null;
+  const triggerTermination = () => {
+    reason = opts.reason ?? 'timeout';
+    deadline = Date.now() + 1000;
+    controller.abort();
+  };
   if (opts.terminateAfterMs !== undefined) {
-    setTimeout(() => {
-      reason = opts.reason ?? 'timeout';
-      deadline = Date.now() + 1000;
-      controller.abort();
-    }, opts.terminateAfterMs).unref();
+    if (opts.startTerminationOnReadyFile) {
+      const poll = setInterval(() => {
+        if (!existsSync(opts.startTerminationOnReadyFile!)) return;
+        clearInterval(poll);
+        setTimeout(triggerTermination, opts.terminateAfterMs).unref();
+      }, 10);
+      poll.unref();
+    } else {
+      setTimeout(triggerTermination, opts.terminateAfterMs).unref();
+    }
   }
   return {
     controller,
@@ -61,6 +73,17 @@ function makeContext(opts: {
     terminationDeadline: () => deadline,
     callId: 'tc_test_1',
   };
+}
+
+/** 等待被测命令写出就绪标记，避免用固定延时猜测子进程启动/首行输出完成。 */
+async function waitForReadyFile(path: string, timeoutMs = 10_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!existsSync(path)) {
+    if (Date.now() >= deadline) {
+      throw new Error(`timed out waiting for shell readiness file: ${path}`);
+    }
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
 }
 
 /** 解析结果尾部的 <shell_metadata> 块。 */
@@ -135,6 +158,8 @@ describe.skipIf(BASH_SKIP)('bash 终止收集与元数据（ticket 024）', () =
 
   it('经 Agent executor：手动 interrupt 也保留部分输出并标记 user', async () => {
     let toolStarted = false;
+    const readyName = `.shell-ready-agent-user-${Date.now()}`;
+    const readyFile = join(workdir, readyName);
     const llm: LLMClient = {
       async chat(messages: Message[]): Promise<LLMResponse> {
         if (!messages.some(message => message.role === 'tool')) {
@@ -144,7 +169,7 @@ describe.skipIf(BASH_SKIP)('bash 终止收集与元数据（ticket 024）', () =
             toolCalls: [{
               id: 'shell-user-interrupt-call',
               name: 'bash',
-              arguments: { command: 'echo user-before; sleep 30' },
+              arguments: { command: `echo user-before; printf ready > '${readyName}'; sleep 30` },
             }],
           };
         }
@@ -160,9 +185,8 @@ describe.skipIf(BASH_SKIP)('bash 终止收集与元数据（ticket 024）', () =
     const callPromise = agent.onCallDetailed('run and interrupt shell command');
 
     while (!toolStarted) await new Promise(resolve => setTimeout(resolve, 2));
-    // LLM 返回后 executor 还需 spawn 子进程；须等 echo 输出到达 pipe 再打断。
-    // 100ms 在高负载机器上会落在 echo 写出之前（interrupt 后 outputBytes=0）。
-    await new Promise(resolve => setTimeout(resolve, 400));
+    // LLM 返回后 executor 还需 spawn 子进程；等待子进程写出就绪标记再打断。
+    await waitForReadyFile(readyFile);
     expect(agent.interrupt()).toBe(true);
 
     const outcome = await callPromise;
@@ -209,10 +233,12 @@ describe.skipIf(BASH_SKIP)('bash 终止收集与元数据（ticket 024）', () =
 
   it('超时：返回已积累的部分输出 + 元数据块（terminated/reason=timeout/exitCode=null/logPath）', async () => {
     const tool = createShellCommandTool('test bash', { workdir });
-    // 慢速滴流输出，永不自行退出；框架侧 300ms 触发合并 signal
-    const ctx = makeContext({ terminateAfterMs: 300 });
+    const readyName = `.shell-ready-timeout-${Date.now()}`;
+    const readyFile = join(workdir, readyName);
+    // 慢速滴流输出，永不自行退出；先等首行就绪，再由框架侧 300ms 触发合并 signal
+    const ctx = makeContext({ terminateAfterMs: 300, startTerminationOnReadyFile: readyFile });
     const result = await tool.execute(
-      { command: `for i in 1 2 3 4 5; do echo "tick $i"; sleep 0.3; done` },
+      { command: `echo "tick 1"; printf ready > '${readyName}'; for i in 2 3 4 5; do echo "tick $i"; sleep 0.3; done` },
       ctx,
     ) as string;
 
@@ -234,11 +260,16 @@ describe.skipIf(BASH_SKIP)('bash 终止收集与元数据（ticket 024）', () =
 
   it('用户打断：kill 后 resolve，reason=user', async () => {
     const tool = createShellCommandTool('test bash', { workdir });
-    const ctx = makeContext({ terminateAfterMs: 250, reason: 'user' });
-    const result = await tool.execute(
-      { command: `echo before-stop; sleep 30` },
+    const readyName = `.shell-ready-user-${Date.now()}`;
+    const readyFile = join(workdir, readyName);
+    const ctx = makeContext({ reason: 'user' });
+    const execution = tool.execute(
+      { command: `echo before-stop; printf ready > '${readyName}'; sleep 30` },
       ctx,
-    ) as string;
+    ) as Promise<string>;
+    await waitForReadyFile(readyFile);
+    ctx.controller.abort();
+    const result = await execution;
 
     expect(result).toContain('before-stop');
     const meta = parseMetadata(result);

@@ -98,7 +98,7 @@ describe('UTF-8 stream decoding', () => {
     const session = worker.getOrCreateSession(agentId, 'UTF-8 HTTP Agent');
     session.clientId = 'client-1';
     (worker as any).udsClients.set('client-1', { write() {} });
-    const request = new PassThrough();
+    const request = Object.assign(new PassThrough(), { headers: {} });
     const response = createResponse();
 
     (worker as any).handlePostUserTurn(request, response, agentId);

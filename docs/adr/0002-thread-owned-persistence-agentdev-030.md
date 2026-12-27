@@ -1,0 +1,54 @@
+# ADR-0002：Thread-Owned Persistence 作为 AgentDev 0.3.0 内核契约
+
+- 日期：2026-12-27
+- 状态：Proposed（架构方向已裁决，尚未由本仓库实现证明）
+- 范围：AgentDev Core、官方运行包和 Core 公共契约
+- 上位文档：[AgentDevClaw-0.3.0 ADR-0079](../../../AgentDevClaw-0.3.0/docs/adr/0079-thread-owned-persistence-agentdev-030.md)
+
+## 决策摘要
+
+AgentDev 0.3.0 是新的公共 API 世代。它以 Thread-Owned Persistence 作为持续工作的内核模型：
+
+- Thread 是持续工作的逻辑持久化根；
+- Session 是同一 Runtime 内的模型决策阶段；
+- Runtime generation 是运行载体的生命周期事实；
+- Feature 是自身业务状态的语义所有者；
+- 事件账本是框架事实主线，控制投影和快照是可重建读取面；
+- 工具副作用必须区分已执行、已交付和未知；
+- 正常 Session 接续不创建新的 Runtime generation；
+- 真正分支创建新的 Thread；
+- AgentDev 不负责 Claw 产品 UI、用户数据迁移或平台路由。
+
+## 事实与实施边界
+
+当前仓库中的 `AgentSession`、`FileSessionStore`、旧 snapshot codec 和 `WorkThread` 仍是旧世代实现。它们是能力和反例来源，不是新内核事实模型的证明。新实现不得把旧 Session 文件、WorkThread JSON 或内存 registry 静默升级为新的唯一真相。
+
+实施阶段、验证矩阵和 Coder 工单见：
+
+- [`docs/investigations/2026-12-27-agentdev-030-core-fact-survey.md`](../investigations/2026-12-27-agentdev-030-core-fact-survey.md)
+- [`docs/reference/agentdev-030-invariant-catalog.md`](../reference/agentdev-030-invariant-catalog.md)
+- [`docs/plans/2026-12-27-agentdev-030-verification-and-dispatch-plan.md`](../plans/2026-12-27-agentdev-030-verification-and-dispatch-plan.md)
+- [`docs/dispatch/agentdev-030-work-order-bundle.md`](../dispatch/agentdev-030-work-order-bundle.md)
+
+本 ADR 只锁定对象所有权、生命周期和不变量，不规定表结构、具体模块拆分或工单顺序。若实现证明这些性质需要改变，必须修订 ADR，不得只修改代码或计划。
+
+## 必须保持的不变量
+
+1. Thread 身份在正常接续、Runtime 恢复和 Runtime generation 变化后保持不变。
+2. Session 接续不改变 Runtime generation；Runtime 恢复不改变当前 Session 身份。
+3. 同一 Thread 只有一个权威 head 和一个有效执行权持有者。
+4. 接续候选提交前不污染旧 head；提交后旧 Session 保留为只读历史。
+5. 事件只表达已提交事实；投影、快照、UI、SSE、IPC 和日志镜像不能成为并行真相。
+6. 控制投影必须可从同一事实前缀确定性重建。
+7. Feature 私有业务状态由 Feature 解释，Core 只保存状态版本、来源、范围和恢复关系。
+8. 工具或外部副作用必须区分已执行、已交付和未知；未知不能静默重做。
+9. 每次模型决策能够回指 Thread、Session、Runtime generation 和 CompositionRevision。
+10. 分支创建新的 Thread，不共享可变 head、Inbox、状态指针或执行权。
+
+## 验证责任
+
+这些不变量必须由状态模型、实现性质测试和长链路故障测试共同验证。TLA+ 只证明模型假设下的有限状态性质；fast-check 只证明生成的实现状态序列；进程级故障测试验证重启、断连、重复请求和副作用未知窗口。没有适用证据的条目不得标记为 verified。
+
+## 行为变化
+
+相对于旧框架的可观察变化统一登记在 AgentDev 0.3.0 行为变化登记册中。任何变化必须关联本 ADR、性质卡片、测试证据和提交；“这是重构”不构成省略理由。

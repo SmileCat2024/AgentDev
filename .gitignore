@@ -48,6 +48,11 @@ lerna-debug.log*
 .env.test.local
 .env.production.local
 
+# TLC 的本机搜索队列、指纹和错误轨迹
+/specs/tla/states/
+/specs/tla/*_TTrace_*
+/specs/tla/MC_TE.*
+
 # 测试覆盖率文件
 coverage/
 *.lcov
@@ -87,10 +92,19 @@ desktop/*.tmp
 desktop/nul
 
 # 特定于项目的目录
-# 文档默认不纳入版本控制；ADR 是框架契约，单独保留。
+# 文档默认不纳入版本控制；0.3.0 架构、调查、验证与派发材料必须纳入版本控制。
 docs/*
 !docs/adr/
 !docs/adr/*.md
+!docs/investigations/
+!docs/investigations/*.md
+!docs/reference/
+!docs/reference/*.md
+!docs/plans/
+!docs/plans/*.md
+!docs/dispatch/
+!docs/dispatch/*.md
+!docs/README.md
 config/
 # agent 运行时数据不入库；仅版本化项目自有的指导 skills
 .agentdev/*

@@ -1,0 +1,210 @@
+# AgentDev 0.3.0 Coder 工单包
+
+- 适用仓库：`D:\code\AgentDev-0.3.0`
+- 上位契约：AgentDevClaw-0.3.0 `docs/adr/0079-thread-owned-persistence-agentdev-030.md`
+- 工单状态：准备完成，按依赖串行派发
+- 规则：每个工单完成后先做阶段验收，再开放依赖它的下一工单
+
+## 共用验收入口
+
+从[性质覆盖表](../reference/agentdev-030-invariant-catalog.md)按工单找到对应的实现判据和 V6 场景。测试路径、生成与缩减、进程屏障及环境前置见[验证计划](../plans/2026-12-27-agentdev-030-verification-and-dispatch-plan.md)。WO-01 开始前先恢复并验证依赖；未通过的基线单独记录。模型结果只能作为测试输入，不能填写为实现验证通过。
+
+| 工单 | 复跑模型或对照 | 必须新增的实现证据 |
+|---|---|---|
+| WO-01、WO-02 | EventProjection，特别是逆序回放 | 实际提交前缀、快照与零起点重建的差分 |
+| WO-03 | ThreadSuccession、ThreadOwnedPersistence | 未就绪提交和丢输入的固定回归，以及竞争写入的唯一胜者 |
+| WO-04 | RuntimeRecovery、ToolOutcome | 旧代消息不得写入；外部计数与模型可见性分别取证 |
+| WO-05 | FeatureReferences | 错误来源、旧 revision、失败回退和 Hook 关联 |
+| WO-06 | ThreadOwnedPersistence | 分支不改根、结果路由与断连后 Binding 对账 |
+| WO-07 | 官方包适用切片；通知层不以模型替代 | 包清单逐包核销，记录实际加载来源和重连结果 |
+| WO-08 | `node specs/tla/check.mjs --controls` | 同一版本上复验 V6 全场景、行为登记与包级报告 |
+
+## WO-01：建立 Core 事实模型和事件边界
+
+**目标**：在不改旧运行路径的前提下，建立 0.3.0 新内核的最小类型和模块边界。
+
+**前置材料**：
+
+- `docs/investigations/2026-12-27-agentdev-030-core-fact-survey.md`
+- `docs/reference/agentdev-030-invariant-catalog.md` INV-001、003、005、006、007
+- [模型矩阵](../plans/2026-12-27-agentdev-030-tla-model-matrix.md)：先读 EventProjection 的已提交前缀和 ThreadSuccession 的输入守恒，再读联合模型的所有权边界。
+- [验证计划](../plans/2026-12-27-agentdev-030-verification-and-dispatch-plan.md) V0 的测试对象草案；类型草案不是已发布 API。
+
+**范围**：
+
+- Thread、Session、RuntimeGeneration、Authority、EventEnvelope、InputReceipt 的类型；
+- 事件事实与 Framework Control Projection 的接口；
+- 明确提交边界、事件顺序、幂等键和 Thread 归属；
+- 不让旧 SessionStore 或旧 WorkThread 直接承担新事实账本职责；
+- 包导出只暴露新契约需要的最小面。
+
+**必须验证**：
+
+- 类型检查；
+- 缺 Thread 和越序提交拒绝；重复幂等键不得制造第二份事实，同键不同内容单列冲突测试；
+- 从相同事件前缀重建相同投影；
+- 旧内存状态和投影不能绕过事件写入成为事实。
+
+**退出证据**：代码路径、性质测试、命令结果和未覆盖边界。
+
+## WO-02：实现 Thread event store 与控制投影
+
+**目标**：把 WO-01 的接口落成可重启、可回放的事实存储。
+
+**前置**：WO-01 阶段验收通过。
+
+**范围**：
+
+- append-only event journal 或等价不可变事实层；
+- per-thread 提交序列和幂等；
+- projection replay、snapshot 边界和从零重建；
+- 进程重启后只从已提交事实恢复；
+- 不把旧 JSON index 直接升级成权威真相。
+
+**必须验证**：
+
+- fast-check 生成追加、重复、重启、投影失效和快照命中/失效序列；
+- 崩溃发生在写入前、写入后和投影前的结果分类；
+- 同一事实前缀的投影差分一致。
+
+**退出证据**：INV-005、006、007、010 的性质测试和故障测试报告。
+
+## WO-03：实现 Session succession 原子协议
+
+**目标**：同一 Thread、同一 Runtime generation 内完成候选 Session 的构造、校验、提交或失败收口。
+
+**前置**：WO-02 阶段验收通过。
+
+**范围**：
+
+- succession requested / candidate ready / head advanced / failed；
+- 提交前旧 head 唯一有效；
+- 提交成功后旧 Session 只读、新 Session 承接 Inbox；
+- 接续不创建 Runtime generation；
+- 候选失败不污染旧 head；
+- 交接期间输入保留在 Thread Inbox。
+
+**必须验证**：
+
+- TLA+ 模型与实现状态序列对照；
+- 重复提交、延迟失败、提交前崩溃和新输入交错；
+- 多次连续接续仍只有一个 head。
+
+**退出证据**：INV-002、003、009 通过，行为变化 BC-002/BC-003 的验证证据可回指。
+
+## WO-04：实现 Runtime recovery 与工具三态
+
+**目标**：把 Runtime generation 恢复和工具 unknown 语义落成 Core 契约。
+
+**前置**：WO-03 阶段验收通过。
+
+**范围**：
+
+- crash/recover 生成新的 Runtime generation，保持 Thread 和当前 Session；
+- tool execution、delivery、unknown 的状态和提交事件；
+- 外部副作用核对/幂等适配接口；
+- unknown 不自动变成成功、失败或安全重做。
+
+**必须验证**：
+
+- 受控工具在副作用前、执行中、结果提交前、交付前崩溃；
+- 重启恢复后的核对和显式收敛；
+- 同一工具调用的重复恢复不会静默制造第二次副作用。
+
+**退出证据**：INV-010、011 通过，BC-005 有测试和结果。
+
+## WO-05：实现 FeatureStateVersion 与 CompositionRevision
+
+**目标**：建立 Feature 业务状态和 Agent 装配历史的 Core 关系契约。
+
+**前置**：WO-04 阶段验收通过。
+
+**范围**：
+
+- FeatureStateVersion 的 featureId、scope、version、source、parent、restore reason；
+- Feature State View 的版本回指；
+- CompositionRevision 的包版本、实现身份、有效行为身份、AX surface；
+- 影响行为的 Hook 结果与决策/工具调用关联；
+- 热重载候选、验证、提交和回退。
+
+**必须验证**：
+
+- 不同 scope 的状态不会互相冒充；
+- 无状态迁移证据时显式降级；
+- 热重载失败不会把候选装配投影为有效装配；
+- 历史模型决策可恢复其 CompositionRevision。
+
+**退出证据**：INV-008、012、013、014 通过，BC-006/BC-007 可更新验证证据。
+
+## WO-06：实现 Binding 与 branch isolation
+
+**目标**：让外部工作跨 Session 接续保持 Thread 归属，让真正分叉的工作完全隔离。
+
+**前置**：WO-05 阶段验收通过。
+
+**范围**：
+
+- Binding 的 Thread 归属、capability、外部 ID、接收者、交付和核对引用；
+- Session 接续不重复创建外部工作；
+- Runtime 恢复触发核对；
+- branch 创建独立 Thread、head、Inbox、状态指针、Runtime 和 authority；
+- 共享内容仅限不可变祖先。
+
+**必须验证**：
+
+- 多 Thread 交错输入和工具执行；
+- 外部结果在接续前后分别验证“程序已知”和“模型已知”；
+- 分支之间的消息、状态和执行权隔离。
+
+**退出证据**：INV-001、004、012 通过，BC-004 有长链路证据。
+
+## WO-07：接入官方运行包
+
+**目标**：逐包完成 Core 新契约接入，不依赖旧 Session / WorkThread 内部字段。
+
+**前置**：WO-06 阶段验收通过；Core 新公共契约稳定。
+
+**范围**：
+
+- Core、LLM、Viewer、MCP；
+- shell、websearch、visual、memory、image/audio、bot 和其他官方 Feature 包；
+- 每个包的声明、装配、状态恢复和错误边界；
+- 需要外部平台的能力使用确定性宿主替身。
+
+**必须验证**：
+
+- 每包 build/typecheck；
+- 最小装配 contract test；
+- 关键状态和生命周期 property test；
+- 不把真实账号、真实网络或 Claw UI 作为必要依赖。
+
+**退出证据**：全部官方 workspace 可构建、可装配、契约测试通过，剩余外部能力限制有明确记录。
+
+## WO-08：长链路验收与文档收口
+
+**目标**：用偏端到端的故障场景验收完整 AgentDev，不接 Claw 产品层。
+
+**前置**：WO-07 阶段验收通过。
+
+**范围**：
+
+- 多 Session、succession、Runtime crash/recovery、工具 unknown、Feature restore、Composition rollback、Binding、branch、断线对账；
+- 事件账本、投影和 Feature State View 的回指；
+- 所有行为变化登记册条目补齐实现状态、验证证据和提交引用；
+- 记录未覆盖边界和后续 Claw 接入前置条件。
+
+**退出证据**：
+
+- 长链路测试报告；
+- build、typecheck、workspace contract test 报告；
+- TLA+ 模型最终结果；
+- 行为变化登记册 BC-001 至 BC-008 的证据状态；
+- 阶段验收结论，明确哪些是 verified、哪些仍 blocked。
+
+## 派发纪律
+
+- WO-01 至 WO-06 必须串行；它们共享 Core 事实模型和持久化边界。
+- WO-07 可以按包拆成多个子工单，但每包都必须使用同一 Core 契约，不得各自发明 Session/Thread 语义。
+- WO-08 只在所有官方包契约完成后派发。
+- Coder 不负责决定未记录的业务语义；遇到规格含糊必须留在工单结果中，由主代理更新调查、性质卡片或 ADR 后再继续。
+- 不以“测试数量增加”“接口已导出”或“单次 smoke 成功”作为工单完成标准。

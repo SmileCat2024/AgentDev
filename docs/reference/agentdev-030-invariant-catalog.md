@@ -188,7 +188,7 @@
 
 下表的模型列只列已经检查的抽象关系，范围见[模型矩阵](../plans/2026-12-27-agentdev-030-tla-model-matrix.md)。右侧是**待实现**的测试任务，工单见[派发包](../dispatch/agentdev-030-work-order-bundle.md)，场景号对应[验证计划 V6](../plans/2026-12-27-agentdev-030-verification-and-dispatch-plan.md)。模型结果不改变卡片的 `confirmed` 状态。
 
-> WO-01 的最小事件契约、拒绝语义、投影判据与未覆盖边界见 [Thread-Owned 事件契约](agentdev-030-thread-owned-event-contract.md)。该切片只提供纯函数事件边界证据，不改变下表性质状态；INV-005/006/007 仍需 WO-02 的存储、重启与长链路证据。
+> WO-01 最小事件契约与 WO-02 可重启事件存储/快照/故障证据、限制见 [Thread-Owned 事件与存储契约](agentdev-030-thread-owned-event-contract.md)。WO-02 已提供本地存储、进程重启、快照失效回退与子进程崩溃/并发证据，但不改变下表性质状态，也不提前标记 `verified`；WO-08 长链路复验与 WO-03/04/06 仍待后续工单。
 
 | 性质 | 已检查的有限模型关系 | 实现性质测试的独立判据 | 工单 / V6 场景 |
 |---|---|---|---|

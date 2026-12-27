@@ -380,9 +380,11 @@ export type {
   WorkThreadDeliveryOutcome,
 } from './core/workthread/index.js';
 
-// Thread-Owned Persistence 0.3.0 最小事实契约（WO-01；不接旧运行路径）
+// Thread-Owned Persistence 0.3.0 最小事实契约（WO-01）与可重启事件存储（WO-02；不接旧运行路径）
 export {
   ThreadOwnedValidationError,
+  ThreadEventStore,
+  ThreadOwnedStoreError,
   commitThreadEvent,
   createInputReceipt,
   rebuildFrameworkControlProjection,
@@ -402,13 +404,21 @@ export type {
   Thread,
   ThreadArchivedPayload,
   ThreadCreatedPayload,
+  ThreadEventCommitBarrierContext,
+  ThreadEventCommitPhase,
   ThreadEventCommitRequest,
   ThreadEventCommitResult,
   ThreadEventKind,
   ThreadEventPayloads,
   ThreadEventRejection,
   ThreadEventRejectionReason,
+  ThreadEventStoreLayout,
+  ThreadEventStoreOptions,
   ThreadId,
+  ThreadOwnedStoreErrorCode,
+  ThreadProjectionRecovery,
+  ThreadProjectionRecoverySource,
+  ThreadProjectionSnapshotStatus,
   SessionId,
 } from './core/thread-owned/index.js';
 

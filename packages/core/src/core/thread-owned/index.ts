@@ -12,6 +12,18 @@ export {
   validateCommittedPrefix,
 } from './contract.js';
 
+export { ThreadEventStore, ThreadOwnedStoreError } from './store.js';
+export type {
+  ThreadEventCommitBarrierContext,
+  ThreadEventCommitPhase,
+  ThreadEventStoreLayout,
+  ThreadEventStoreOptions,
+  ThreadOwnedStoreErrorCode,
+  ThreadProjectionRecovery,
+  ThreadProjectionRecoverySource,
+  ThreadProjectionSnapshotStatus,
+} from './store.js';
+
 export type {
   Authority,
   CommittedPrefixValidation,

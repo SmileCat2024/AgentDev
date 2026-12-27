@@ -43,7 +43,12 @@ type NormalizedPayloadResult =
   | { readonly ok: true; readonly kind: ThreadEventKind; readonly payload: PayloadOfKind }
   | { readonly ok: false; readonly message: string };
 
-interface PrefixState {
+/**
+ * 已提交前缀的折叠状态。
+ *
+ * 供前缀扫描与 WO-02 快照尾部重放共用；不从包入口公开导出。
+ */
+export interface ThreadEventFoldState {
   readonly threadId: ThreadId;
   headSessionId: string;
   readonly generation: number;
@@ -53,15 +58,17 @@ interface PrefixState {
   /** 已接纳过的输入 ID（pending 或已消费），阻止二次接纳。 */
   readonly acceptedInputIds: Set<string>;
   readonly eventIds: Set<string>;
+  readonly idempotencyKeys: Set<string>;
   readonly factsByIdempotencyKey: Map<string, EventEnvelope>;
 }
 
-type ScanResult =
+export type ScanResult =
   | {
       readonly ok: true;
       readonly threadId: ThreadId;
-      readonly state: PrefixState;
+      readonly state: ThreadEventFoldState;
       readonly projection: FrameworkControlProjection;
+      readonly facts: readonly EventEnvelope[];
     }
   | {
       readonly ok: false;
@@ -269,7 +276,10 @@ function materializeFact(fields: {
   }) as unknown as EventEnvelope;
 }
 
-function projectState(state: PrefixState, through: number): FrameworkControlProjection {
+export function projectThreadEventFoldState(
+  state: ThreadEventFoldState,
+  through: number,
+): FrameworkControlProjection {
   const pendingInputIds = Object.freeze([...state.pendingInputIds]);
   const authority = state.archived
     ? null
@@ -293,7 +303,7 @@ function projectState(state: PrefixState, through: number): FrameworkControlProj
  * 仅在成功路径修改 state；输入冲突与消费失败在修改前返回。
  */
 function applyPayloadToState(
-  state: PrefixState,
+  state: ThreadEventFoldState,
   kind: ThreadEventKind,
   payload: PayloadOfKind,
   where: string,
@@ -343,6 +353,166 @@ function applyPayloadToState(
   }
 }
 
+export type ApplyCommittedFactResult =
+  | {
+      readonly ok: true;
+      readonly fact: EventEnvelope;
+      readonly state: ThreadEventFoldState;
+    }
+  | {
+      readonly ok: false;
+      readonly reason: ThreadEventRejectionReason;
+      readonly message: string;
+    };
+
+/**
+ * 校验并应用一条原始已提交事实到折叠状态。
+ *
+ * 前缀扫描与 WO-02 快照尾部重放共用这一实现：两处若分叉会破坏“同一前缀
+ * 确定性投影”。`current` 为 null 时只接受 `thread.created`；成功返回复制并
+ * 冻结的规范化事实，不修改调用方传入的 raw 对象。
+ */
+export function applyCommittedFactToState(
+  current: ThreadEventFoldState | null,
+  raw: unknown,
+  expectedPosition: number,
+  expectedThreadId: ThreadId | null,
+  where: string,
+): ApplyCommittedFactResult {
+  if (!isRecord(raw)) {
+    return { ok: false, reason: 'invalid_event', message: `${where} must be an object` };
+  }
+
+  const factThreadId = raw.threadId;
+  if (!isNonEmptyString(factThreadId)) {
+    return { ok: false, reason: 'missing_thread', message: `${where}.threadId is missing or empty` };
+  }
+  if (current === null) {
+    if (expectedThreadId !== null && factThreadId !== expectedThreadId) {
+      return {
+        ok: false,
+        reason: 'thread_mismatch',
+        message: `${where}.threadId "${factThreadId}" does not belong to thread "${expectedThreadId}"`,
+      };
+    }
+  } else if (factThreadId !== current.threadId) {
+    return {
+      ok: false,
+      reason: 'thread_mismatch',
+      message: `${where}.threadId "${factThreadId}" does not belong to thread "${current.threadId}"`,
+    };
+  }
+
+  const kind = raw.kind;
+  if (!isThreadEventKind(kind)) {
+    return {
+      ok: false,
+      reason: 'invalid_event',
+      message: `${where}.kind ${describeValue(kind)} is not recognized`,
+    };
+  }
+  if (current === null && kind !== 'thread.created') {
+    return {
+      ok: false,
+      reason: 'missing_thread',
+      message: 'first committed fact must be thread.created',
+    };
+  }
+  if (current !== null && kind === 'thread.created') {
+    return {
+      ok: false,
+      reason: 'thread_already_exists',
+      message: `${where} repeats thread.created`,
+    };
+  }
+
+  if (raw.position !== expectedPosition) {
+    return {
+      ok: false,
+      reason: 'out_of_order',
+      message: `${where}.position must be ${expectedPosition}, got ${describeValue(raw.position)}`,
+    };
+  }
+
+  if (!isNonEmptyString(raw.eventId)) {
+    return { ok: false, reason: 'invalid_event', message: `${where}.eventId is missing or empty` };
+  }
+  if (current !== null && current.eventIds.has(raw.eventId)) {
+    return {
+      ok: false,
+      reason: 'invalid_event',
+      message: `${where}.eventId "${raw.eventId}" is duplicated`,
+    };
+  }
+
+  if (!isNonEmptyString(raw.idempotencyKey)) {
+    return { ok: false, reason: 'invalid_event', message: `${where}.idempotencyKey is missing or empty` };
+  }
+  if (current !== null && current.idempotencyKeys.has(raw.idempotencyKey)) {
+    return {
+      ok: false,
+      reason: 'idempotency_conflict',
+      message: `${where}.idempotencyKey "${raw.idempotencyKey}" is duplicated`,
+    };
+  }
+
+  if (!isNonEmptyString(raw.cause)) {
+    return { ok: false, reason: 'invalid_event', message: `${where}.cause is missing or empty` };
+  }
+
+  if (current !== null && current.archived) {
+    return {
+      ok: false,
+      reason: 'thread_archived',
+      message: `${where} follows thread.archived`,
+    };
+  }
+
+  const normalized = normalizePayload(kind, raw.payload);
+  if (!normalized.ok) {
+    return {
+      ok: false,
+      reason: 'invalid_event',
+      message: `${where}.payload is invalid: ${normalized.message}`,
+    };
+  }
+
+  const fact = materializeFact({
+    threadId: factThreadId,
+    position: expectedPosition,
+    eventId: raw.eventId,
+    idempotencyKey: raw.idempotencyKey,
+    cause: raw.cause,
+    kind,
+    payload: normalized.payload,
+  });
+
+  if (current === null) {
+    const createdPayload = normalized.payload as ThreadCreatedPayload;
+    const state: ThreadEventFoldState = {
+      threadId: factThreadId,
+      headSessionId: createdPayload.initialSessionId,
+      generation: createdPayload.generation,
+      archived: false,
+      pendingInputIds: new Set<string>(),
+      acceptedInputIds: new Set<string>(),
+      eventIds: new Set<string>([fact.eventId]),
+      idempotencyKeys: new Set<string>([fact.idempotencyKey]),
+      factsByIdempotencyKey: new Map<string, EventEnvelope>([[fact.idempotencyKey, fact]]),
+    };
+    return { ok: true, fact, state };
+  }
+
+  const applied = applyPayloadToState(current, kind, normalized.payload, where);
+  if (!applied.ok) {
+    return { ok: false, reason: applied.reason, message: applied.message };
+  }
+  current.eventIds.add(fact.eventId);
+  current.idempotencyKeys.add(fact.idempotencyKey);
+  current.factsByIdempotencyKey.set(fact.idempotencyKey, fact);
+  return { ok: true, fact, state: current };
+}
+
 /**
  * 校验一个已提交前缀并同时求出投影与内部状态。
  *
@@ -350,7 +520,7 @@ function applyPayloadToState(
  * 从 1 连续递增；eventId 与 idempotencyKey 在 Thread 内唯一；消费只能引用
  * 待处理输入；thread.archived 之后不得追加事实。
  */
-function scanCommittedPrefix(prefix: readonly EventEnvelope[]): ScanResult {
+export function scanCommittedPrefix(prefix: readonly EventEnvelope[]): ScanResult {
   if (!Array.isArray(prefix)) {
     return { ok: false, reason: 'invalid_event', message: 'committed prefix must be an array' };
   }
@@ -358,138 +528,31 @@ function scanCommittedPrefix(prefix: readonly EventEnvelope[]): ScanResult {
     return { ok: false, reason: 'missing_thread', message: 'committed prefix has no thread.created fact' };
   }
 
-  let state: PrefixState | null = null;
-  let threadId: ThreadId | null = null;
+  let state: ThreadEventFoldState | null = null;
+  const facts: EventEnvelope[] = [];
 
   for (let index = 0; index < prefix.length; index++) {
-    const raw = prefix[index] as unknown;
-    if (!isRecord(raw)) {
-      return { ok: false, reason: 'invalid_event', message: `facts[${index}] must be an object` };
+    const result = applyCommittedFactToState(
+      state,
+      prefix[index],
+      index + 1,
+      null,
+      `facts[${index}]`,
+    );
+    if (!result.ok) {
+      return { ok: false, reason: result.reason, message: result.message };
     }
-
-    const factThreadId = raw.threadId;
-    if (!isNonEmptyString(factThreadId)) {
-      return { ok: false, reason: 'missing_thread', message: `facts[${index}].threadId is missing or empty` };
-    }
-    if (index === 0) {
-      threadId = factThreadId;
-    } else if (factThreadId !== threadId) {
-      return {
-        ok: false,
-        reason: 'thread_mismatch',
-        message: `facts[${index}].threadId "${factThreadId}" does not belong to thread "${threadId}"`,
-      };
-    }
-
-    const kind = raw.kind;
-    if (!isThreadEventKind(kind)) {
-      return {
-        ok: false,
-        reason: 'invalid_event',
-        message: `facts[${index}].kind ${describeValue(kind)} is not recognized`,
-      };
-    }
-    if (index === 0 && kind !== 'thread.created') {
-      return {
-        ok: false,
-        reason: 'missing_thread',
-        message: 'first committed fact must be thread.created',
-      };
-    }
-    if (index > 0 && kind === 'thread.created') {
-      return {
-        ok: false,
-        reason: 'thread_already_exists',
-        message: `facts[${index}] repeats thread.created`,
-      };
-    }
-
-    if (raw.position !== index + 1) {
-      return {
-        ok: false,
-        reason: 'out_of_order',
-        message: `facts[${index}].position must be ${index + 1}, got ${describeValue(raw.position)}`,
-      };
-    }
-
-    if (!isNonEmptyString(raw.eventId)) {
-      return { ok: false, reason: 'invalid_event', message: `facts[${index}].eventId is missing or empty` };
-    }
-    if (state !== null && state.eventIds.has(raw.eventId)) {
-      return {
-        ok: false,
-        reason: 'invalid_event',
-        message: `facts[${index}].eventId "${raw.eventId}" is duplicated`,
-      };
-    }
-
-    if (!isNonEmptyString(raw.idempotencyKey)) {
-      return {
-        ok: false,
-        reason: 'invalid_event',
-        message: `facts[${index}].idempotencyKey is missing or empty`,
-      };
-    }
-    if (state !== null && state.factsByIdempotencyKey.has(raw.idempotencyKey)) {
-      return {
-        ok: false,
-        reason: 'idempotency_conflict',
-        message: `facts[${index}].idempotencyKey "${raw.idempotencyKey}" is duplicated`,
-      };
-    }
-
-    if (!isNonEmptyString(raw.cause)) {
-      return { ok: false, reason: 'invalid_event', message: `facts[${index}].cause is missing or empty` };
-    }
-
-    if (state !== null && state.archived) {
-      return {
-        ok: false,
-        reason: 'thread_archived',
-        message: `facts[${index}] follows thread.archived`,
-      };
-    }
-
-    const normalized = normalizePayload(kind, raw.payload);
-    if (!normalized.ok) {
-      return {
-        ok: false,
-        reason: 'invalid_event',
-        message: `facts[${index}].payload is invalid: ${normalized.message}`,
-      };
-    }
-
-    if (state === null) {
-      const createdPayload = normalized.payload as ThreadCreatedPayload;
-      state = {
-        threadId: factThreadId,
-        headSessionId: createdPayload.initialSessionId,
-        generation: createdPayload.generation,
-        archived: false,
-        pendingInputIds: new Set<string>(),
-        acceptedInputIds: new Set<string>(),
-        eventIds: new Set<string>([raw.eventId]),
-        factsByIdempotencyKey: new Map<string, EventEnvelope>([
-          [raw.idempotencyKey, prefix[index]],
-        ]),
-      };
-      continue;
-    }
-
-    const applied = applyPayloadToState(state, kind, normalized.payload, `facts[${index}]`);
-    if (!applied.ok) {
-      return { ok: false, reason: applied.reason, message: applied.message };
-    }
-    state.eventIds.add(raw.eventId);
-    state.factsByIdempotencyKey.set(raw.idempotencyKey, prefix[index]);
+    state = result.state;
+    facts.push(result.fact);
   }
 
-  const resolvedState = state as PrefixState;
+  const resolvedState = state as ThreadEventFoldState;
   return {
     ok: true,
     threadId: resolvedState.threadId,
     state: resolvedState,
-    projection: projectState(resolvedState, prefix.length),
+    projection: projectThreadEventFoldState(resolvedState, prefix.length),
+    facts,
   };
 }
 
@@ -539,7 +602,7 @@ export function commitThreadEvent(
     return reject('invalid_event', 'committed prefix must be an array');
   }
 
-  let state: PrefixState | null = null;
+  let state: ThreadEventFoldState | null = null;
   let prefixProjection: FrameworkControlProjection | null = null;
   let prefixThreadId: ThreadId | null = null;
   if (committedPrefix.length > 0) {
@@ -654,6 +717,7 @@ export function commitThreadEvent(
       pendingInputIds: new Set<string>(),
       acceptedInputIds: new Set<string>(),
       eventIds: new Set<string>([fact.eventId]),
+      idempotencyKeys: new Set<string>([fact.idempotencyKey]),
       factsByIdempotencyKey: new Map<string, EventEnvelope>([[fact.idempotencyKey, fact]]),
     };
   } else {
@@ -662,13 +726,14 @@ export function commitThreadEvent(
       return reject(applied.reason, applied.message);
     }
     state.eventIds.add(fact.eventId);
+    state.idempotencyKeys.add(fact.idempotencyKey);
     state.factsByIdempotencyKey.set(fact.idempotencyKey, fact);
   }
 
   return {
     status: 'committed',
     fact,
-    projection: projectState(state, expectedPosition),
+    projection: projectThreadEventFoldState(state, expectedPosition),
   };
 }
 

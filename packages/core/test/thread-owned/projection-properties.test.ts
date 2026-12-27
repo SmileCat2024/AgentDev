@@ -22,9 +22,9 @@ import type {
 } from '../../src/core/thread-owned/index.js';
 import {
   THREAD_A,
-  headCommitted,
   oracleProjection,
   runValidHistory,
+  successionRequested,
 } from './helpers.js';
 import type { HistoryScript, RawAction } from './helpers.js';
 
@@ -188,11 +188,12 @@ describe('thread-owned projection properties (WO-01)', () => {
         expect(
           commitThreadEvent(
             run.prefix,
-            headCommitted({
+            successionRequested({
               expectedPosition: wrongPosition,
               idempotencyKey: 'k-wrong-order',
               eventId: 'e-wrong-order',
-              sessionId: 's-wrong',
+              successionId: 'succ-wrong-order',
+              candidateSessionId: 's-wrong',
             }),
           ),
         ).toMatchObject({ status: 'rejected', reason: 'out_of_order' });
@@ -201,12 +202,13 @@ describe('thread-owned projection properties (WO-01)', () => {
         expect(
           commitThreadEvent(
             run.prefix,
-            headCommitted({
+            successionRequested({
               threadId: script.otherThreadId,
               expectedPosition: nextPosition,
               idempotencyKey: 'k-cross',
               eventId: 'e-cross',
-              sessionId: 's-cross',
+              successionId: 'succ-cross',
+              candidateSessionId: 's-cross',
             }),
           ),
         ).toMatchObject({ status: 'rejected', reason: 'thread_mismatch' });
@@ -215,12 +217,13 @@ describe('thread-owned projection properties (WO-01)', () => {
         expect(
           commitThreadEvent(
             run.prefix,
-            headCommitted({
+            successionRequested({
               threadId: '',
               expectedPosition: nextPosition,
               idempotencyKey: 'k-missing',
               eventId: 'e-missing',
-              sessionId: 's-missing',
+              successionId: 'succ-missing',
+              candidateSessionId: 's-missing',
             }),
           ),
         ).toMatchObject({ status: 'rejected', reason: 'missing_thread' });
@@ -281,11 +284,12 @@ describe('thread-owned projection properties (WO-01)', () => {
         expect(
           commitThreadEvent(
             tampered,
-            headCommitted({
+            successionRequested({
               expectedPosition: tampered.length + 1,
               idempotencyKey: 'k-tamper-commit',
               eventId: 'e-tamper-commit',
-              sessionId: 's-tamper',
+              successionId: 'succ-tamper',
+              candidateSessionId: 's-tamper',
             }),
           ),
         ).toMatchObject({ status: 'rejected', reason });

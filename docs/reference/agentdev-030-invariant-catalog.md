@@ -188,7 +188,7 @@
 
 下表的模型列只列已经检查的抽象关系，范围见[模型矩阵](../plans/2026-12-27-agentdev-030-tla-model-matrix.md)。右侧是**待实现**的测试任务，工单见[派发包](../dispatch/agentdev-030-work-order-bundle.md)，场景号对应[验证计划 V6](../plans/2026-12-27-agentdev-030-verification-and-dispatch-plan.md)。模型结果不改变卡片的 `confirmed` 状态。
 
-> WO-01 最小事件契约与 WO-02 可重启事件存储/快照/故障证据、限制见 [Thread-Owned 事件与存储契约](agentdev-030-thread-owned-event-contract.md)。WO-02 已提供本地存储、进程重启、快照失效回退与子进程崩溃/并发证据，但不改变下表性质状态，也不提前标记 `verified`；WO-08 长链路复验与 WO-03/04/06 仍待后续工单。
+> WO-01 最小事件契约、WO-02 可重启事件存储/快照/故障证据与 WO-03 Session succession 原子协议、重开收口、快照格式 v2 及限制见 [Thread-Owned 事件与存储契约](agentdev-030-thread-owned-event-contract.md)。WO-03 已提供 INV-002、003、009 的 Core 侧纯函数、真实账本/快照/重放（含 `successionId` Thread 内一次尝试唯一与重开后不可重用）、独立 fast-check、固定回归、竞争唯一胜者与真实子进程屏障崩溃证据，可用于 V6 场景 1、2 的局部实现证据；但仍不改变下表性质卡片状态，也不提前标记 `verified`：WO-04（Runtime 恢复/工具三态）、WO-06（Binding/branch）与 WO-08 长链路复验仍待后续工单。
 
 | 性质 | 已检查的有限模型关系 | 实现性质测试的独立判据 | 工单 / V6 场景 |
 |---|---|---|---|

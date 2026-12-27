@@ -26,10 +26,12 @@ import type {
 import {
   THREAD_A,
   THREAD_B,
-  headCommitted,
+  headAdvanced,
   inputAccepted,
   inputConsumed,
   oracleProjection,
+  successionRequested,
+  successorReady,
   threadArchived,
   threadCreated,
 } from './helpers.js';
@@ -93,6 +95,66 @@ async function expectCorrupted(
   throw new Error('expected ThreadOwnedStoreError');
 }
 
+async function commitSuccession(
+  store: ThreadEventStore,
+  input: {
+    readonly threadId?: string;
+    readonly fromSessionId: string;
+    readonly toSessionId: string;
+    readonly startPosition: number;
+    readonly tag: string;
+  },
+) {
+  const threadId = input.threadId ?? THREAD_A;
+  const successionId = `succ-${input.tag}`;
+  const requested = committed(
+    await store.commit(
+      successionRequested({
+        threadId,
+        expectedPosition: input.startPosition,
+        idempotencyKey: `k-req-${input.tag}`,
+        eventId: `e-req-${input.tag}`,
+        cause: 'succession',
+        successionId,
+        candidateSessionId: input.toSessionId,
+      }),
+    ),
+  );
+  const ready = committed(
+    await store.commit(
+      successorReady({
+        threadId,
+        expectedPosition: input.startPosition + 1,
+        idempotencyKey: `k-ready-${input.tag}`,
+        eventId: `e-ready-${input.tag}`,
+        cause: 'succession',
+        successionId,
+        candidateSessionId: input.toSessionId,
+      }),
+    ),
+  );
+  const advanced = committed(
+    await store.commit(
+      headAdvanced({
+        threadId,
+        expectedPosition: input.startPosition + 2,
+        idempotencyKey: `k-advance-${input.tag}`,
+        eventId: `e-advance-${input.tag}`,
+        cause: 'succession',
+        successionId,
+        fromSessionId: input.fromSessionId,
+        toSessionId: input.toSessionId,
+      }),
+    ),
+  );
+  return {
+    requested,
+    ready,
+    advanced,
+    facts: [requested.fact, ready.fact, advanced.fact],
+  };
+}
+
 async function history(root: string, threadId = THREAD_A) {
   const store = new ThreadEventStore({ rootDir: root });
   const created = committed(
@@ -119,19 +181,20 @@ async function history(root: string, threadId = THREAD_A) {
       }),
     ),
   );
-  const head = committed(
-    await store.commit(
-      headCommitted({
-        threadId,
-        expectedPosition: 3,
-        idempotencyKey: `k-head-${threadId}`,
-        eventId: `e-head-${threadId}`,
-        cause: 'succession',
-        sessionId: 's1',
-      }),
-    ),
-  );
-  return { store, created, accepted, head, prefix: [created.fact, accepted.fact, head.fact] };
+  const succession = await commitSuccession(store, {
+    threadId,
+    fromSessionId: 's0',
+    toSessionId: 's1',
+    startPosition: 3,
+    tag: `history-${threadId}`,
+  });
+  return {
+    store,
+    created,
+    accepted,
+    head: succession.advanced,
+    prefix: [created.fact, accepted.fact, ...succession.facts],
+  };
 }
 
 function expectProjectionEqual(
@@ -150,6 +213,13 @@ interface SnapshotJson {
     headSessionId: string;
     generation: number;
     archived: boolean;
+    succession: {
+      successionId: string;
+      candidateSessionId: string;
+      phase: string;
+    } | null;
+    usedSuccessionIds: string[];
+    historicalSessionIds: string[];
     pendingInputIds: string[];
     acceptedInputIds: string[];
     eventIds: string[];
@@ -170,6 +240,15 @@ function recomputeSnapshotDigest(snapshot: Omit<SnapshotJson, 'digest'>): string
       snapshot.state.headSessionId,
       snapshot.state.generation,
       snapshot.state.archived,
+      snapshot.state.succession === null
+        ? null
+        : [
+            snapshot.state.succession.successionId,
+            snapshot.state.succession.candidateSessionId,
+            snapshot.state.succession.phase,
+          ],
+      snapshot.state.usedSuccessionIds,
+      snapshot.state.historicalSessionIds,
       snapshot.state.pendingInputIds,
       snapshot.state.acceptedInputIds,
       snapshot.state.eventIds,
@@ -237,16 +316,17 @@ describe('thread-owned event store (WO-02)', () => {
       rebuildFrameworkControlProjection([created.fact, accepted.fact]),
     );
 
-    const headRequest = headCommitted({
-      expectedPosition: 3,
-      idempotencyKey: 'k-head',
-      eventId: 'e-head',
-      cause: 'succession',
-      sessionId: 's1',
+    const succession = await commitSuccession(reopened, {
+      fromSessionId: 's0',
+      toSessionId: 's1',
+      startPosition: 3,
+      tag: 'main',
     });
-    const head = committed(await reopened.commit(headRequest));
+    const head = succession.advanced;
     expect(head.projection.headSessionId).toBe('s1');
-    expect(head.projection).toEqual(oracleProjection([created.fact, accepted.fact, head.fact]));
+    expect(head.projection).toEqual(
+      oracleProjection([created.fact, accepted.fact, ...succession.facts]),
+    );
 
     const retry = {
       ...acceptRequest,
@@ -255,25 +335,34 @@ describe('thread-owned event store (WO-02)', () => {
     } as ThreadEventCommitRequest;
     const replayed = duplicate(await reopened.commit(retry));
     expect(replayed.fact).toEqual(accepted.fact);
-    expect(replayed.projection).toEqual(oracleProjection([created.fact, accepted.fact, head.fact]));
-    expect(await listEventFiles(layout)).toEqual(['1.json', '2.json', '3.json']);
+    expect(replayed.projection).toEqual(
+      oracleProjection([created.fact, accepted.fact, ...succession.facts]),
+    );
+    expect(await listEventFiles(layout)).toEqual([
+      '1.json',
+      '2.json',
+      '3.json',
+      '4.json',
+      '5.json',
+    ]);
 
     expect(
       await reopened.commit({
         ...acceptRequest,
         eventId: 'e-in-conflict',
-        expectedPosition: 4,
+        expectedPosition: 6,
         payload: { inputId: 'in-different' },
       } as ThreadEventCommitRequest),
     ).toMatchObject({ status: 'rejected', reason: 'idempotency_conflict' });
 
     expect(
       await reopened.commit(
-        headCommitted({
+        successionRequested({
           expectedPosition: 99,
           idempotencyKey: 'k-head-stale',
           eventId: 'e-head-stale',
-          sessionId: 's2',
+          successionId: 'succ-stale',
+          candidateSessionId: 's2',
         }),
       ),
     ).toMatchObject({ status: 'rejected', reason: 'out_of_order' });
@@ -281,7 +370,7 @@ describe('thread-owned event store (WO-02)', () => {
     const archived = committed(
       await reopened.commit(
         threadArchived({
-          expectedPosition: 4,
+          expectedPosition: 6,
           idempotencyKey: 'k-archive',
           eventId: 'e-archive',
         }),
@@ -291,18 +380,19 @@ describe('thread-owned event store (WO-02)', () => {
     expect(archived.projection.authority).toBeNull();
     expect(
       await reopened.commit(
-        headCommitted({
-          expectedPosition: 5,
+        successionRequested({
+          expectedPosition: 7,
           idempotencyKey: 'k-after-archive',
           eventId: 'e-after-archive',
-          sessionId: 's2',
+          successionId: 'succ-after-archive',
+          candidateSessionId: 's2',
         }),
       ),
     ).toMatchObject({ status: 'rejected', reason: 'thread_archived' });
 
     const afterRestart = new ThreadEventStore({ rootDir: root });
     const finalPrefix = await afterRestart.readCommittedPrefix(THREAD_A);
-    expect(finalPrefix).toHaveLength(4);
+    expect(finalPrefix).toHaveLength(6);
     expect(await afterRestart.readProjection(THREAD_A)).toEqual(oracleProjection(finalPrefix));
     expect(await afterRestart.readProjection(THREAD_A)).toEqual(
       rebuildFrameworkControlProjection(finalPrefix),
@@ -380,17 +470,13 @@ describe('thread-owned event store (WO-02)', () => {
     const prefixB = await store.readCommittedPrefix(THREAD_B);
     expect(prefixB).toHaveLength(2);
     expect(await store.readProjection(THREAD_B)).toEqual(oracleProjection(prefixB));
-    committed(
-      await store.commit(
-        headCommitted({
-          threadId: THREAD_B,
-          expectedPosition: 3,
-          idempotencyKey: 'k-head-b',
-          eventId: 'e-head-b',
-          sessionId: 'session-b2',
-        }),
-      ),
-    );
+    await commitSuccession(store, {
+      threadId: THREAD_B,
+      fromSessionId: 'session-b',
+      toSessionId: 'session-b2',
+      startPosition: 3,
+      tag: 'thread-b',
+    });
     expect((await store.readProjection(THREAD_B)).headSessionId).toBe('session-b2');
   });
 
@@ -409,20 +495,41 @@ describe('thread-owned event store (WO-02)', () => {
         }),
       ),
     );
-    const head1 = committed(
+    const first = await commitSuccession(writer, {
+      fromSessionId: 's0',
+      toSessionId: 's1',
+      startPosition: 2,
+      tag: 'order-1',
+    });
+    const snapshotAtFour = await readFile(writer.layoutFor(THREAD_A).snapshotFile, 'utf8');
+    expect(first.advanced.projection.headSessionId).toBe('s1');
+
+    const requested2 = committed(
       await writer.commit(
-        headCommitted({
+        successionRequested({
           threadId: THREAD_A,
-          expectedPosition: 2,
-          idempotencyKey: 'k-head-1',
-          eventId: 'e-head-1',
+          expectedPosition: 5,
+          idempotencyKey: 'k-req-order-2',
+          eventId: 'e-req-order-2',
           cause: 'succession',
-          sessionId: 's1',
+          successionId: 'succ-order-2',
+          candidateSessionId: 's2',
         }),
       ),
     );
-    const snapshotAtTwo = await readFile(writer.layoutFor(THREAD_A).snapshotFile, 'utf8');
-    expect(head1.projection.headSessionId).toBe('s1');
+    committed(
+      await writer.commit(
+        successorReady({
+          threadId: THREAD_A,
+          expectedPosition: 6,
+          idempotencyKey: 'k-ready-order-2',
+          eventId: 'e-ready-order-2',
+          cause: 'succession',
+          successionId: 'succ-order-2',
+          candidateSessionId: 's2',
+        }),
+      ),
+    );
 
     const blocking = new ThreadEventStore({
       rootDir: root,
@@ -432,27 +539,31 @@ describe('thread-owned event store (WO-02)', () => {
         }
       },
     });
-    const head2Request = headCommitted({
+    const head2Request = headAdvanced({
       threadId: THREAD_A,
-      expectedPosition: 3,
-      idempotencyKey: 'k-head-2',
-      eventId: 'e-head-2',
+      expectedPosition: 7,
+      idempotencyKey: 'k-advance-order-2',
+      eventId: 'e-advance-order-2',
       cause: 'succession',
-      sessionId: 's2',
+      successionId: 'succ-order-2',
+      fromSessionId: 's1',
+      toSessionId: 's2',
     });
     await expect(blocking.commit(head2Request)).rejects.toThrow('injected after-publish stop');
 
     const reopened = new ThreadEventStore({ rootDir: root });
     const prefix = await reopened.readCommittedPrefix(THREAD_A);
-    expect(prefix.map((fact) => fact.payload)).toEqual([
-      { initialSessionId: 's0', generation: 1 },
-      { sessionId: 's1' },
-      { sessionId: 's2' },
-    ]);
+    expect(prefix).toHaveLength(7);
+    expect(prefix[0].payload).toEqual({ initialSessionId: 's0', generation: 1 });
+    expect(prefix[6]).toMatchObject({
+      position: 7,
+      kind: 'thread.head.advanced',
+      payload: { successionId: 'succ-order-2', fromSessionId: 's1', toSessionId: 's2' },
+    });
     const recovered = await reopened.recoverProjection(THREAD_A);
     expect(recovered.source).toBe('snapshot-tail');
     expect(recovered.snapshotStatus).toBe('hit');
-    expect(recovered.snapshotThrough).toBe(2);
+    expect(recovered.snapshotThrough).toBe(6);
     expect(recovered.projection.headSessionId).toBe('s2');
     expect(recovered.projection).toEqual(oracleProjection(prefix));
     expect(recovered.projection).toEqual(rebuildFrameworkControlProjection(prefix));
@@ -460,13 +571,14 @@ describe('thread-owned event store (WO-02)', () => {
     // 手工回退到更早的合法快照：前缀摘要仍匹配，尾部重放必须给出与零起点相同结果。
     await writeFile(
       reopened.layoutFor(THREAD_A).snapshotFile,
-      snapshotAtTwo,
+      snapshotAtFour,
       'utf8',
     );
     const stale = await reopened.recoverProjection(THREAD_A);
     expect(stale.source).toBe('snapshot-tail');
-    expect(stale.snapshotThrough).toBe(2);
+    expect(stale.snapshotThrough).toBe(4);
     expect(stale.projection).toEqual(oracleProjection(prefix));
+    expect(stale.projection.historicalSessionIds).toEqual(['s0', 's1']);
 
     // 反向 head 顺序的另一条 Thread 必须得到不同 head。
     const other = new ThreadEventStore({ rootDir: root });
@@ -482,32 +594,24 @@ describe('thread-owned event store (WO-02)', () => {
         }),
       ),
     );
-    committed(
-      await other.commit(
-        headCommitted({
-          threadId: THREAD_B,
-          expectedPosition: 2,
-          idempotencyKey: 'k-head-b2',
-          eventId: 'e-head-b2',
-          cause: 'succession',
-          sessionId: 's2',
-        }),
-      ),
-    );
-    committed(
-      await other.commit(
-        headCommitted({
-          threadId: THREAD_B,
-          expectedPosition: 3,
-          idempotencyKey: 'k-head-b1',
-          eventId: 'e-head-b1',
-          cause: 'succession',
-          sessionId: 's1',
-        }),
-      ),
-    );
+    await commitSuccession(other, {
+      threadId: THREAD_B,
+      fromSessionId: 's0',
+      toSessionId: 's2',
+      startPosition: 2,
+      tag: 'order-b2',
+    });
+    await commitSuccession(other, {
+      threadId: THREAD_B,
+      fromSessionId: 's2',
+      toSessionId: 's1',
+      startPosition: 5,
+      tag: 'order-b1',
+    });
     expect((await other.readProjection(THREAD_B)).headSessionId).toBe('s1');
+    expect((await other.readProjection(THREAD_B)).historicalSessionIds).toEqual(['s0', 's2']);
     expect(created.fact.position).toBe(1);
+    expect(requested2.fact.position).toBe(5);
   });
 
   it('falls back to zero-based rebuild for missing, corrupt, forged, wrong-thread and oversized snapshots', async () => {
@@ -647,7 +751,7 @@ describe('thread-owned event store (WO-02)', () => {
     const prefix = [created.fact, accepted.fact];
 
     const forged = {
-      formatVersion: 1,
+      formatVersion: 3,
       threadId: THREAD_A,
       through: 99,
       prefixDigest: `sha256:${'a'.repeat(64)}`,
@@ -655,6 +759,9 @@ describe('thread-owned event store (WO-02)', () => {
         headSessionId: 'forged-head',
         generation: 1,
         archived: false,
+        succession: null,
+        usedSuccessionIds: [],
+        historicalSessionIds: [],
         pendingInputIds: ['ghost-input'],
         acceptedInputIds: ['ghost-input'],
         eventIds: [],
@@ -678,6 +785,7 @@ describe('thread-owned event store (WO-02)', () => {
           eventId: 'e-consume-ghost',
           cause: 'consume',
           inputId: 'ghost-input',
+          sessionId: 's0',
         }),
       ),
     ).toMatchObject({ status: 'rejected', reason: 'input_not_pending' });
@@ -686,35 +794,35 @@ describe('thread-owned event store (WO-02)', () => {
     // 伪造的 through=99 不能授权在 position 100 写入。
     expect(
       await store.commit(
-        headCommitted({
+        successionRequested({
           expectedPosition: 100,
           idempotencyKey: 'k-forged-position',
           eventId: 'e-forged-position',
-          sessionId: 'forged-session',
+          successionId: 'succ-forged-position',
+          candidateSessionId: 'forged-session',
         }),
       ),
     ).toMatchObject({ status: 'rejected', reason: 'out_of_order' });
     expect(await listEventFiles(layout)).toEqual(['1.json', '2.json']);
 
     // 真实位置仍按账本判定并产生来自事实前缀的投影。
-    const head = committed(
-      await store.commit(
-        headCommitted({
-          expectedPosition: 3,
-          idempotencyKey: 'k-head',
-          eventId: 'e-head',
-          sessionId: 's1',
-        }),
-      ),
-    );
+    const succession = await commitSuccession(store, {
+      fromSessionId: 's0',
+      toSessionId: 's1',
+      startPosition: 3,
+      tag: 'forged-cache',
+    });
+    const head = succession.advanced;
     expect(head.projection.headSessionId).toBe('s1');
     expect(head.projection.pendingInputIds).toEqual(['in-1']);
-    expect(head.projection).toEqual(oracleProjection([...prefix, head.fact]));
+    expect(head.projection).toEqual(
+      oracleProjection([...prefix, ...succession.facts]),
+    );
 
     // 提交写入了新的合法缓存；再次放入伪造缓存仍不能改变读取结果。
     const forgedAgain = {
       ...forged,
-      through: 3,
+      through: 5,
       prefixDigest: `sha256:${'c'.repeat(64)}`,
       digest: `sha256:${'d'.repeat(64)}`,
     };
@@ -722,7 +830,9 @@ describe('thread-owned event store (WO-02)', () => {
     const recovered = await store.recoverProjection(THREAD_A);
     expect(recovered.source).toBe('rebuild');
     expect(recovered.snapshotStatus).toBe('invalid');
-    expect(recovered.projection).toEqual(oracleProjection([...prefix, head.fact]));
+    expect(recovered.projection).toEqual(
+      oracleProjection([...prefix, ...succession.facts]),
+    );
   });
 
   it('fails explicitly on a corrupted ledger and never lets a valid snapshot mask it', async () => {
@@ -736,11 +846,12 @@ describe('thread-owned event store (WO-02)', () => {
     await expectCorrupted(store.readProjection(THREAD_A));
     await expectCorrupted(
       store.commit(
-        headCommitted({
-          expectedPosition: 4,
+        successionRequested({
+          expectedPosition: 6,
           idempotencyKey: 'k-next',
           eventId: 'e-next',
-          sessionId: 's2',
+          successionId: 'succ-next',
+          candidateSessionId: 's2',
         }),
       ),
       'invalid_event',
@@ -801,11 +912,27 @@ describe('thread-owned event store (WO-02)', () => {
     );
     committed(
       await writer.commit(
-        headCommitted({
+        successionRequested({
+          threadId: THREAD_A,
           expectedPosition: 2,
-          idempotencyKey: 'k-h1',
-          eventId: 'e-h1',
-          sessionId: 's1',
+          idempotencyKey: 'k-req-tail',
+          eventId: 'e-req-tail',
+          cause: 'succession',
+          successionId: 'succ-tail',
+          candidateSessionId: 's1',
+        }),
+      ),
+    );
+    committed(
+      await writer.commit(
+        successorReady({
+          threadId: THREAD_A,
+          expectedPosition: 3,
+          idempotencyKey: 'k-ready-tail',
+          eventId: 'e-ready-tail',
+          cause: 'succession',
+          successionId: 'succ-tail',
+          candidateSessionId: 's1',
         }),
       ),
     );
@@ -817,15 +944,19 @@ describe('thread-owned event store (WO-02)', () => {
     });
     await expect(
       blocking.commit(
-        headCommitted({
-          expectedPosition: 3,
-          idempotencyKey: 'k-h2',
-          eventId: 'e-h2',
-          sessionId: 's2',
+        headAdvanced({
+          threadId: THREAD_A,
+          expectedPosition: 4,
+          idempotencyKey: 'k-advance-tail',
+          eventId: 'e-advance-tail',
+          cause: 'succession',
+          successionId: 'succ-tail',
+          fromSessionId: 's0',
+          toSessionId: 's1',
         }),
       ),
     ).rejects.toThrow('stop after publish');
-    await writeFile(eventFile(writer.layoutFor(THREAD_A), 3), '{tail-broken', 'utf8');
+    await writeFile(eventFile(writer.layoutFor(THREAD_A), 4), '{tail-broken', 'utf8');
     await expectCorrupted(
       new ThreadEventStore({ rootDir: staleRoot }).recoverProjection(THREAD_A),
       'invalid_event',
@@ -879,15 +1010,19 @@ describe('thread-owned event store (WO-02)', () => {
     expect(Object.isFrozen(createPayload)).toBe(false);
 
     // 首个 await 之后（屏障暂停期间）再修改原请求，仍必须使用同一快照。
-    const headRequest = headCommitted({
+    const headRequest = successionRequested({
       threadId: THREAD_A,
       expectedPosition: 2,
       idempotencyKey: 'k-head',
       eventId: 'e-head',
       cause: 'succession',
-      sessionId: 's1',
+      successionId: 'succ-snapshot',
+      candidateSessionId: 's1',
     });
-    const headPayload = headRequest.payload as { sessionId: string };
+    const headPayload = headRequest.payload as {
+      successionId: string;
+      candidateSessionId: string;
+    };
     const entered = deferred();
     const release = deferred();
     const mutatingStore = new ThreadEventStore({
@@ -907,22 +1042,28 @@ describe('thread-owned event store (WO-02)', () => {
     (headRequest as { eventId: string }).eventId = 'mutated-head-event';
     (headRequest as { cause: string }).cause = 'mutated-head-cause';
     (headRequest as { kind: string }).kind = 'input.accepted';
-    headPayload.sessionId = 'mutated-session';
+    headPayload.candidateSessionId = 'mutated-session';
     release.resolve();
 
     const head = committed(await pendingHead);
     expect(head.fact).toMatchObject({
       threadId: THREAD_A,
       position: 2,
-      kind: 'session.head.committed',
+      kind: 'succession.requested',
       cause: 'succession',
       idempotencyKey: 'k-head',
       eventId: 'e-head',
-      payload: { sessionId: 's1' },
+      payload: { successionId: 'succ-snapshot', candidateSessionId: 's1' },
     });
     expect(await store.readCommittedPrefix(THREAD_A)).toHaveLength(2);
     expect(await store.readCommittedPrefix(THREAD_B)).toEqual([]);
-    expect((await store.readProjection(THREAD_A)).headSessionId).toBe('s1');
+    expect((await store.readProjection(THREAD_A)).headSessionId).toBe('s0');
+    expect((await store.readProjection(THREAD_A)).headFrozen).toBe(true);
+    expect((await store.readProjection(THREAD_A)).succession).toEqual({
+      successionId: 'succ-snapshot',
+      candidateSessionId: 's1',
+      phase: 'preparing',
+    });
 
     // 竞争败者重新判定时也使用原请求快照，而不是已被修改的请求对象。
     const raceRoot = await freshRoot();
@@ -954,26 +1095,29 @@ describe('thread-owned event store (WO-02)', () => {
           }
         },
       });
-    const requestA = headCommitted({
+    const requestA = successionRequested({
       threadId: THREAD_A,
       expectedPosition: 2,
       idempotencyKey: 'k-race-a',
       eventId: 'e-race-a',
-      sessionId: 'session-a',
+      successionId: 'succ-race-a',
+      candidateSessionId: 'session-a',
     });
-    const requestB = headCommitted({
+    const requestB = successionRequested({
       threadId: THREAD_A,
       expectedPosition: 2,
       idempotencyKey: 'k-race-b',
       eventId: 'e-race-b',
-      sessionId: 'session-b',
+      successionId: 'succ-race-b',
+      candidateSessionId: 'session-b',
     });
     const raceA = racingStore(gateA).commit(requestA);
     const raceB = racingStore(gateB).commit(requestB);
     await bothArrived.promise;
     (requestB as { threadId: string }).threadId = THREAD_B;
     (requestB as { eventId: string }).eventId = 'mutated-race-event';
-    (requestB.payload as { sessionId: string }).sessionId = 'mutated-race-session';
+    (requestB.payload as { candidateSessionId: string }).candidateSessionId =
+      'mutated-race-session';
     gateA.resolve();
     gateB.resolve();
     const [resultA, resultB] = await Promise.all([raceA, raceB]);
@@ -985,7 +1129,8 @@ describe('thread-owned event store (WO-02)', () => {
     const racedPrefix = await seed.readCommittedPrefix(THREAD_A);
     expect(racedPrefix).toHaveLength(2);
     expect(racedPrefix[1].threadId).toBe(THREAD_A);
-    const winnerSession = (racedPrefix[1].payload as { sessionId: string }).sessionId;
+    const winnerSession = (racedPrefix[1].payload as { candidateSessionId: string })
+      .candidateSessionId;
     expect(['session-a', 'session-b']).toContain(winnerSession);
     expect(await seed.readCommittedPrefix(THREAD_B)).toEqual([]);
     expect(await seed.readProjection(THREAD_A)).toEqual(oracleProjection(racedPrefix));
@@ -1032,6 +1177,34 @@ describe('thread-owned event store (WO-02)', () => {
         },
       },
       {
+        name: 'wrong historical head list',
+        mutate: (snapshot) => {
+          snapshot.state.historicalSessionIds = [];
+        },
+      },
+      {
+        name: 'wrong used succession id list',
+        mutate: (snapshot) => {
+          snapshot.state.usedSuccessionIds = [];
+        },
+      },
+      {
+        name: 'wrong used succession id entry',
+        mutate: (snapshot) => {
+          snapshot.state.usedSuccessionIds = ['ghost-succession'];
+        },
+      },
+      {
+        name: 'wrong succession state',
+        mutate: (snapshot) => {
+          snapshot.state.succession = {
+            successionId: 'forged-succession',
+            candidateSessionId: 'forged-candidate',
+            phase: 'ready',
+          };
+        },
+      },
+      {
         name: 'wrong event id set',
         mutate: (snapshot) => {
           snapshot.state.eventIds = snapshot.state.eventIds.map((eventId, index) =>
@@ -1066,19 +1239,19 @@ describe('thread-owned event store (WO-02)', () => {
     forged.state.headSessionId = 'self-consistent-forged';
     forged.digest = recomputeSnapshotDigest(forged);
     await writeFile(layout.snapshotFile, JSON.stringify(forged, null, 2), 'utf8');
-    const head = committed(
-      await store.commit(
-        headCommitted({
-          expectedPosition: 4,
-          idempotencyKey: 'k-head-after-self-consistent',
-          eventId: 'e-head-after-self-consistent',
-          sessionId: 's2',
-        }),
-      ),
-    );
+    const succession = await commitSuccession(store, {
+      fromSessionId: 's1',
+      toSessionId: 's2',
+      startPosition: prefix.length + 1,
+      tag: 'after-self-consistent',
+    });
+    const head = succession.advanced;
     expect(head.projection.headSessionId).toBe('s2');
     expect(head.projection.pendingInputIds).toEqual([`in-1-${THREAD_A}`]);
-    expect(head.projection).toEqual(oracleProjection([...prefix, head.fact]));
+    expect(head.projection.historicalSessionIds).toEqual(['s0', 's1']);
+    expect(head.projection).toEqual(
+      oracleProjection([...prefix, ...succession.facts]),
+    );
 
     // 状态集合相同但 pending 顺序错误的自洽快照也必须回退，顺序敏感。
     const orderRoot = await freshRoot();

@@ -1,9 +1,9 @@
 /**
- * Thread-Owned Persistence 0.3.0 Core 最小事件边界（WO-01）。
+ * Thread-Owned Persistence 0.3.0 Core 最小事件边界（WO-01 / WO-03）。
  *
- * 提供纯函数形式的已提交前缀校验、幂等/顺序/归属判定和确定性控制投影。
- * 所有投影都从已提交事实前缀重新求出，不接受外部投影或内存状态作为
- * 写入依据；持久化存储与重启回放由 WO-02 承接。
+ * 提供纯函数形式的已提交前缀校验、幂等/顺序/归属判定、Session succession
+ * 状态机与确定性控制投影。所有投影都从已提交事实前缀重新求出，不接受
+ * 外部投影或内存状态作为写入依据；持久化存储与重启回放由 WO-02 承接。
  */
 
 import type {
@@ -13,13 +13,19 @@ import type {
   InputAcceptedPayload,
   InputConsumedPayload,
   InputReceipt,
-  SessionHeadCommittedPayload,
+  SessionSuccessorPreparedPayload,
+  SessionSuccessorReadyPayload,
+  SuccessionFailedPayload,
+  SuccessionPhase,
+  SuccessionProjection,
+  SuccessionRequestedPayload,
   ThreadCreatedPayload,
   ThreadEventCommitRequest,
   ThreadEventCommitResult,
   ThreadEventKind,
   ThreadEventPayloads,
   ThreadEventRejectionReason,
+  ThreadHeadAdvancedPayload,
   ThreadId,
 } from './types.js';
 
@@ -48,11 +54,23 @@ type NormalizedPayloadResult =
  *
  * 供前缀扫描与 WO-02 快照尾部重放共用；不从包入口公开导出。
  */
+export interface SuccessionFoldState {
+  readonly successionId: string;
+  readonly candidateSessionId: string;
+  phase: SuccessionPhase;
+}
+
 export interface ThreadEventFoldState {
   readonly threadId: ThreadId;
   headSessionId: string;
   readonly generation: number;
   archived: boolean;
+  /** 进行中的接续候选；未提交候选不成为 head。 */
+  succession: SuccessionFoldState | null;
+  /** Thread 内已使用过的 successionId（一次尝试唯一，结束后不可复用）。 */
+  readonly usedSuccessionIds: Set<string>;
+  /** 已退位的历史 head（按退位顺序），不得复活。 */
+  readonly historicalSessionIds: Set<string>;
   /** 有序待处理输入（Set 保持接纳顺序，删除为 O(1)）。 */
   readonly pendingInputIds: Set<string>;
   /** 已接纳过的输入 ID（pending 或已消费），阻止二次接纳。 */
@@ -86,9 +104,13 @@ type ApplyStateResult =
 
 const EVENT_KINDS: ReadonlySet<string> = new Set<ThreadEventKind>([
   'thread.created',
-  'session.head.committed',
   'input.accepted',
   'input.consumed',
+  'succession.requested',
+  'session.successor.prepared',
+  'session.successor.ready',
+  'thread.head.advanced',
+  'succession.failed',
   'thread.archived',
 ]);
 
@@ -171,16 +193,6 @@ function normalizePayload(kind: unknown, payload: unknown): NormalizedPayloadRes
         },
       };
     }
-    case 'session.head.committed': {
-      if (!isNonEmptyString(payload.sessionId)) {
-        return { ok: false, message: 'session.head.committed.sessionId must be a non-empty string' };
-      }
-      return {
-        ok: true,
-        kind,
-        payload: { sessionId: payload.sessionId },
-      };
-    }
     case 'input.accepted': {
       if (!isNonEmptyString(payload.inputId)) {
         return { ok: false, message: 'input.accepted.inputId must be a non-empty string' };
@@ -195,10 +207,95 @@ function normalizePayload(kind: unknown, payload: unknown): NormalizedPayloadRes
       if (!isNonEmptyString(payload.inputId)) {
         return { ok: false, message: 'input.consumed.inputId must be a non-empty string' };
       }
+      if (!isNonEmptyString(payload.sessionId)) {
+        return { ok: false, message: 'input.consumed.sessionId must be a non-empty string' };
+      }
       return {
         ok: true,
         kind,
-        payload: { inputId: payload.inputId },
+        payload: { inputId: payload.inputId, sessionId: payload.sessionId },
+      };
+    }
+    case 'succession.requested': {
+      if (!isNonEmptyString(payload.successionId)) {
+        return { ok: false, message: 'succession.requested.successionId must be a non-empty string' };
+      }
+      if (!isNonEmptyString(payload.candidateSessionId)) {
+        return {
+          ok: false,
+          message: 'succession.requested.candidateSessionId must be a non-empty string',
+        };
+      }
+      return {
+        ok: true,
+        kind,
+        payload: {
+          successionId: payload.successionId,
+          candidateSessionId: payload.candidateSessionId,
+        },
+      };
+    }
+    case 'session.successor.prepared':
+    case 'session.successor.ready': {
+      if (!isNonEmptyString(payload.successionId)) {
+        return { ok: false, message: `${kind}.successionId must be a non-empty string` };
+      }
+      if (!isNonEmptyString(payload.candidateSessionId)) {
+        return { ok: false, message: `${kind}.candidateSessionId must be a non-empty string` };
+      }
+      return {
+        ok: true,
+        kind,
+        payload: {
+          successionId: payload.successionId,
+          candidateSessionId: payload.candidateSessionId,
+        },
+      };
+    }
+    case 'thread.head.advanced': {
+      if (!isNonEmptyString(payload.successionId)) {
+        return { ok: false, message: 'thread.head.advanced.successionId must be a non-empty string' };
+      }
+      if (!isNonEmptyString(payload.fromSessionId)) {
+        return {
+          ok: false,
+          message: 'thread.head.advanced.fromSessionId must be a non-empty string',
+        };
+      }
+      if (!isNonEmptyString(payload.toSessionId)) {
+        return { ok: false, message: 'thread.head.advanced.toSessionId must be a non-empty string' };
+      }
+      return {
+        ok: true,
+        kind,
+        payload: {
+          successionId: payload.successionId,
+          fromSessionId: payload.fromSessionId,
+          toSessionId: payload.toSessionId,
+        },
+      };
+    }
+    case 'succession.failed': {
+      if (!isNonEmptyString(payload.successionId)) {
+        return { ok: false, message: 'succession.failed.successionId must be a non-empty string' };
+      }
+      if (!isNonEmptyString(payload.candidateSessionId)) {
+        return {
+          ok: false,
+          message: 'succession.failed.candidateSessionId must be a non-empty string',
+        };
+      }
+      if (!isNonEmptyString(payload.reason)) {
+        return { ok: false, message: 'succession.failed.reason must be a non-empty string' };
+      }
+      return {
+        ok: true,
+        kind,
+        payload: {
+          successionId: payload.successionId,
+          candidateSessionId: payload.candidateSessionId,
+          reason: payload.reason,
+        },
       };
     }
     case 'thread.archived': {
@@ -219,14 +316,32 @@ function payloadSignature(kind: ThreadEventKind, payload: unknown): string {
       const value = normalized.payload as ThreadCreatedPayload;
       return JSON.stringify([value.initialSessionId, value.generation]);
     }
-    case 'session.head.committed': {
-      const value = normalized.payload as SessionHeadCommittedPayload;
-      return JSON.stringify([value.sessionId]);
-    }
-    case 'input.accepted':
-    case 'input.consumed': {
-      const value = normalized.payload as InputAcceptedPayload | InputConsumedPayload;
+    case 'input.accepted': {
+      const value = normalized.payload as InputAcceptedPayload;
       return JSON.stringify([value.inputId]);
+    }
+    case 'input.consumed': {
+      const value = normalized.payload as InputConsumedPayload;
+      return JSON.stringify([value.inputId, value.sessionId]);
+    }
+    case 'succession.requested': {
+      const value = normalized.payload as SuccessionRequestedPayload;
+      return JSON.stringify([value.successionId, value.candidateSessionId]);
+    }
+    case 'session.successor.prepared':
+    case 'session.successor.ready': {
+      const value = normalized.payload as
+        | SessionSuccessorPreparedPayload
+        | SessionSuccessorReadyPayload;
+      return JSON.stringify([value.successionId, value.candidateSessionId]);
+    }
+    case 'thread.head.advanced': {
+      const value = normalized.payload as ThreadHeadAdvancedPayload;
+      return JSON.stringify([value.successionId, value.fromSessionId, value.toSessionId]);
+    }
+    case 'succession.failed': {
+      const value = normalized.payload as SuccessionFailedPayload;
+      return JSON.stringify([value.successionId, value.candidateSessionId, value.reason]);
     }
     case 'thread.archived':
       return '{}';
@@ -281,13 +396,24 @@ export function projectThreadEventFoldState(
   through: number,
 ): FrameworkControlProjection {
   const pendingInputIds = Object.freeze([...state.pendingInputIds]);
-  const authority = state.archived
-    ? null
-    : Object.freeze({
-        threadId: state.threadId,
-        sessionId: state.headSessionId,
-        generation: state.generation,
-      });
+  const historicalSessionIds = Object.freeze([...state.historicalSessionIds]);
+  const headFrozen = !state.archived && state.succession !== null;
+  const succession: SuccessionProjection | null =
+    !state.archived && state.succession !== null
+      ? Object.freeze({
+          successionId: state.succession.successionId,
+          candidateSessionId: state.succession.candidateSessionId,
+          phase: state.succession.phase,
+        })
+      : null;
+  const authority =
+    state.archived || headFrozen
+      ? null
+      : Object.freeze({
+          threadId: state.threadId,
+          sessionId: state.headSessionId,
+          generation: state.generation,
+        });
   return Object.freeze({
     threadId: state.threadId,
     through,
@@ -295,6 +421,9 @@ export function projectThreadEventFoldState(
     authority,
     pendingInputIds,
     archived: state.archived,
+    headFrozen,
+    succession,
+    historicalSessionIds,
   });
 }
 
@@ -316,9 +445,164 @@ function applyPayloadToState(
         message: `${where} repeats thread.created`,
       };
     }
-    case 'session.head.committed': {
-      const value = payload as SessionHeadCommittedPayload;
-      state.headSessionId = value.sessionId;
+    case 'succession.requested': {
+      const value = payload as SuccessionRequestedPayload;
+      if (state.usedSuccessionIds.has(value.successionId)) {
+        return {
+          ok: false,
+          reason: 'succession_id_conflict',
+          message: `${where} reuses successionId "${value.successionId}" which was already used in this thread`,
+        };
+      }
+      if (state.succession !== null) {
+        return {
+          ok: false,
+          reason: 'succession_active',
+          message: `${where} requests succession while attempt "${state.succession.successionId}" is active`,
+        };
+      }
+      if (
+        value.candidateSessionId === state.headSessionId
+        || state.historicalSessionIds.has(value.candidateSessionId)
+      ) {
+        return {
+          ok: false,
+          reason: 'session_history_conflict',
+          message: `${where} candidate session "${value.candidateSessionId}" is the current or a historical head`,
+        };
+      }
+      state.usedSuccessionIds.add(value.successionId);
+      state.succession = {
+        successionId: value.successionId,
+        candidateSessionId: value.candidateSessionId,
+        phase: 'preparing',
+      };
+      return { ok: true };
+    }
+    case 'session.successor.prepared': {
+      const value = payload as SessionSuccessorPreparedPayload;
+      const active = state.succession;
+      if (active === null) {
+        return {
+          ok: false,
+          reason: 'succession_not_active',
+          message: `${where} prepares successor without an active succession`,
+        };
+      }
+      if (
+        active.successionId !== value.successionId
+        || active.candidateSessionId !== value.candidateSessionId
+      ) {
+        return {
+          ok: false,
+          reason: 'succession_mismatch',
+          message: `${where} does not match active succession "${active.successionId}"`,
+        };
+      }
+      if (active.phase !== 'preparing') {
+        return {
+          ok: false,
+          reason: 'succession_phase_conflict',
+          message: `${where} cannot prepare successor while phase is "${active.phase}"`,
+        };
+      }
+      active.phase = 'prepared';
+      return { ok: true };
+    }
+    case 'session.successor.ready': {
+      const value = payload as SessionSuccessorReadyPayload;
+      const active = state.succession;
+      if (active === null) {
+        return {
+          ok: false,
+          reason: 'succession_not_active',
+          message: `${where} marks successor ready without an active succession`,
+        };
+      }
+      if (
+        active.successionId !== value.successionId
+        || active.candidateSessionId !== value.candidateSessionId
+      ) {
+        return {
+          ok: false,
+          reason: 'succession_mismatch',
+          message: `${where} does not match active succession "${active.successionId}"`,
+        };
+      }
+      if (active.phase === 'ready') {
+        return {
+          ok: false,
+          reason: 'succession_phase_conflict',
+          message: `${where} repeats successor ready for an already ready candidate`,
+        };
+      }
+      active.phase = 'ready';
+      return { ok: true };
+    }
+    case 'thread.head.advanced': {
+      const value = payload as ThreadHeadAdvancedPayload;
+      const active = state.succession;
+      if (active === null) {
+        return {
+          ok: false,
+          reason: 'succession_not_active',
+          message: `${where} advances head without an active succession`,
+        };
+      }
+      if (
+        active.successionId !== value.successionId
+        || active.candidateSessionId !== value.toSessionId
+        || state.headSessionId !== value.fromSessionId
+      ) {
+        return {
+          ok: false,
+          reason: 'succession_mismatch',
+          message: `${where} does not match active succession "${active.successionId}" from "${state.headSessionId}"`,
+        };
+      }
+      if (active.phase !== 'ready') {
+        return {
+          ok: false,
+          reason: 'succession_not_ready',
+          message: `${where} cannot advance head before successor is ready (phase "${active.phase}")`,
+        };
+      }
+      if (
+        value.toSessionId === state.headSessionId
+        || state.historicalSessionIds.has(value.toSessionId)
+      ) {
+        return {
+          ok: false,
+          reason: 'session_history_conflict',
+          message: `${where} cannot resurrect session "${value.toSessionId}" as head`,
+        };
+      }
+      state.historicalSessionIds.add(state.headSessionId);
+      state.headSessionId = value.toSessionId;
+      state.succession = null;
+      return { ok: true };
+    }
+    case 'succession.failed': {
+      const value = payload as SuccessionFailedPayload;
+      const active = state.succession;
+      if (active === null) {
+        return {
+          ok: false,
+          reason: 'succession_not_active',
+          message: `${where} fails succession without an active succession`,
+        };
+      }
+      if (
+        active.successionId !== value.successionId
+        || active.candidateSessionId !== value.candidateSessionId
+      ) {
+        return {
+          ok: false,
+          reason: 'succession_mismatch',
+          message: `${where} does not match active succession "${active.successionId}"`,
+        };
+      }
+      state.succession = null;
       return { ok: true };
     }
     case 'input.accepted': {
@@ -336,6 +620,20 @@ function applyPayloadToState(
     }
     case 'input.consumed': {
       const value = payload as InputConsumedPayload;
+      if (state.succession !== null) {
+        return {
+          ok: false,
+          reason: 'succession_active',
+          message: `${where} cannot consume input while head is frozen by succession "${state.succession.successionId}"`,
+        };
+      }
+      if (value.sessionId !== state.headSessionId) {
+        return {
+          ok: false,
+          reason: 'session_not_authority',
+          message: `${where} session "${value.sessionId}" is not the authoritative head "${state.headSessionId}"`,
+        };
+      }
       if (!state.pendingInputIds.has(value.inputId)) {
         return {
           ok: false,
@@ -348,6 +646,7 @@ function applyPayloadToState(
     }
     case 'thread.archived': {
       state.archived = true;
+      state.succession = null;
       return { ok: true };
     }
   }
@@ -494,6 +793,9 @@ export function applyCommittedFactToState(
       headSessionId: createdPayload.initialSessionId,
       generation: createdPayload.generation,
       archived: false,
+      succession: null,
+      usedSuccessionIds: new Set<string>(),
+      historicalSessionIds: new Set<string>(),
       pendingInputIds: new Set<string>(),
       acceptedInputIds: new Set<string>(),
       eventIds: new Set<string>([fact.eventId]),
@@ -714,6 +1016,9 @@ export function commitThreadEvent(
       headSessionId: createdPayload.initialSessionId,
       generation: createdPayload.generation,
       archived: false,
+      succession: null,
+      usedSuccessionIds: new Set<string>(),
+      historicalSessionIds: new Set<string>(),
       pendingInputIds: new Set<string>(),
       acceptedInputIds: new Set<string>(),
       eventIds: new Set<string>([fact.eventId]),

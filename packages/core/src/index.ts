@@ -380,14 +380,16 @@ export type {
   WorkThreadDeliveryOutcome,
 } from './core/workthread/index.js';
 
-// Thread-Owned Persistence 0.3.0 最小事实契约（WO-01）与可重启事件存储（WO-02；不接旧运行路径）
+// Thread-Owned Persistence 0.3.0 最小事实契约（WO-01）、可重启事件存储（WO-02）与接续协议（WO-03；不接旧运行路径）
 export {
   ThreadOwnedValidationError,
   ThreadEventStore,
   ThreadOwnedStoreError,
   commitThreadEvent,
   createInputReceipt,
+  planSuccessionSettlementAfterReopen,
   rebuildFrameworkControlProjection,
+  settleSuccessionAfterReopen,
   validateCommittedPrefix,
 } from './core/thread-owned/index.js';
 export type {
@@ -400,7 +402,15 @@ export type {
   InputReceipt,
   RuntimeGeneration,
   Session,
-  SessionHeadCommittedPayload,
+  SessionSuccessorPreparedPayload,
+  SessionSuccessorReadyPayload,
+  SuccessionFailedPayload,
+  SuccessionPhase,
+  SuccessionProjection,
+  SuccessionReopenSettlement,
+  SuccessionReopenSettlementOptions,
+  SuccessionReopenSettlementPlan,
+  SuccessionRequestedPayload,
   Thread,
   ThreadArchivedPayload,
   ThreadCreatedPayload,
@@ -414,6 +424,7 @@ export type {
   ThreadEventRejectionReason,
   ThreadEventStoreLayout,
   ThreadEventStoreOptions,
+  ThreadHeadAdvancedPayload,
   ThreadId,
   ThreadOwnedStoreErrorCode,
   ThreadProjectionRecovery,

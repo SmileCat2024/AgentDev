@@ -19,10 +19,12 @@ import type {
 import {
   THREAD_A,
   THREAD_B,
-  headCommitted,
+  headAdvanced,
   inputAccepted,
   inputConsumed,
   oracleProjection,
+  successionRequested,
+  successorReady,
   threadArchived,
   threadCreated,
 } from './helpers.js';
@@ -34,6 +36,56 @@ function commitOk(prefix: readonly EventEnvelope[], request: ThreadEventCommitRe
     throw new Error(`expected committed, got ${result.status}`);
   }
   return result;
+}
+
+function commitSuccession(
+  prefix: readonly EventEnvelope[],
+  fromSessionId: string,
+  toSessionId: string,
+  tag: string,
+) {
+  const base = prefix.length;
+  const consecutive = `succ-${tag}`;
+  const requested = commitOk(
+    prefix,
+    successionRequested({
+      expectedPosition: base + 1,
+      idempotencyKey: `k-req-${tag}`,
+      eventId: `e-req-${tag}`,
+      cause: 'succession',
+      successionId: consecutive,
+      candidateSessionId: toSessionId,
+    }),
+  );
+  const ready = commitOk(
+    [...prefix, requested.fact],
+    successorReady({
+      expectedPosition: base + 2,
+      idempotencyKey: `k-ready-${tag}`,
+      eventId: `e-ready-${tag}`,
+      cause: 'succession',
+      successionId: consecutive,
+      candidateSessionId: toSessionId,
+    }),
+  );
+  const advanced = commitOk(
+    [...prefix, requested.fact, ready.fact],
+    headAdvanced({
+      expectedPosition: base + 3,
+      idempotencyKey: `k-advance-${tag}`,
+      eventId: `e-advance-${tag}`,
+      cause: 'succession',
+      successionId: consecutive,
+      fromSessionId,
+      toSessionId,
+    }),
+  );
+  return {
+    prefix: [...prefix, requested.fact, ready.fact, advanced.fact],
+    requested,
+    ready,
+    advanced,
+  };
 }
 
 function expectValidationError(fn: () => unknown, reason: ThreadEventRejectionReason): void {
@@ -74,6 +126,9 @@ describe('thread-owned event contract (WO-01)', () => {
       authority: { threadId: THREAD_A, sessionId: 'session-0', generation: 2 },
       pendingInputIds: [],
       archived: false,
+      headFrozen: false,
+      succession: null,
+      historicalSessionIds: [],
     });
     expect(created.projection).toEqual(oracleProjection([created.fact]));
     expect(rebuildFrameworkControlProjection([created.fact])).toEqual(oracleProjection([created.fact]));
@@ -119,11 +174,12 @@ describe('thread-owned event contract (WO-01)', () => {
     expect(
       commitThreadEvent(
         [],
-        headCommitted({
+        successionRequested({
           expectedPosition: 1,
           idempotencyKey: 'k',
           eventId: 'e',
-          sessionId: 'session-1',
+          successionId: 'succ-1',
+          candidateSessionId: 'session-1',
         }),
       ),
     ).toMatchObject({ status: 'rejected', reason: 'missing_thread' });
@@ -145,11 +201,12 @@ describe('thread-owned event contract (WO-01)', () => {
     expect(
       commitThreadEvent(
         [orphan],
-        headCommitted({
+        successionRequested({
           expectedPosition: 2,
           idempotencyKey: 'k-next',
           eventId: 'e-next',
-          sessionId: 'session-1',
+          successionId: 'succ-1',
+          candidateSessionId: 'session-1',
         }),
       ),
     ).toMatchObject({ status: 'rejected', reason: 'missing_thread' });
@@ -163,11 +220,12 @@ describe('thread-owned event contract (WO-01)', () => {
     for (const position of [0, 1, 3, 1.5, -1]) {
       const result = commitThreadEvent(
         prefix,
-        headCommitted({
+        successionRequested({
           expectedPosition: position,
           idempotencyKey: `k-${position}`,
           eventId: `e-${position}`,
-          sessionId: 'session-1',
+          successionId: `succ-${position}`,
+          candidateSessionId: 'session-1',
         }),
       );
       expect(result).toMatchObject({ status: 'rejected', reason: 'out_of_order' });
@@ -175,21 +233,21 @@ describe('thread-owned event contract (WO-01)', () => {
 
     const head = commitOk(
       prefix,
-      headCommitted({
+      inputAccepted({
         expectedPosition: 2,
-        idempotencyKey: 'k-head',
-        eventId: 'e-head',
-        sessionId: 'session-1',
+        idempotencyKey: 'k-input-2',
+        eventId: 'e-input-2',
+        inputId: 'input-2',
       }),
     );
     const goodPrefix = [...prefix, head.fact];
     const stale = commitThreadEvent(
       goodPrefix,
-      headCommitted({
+      inputAccepted({
         expectedPosition: 2,
         idempotencyKey: 'k-stale',
         eventId: 'e-stale',
-        sessionId: 'session-2',
+        inputId: 'input-stale',
       }),
     );
     expect(stale).toMatchObject({ status: 'rejected', reason: 'out_of_order' });
@@ -202,11 +260,11 @@ describe('thread-owned event contract (WO-01)', () => {
     expect(
       commitThreadEvent(
         damaged,
-        headCommitted({
+        inputAccepted({
           expectedPosition: 3,
           idempotencyKey: 'k-next',
           eventId: 'e-next',
-          sessionId: 'session-2',
+          inputId: 'input-next',
         }),
       ),
     ).toMatchObject({ status: 'rejected', reason: 'out_of_order' });
@@ -249,11 +307,11 @@ describe('thread-owned event contract (WO-01)', () => {
 
     const head = commitOk(
       prefix,
-      headCommitted({
+      inputAccepted({
         expectedPosition: 3,
-        idempotencyKey: 'key-head',
-        eventId: 'evt-head',
-        sessionId: 'session-1',
+        idempotencyKey: 'key-input-2',
+        eventId: 'evt-input-2',
+        inputId: 'input-2',
       }),
     );
     const afterHead = [...prefix, head.fact];
@@ -369,12 +427,13 @@ describe('thread-owned event contract (WO-01)', () => {
         cause: 'different-cause',
         inputId: 'input-1',
       }),
-      headCommitted({
+      successionRequested({
         expectedPosition: 3,
         idempotencyKey: 'key-input',
         eventId: 'evt-head',
         cause: 'input',
-        sessionId: 'session-1',
+        successionId: 'succ-conflict',
+        candidateSessionId: 'session-1',
       }),
     ];
     for (const attempt of attempts) {
@@ -392,12 +451,13 @@ describe('thread-owned event contract (WO-01)', () => {
 
     const crossThread = commitThreadEvent(
       prefix,
-      headCommitted({
+      successionRequested({
         threadId: THREAD_B,
         expectedPosition: 2,
         idempotencyKey: 'k-cross',
         eventId: 'e-cross',
-        sessionId: 'session-1',
+        successionId: 'succ-cross',
+        candidateSessionId: 'session-1',
       }),
     );
     expect(crossThread).toMatchObject({ status: 'rejected', reason: 'thread_mismatch' });
@@ -411,8 +471,8 @@ describe('thread-owned event contract (WO-01)', () => {
         position: 2,
         eventId: 'e-mixed',
         idempotencyKey: 'k-mixed',
-        kind: 'session.head.committed',
-        payload: { sessionId: 'session-1' },
+        kind: 'succession.requested',
+        payload: { successionId: 'succ-mixed', candidateSessionId: 'session-1' },
       },
     ] as EventEnvelope[];
     expect(validateCommittedPrefix(mixed)).toMatchObject({
@@ -423,12 +483,13 @@ describe('thread-owned event contract (WO-01)', () => {
     expect(
       commitThreadEvent(
         mixed,
-        headCommitted({
+        successionRequested({
           threadId: THREAD_B,
           expectedPosition: 3,
           idempotencyKey: 'k-next',
           eventId: 'e-next',
-          sessionId: 'session-2',
+          successionId: 'succ-next',
+          candidateSessionId: 'session-2',
         }),
       ),
     ).toMatchObject({ status: 'rejected', reason: 'thread_mismatch' });
@@ -478,6 +539,7 @@ describe('thread-owned event contract (WO-01)', () => {
           idempotencyKey: 'k-c-unknown',
           eventId: 'e-c-unknown',
           inputId: 'in-unknown',
+          sessionId: 'session-0',
         }),
       ),
     ).toMatchObject({ status: 'rejected', reason: 'input_not_pending' });
@@ -489,6 +551,7 @@ describe('thread-owned event contract (WO-01)', () => {
         idempotencyKey: 'k-c-1',
         eventId: 'e-c-1',
         inputId: 'in-1',
+        sessionId: 'session-0',
       }),
     );
     prefix = [...prefix, consumed.fact];
@@ -502,6 +565,7 @@ describe('thread-owned event contract (WO-01)', () => {
           idempotencyKey: 'k-c-2',
           eventId: 'e-c-2',
           inputId: 'in-1',
+          sessionId: 'session-0',
         }),
       ),
     ).toMatchObject({ status: 'rejected', reason: 'input_not_pending' });
@@ -537,11 +601,12 @@ describe('thread-owned event contract (WO-01)', () => {
     expect(
       commitThreadEvent(
         prefix,
-        headCommitted({
+        successionRequested({
           expectedPosition: 6,
           idempotencyKey: 'k-after',
           eventId: 'e-after',
-          sessionId: 'session-1',
+          successionId: 'succ-after',
+          candidateSessionId: 'session-1',
         }),
       ),
     ).toMatchObject({ status: 'rejected', reason: 'thread_archived' });
@@ -559,26 +624,12 @@ describe('thread-owned event contract (WO-01)', () => {
 
   it('derives head from position order and rejects reversed replay', () => {
     const created = commitOk([], threadCreated({ initialSessionId: 's0', generation: 3 }));
-    const h1 = commitOk(
-      [created.fact],
-      headCommitted({
-        expectedPosition: 2,
-        idempotencyKey: 'k-h1',
-        eventId: 'e-h1',
-        sessionId: 's1',
-      }),
-    );
-    const h2 = commitOk(
-      [created.fact, h1.fact],
-      headCommitted({
-        expectedPosition: 3,
-        idempotencyKey: 'k-h2',
-        eventId: 'e-h2',
-        sessionId: 's2',
-      }),
-    );
-    const prefix = [created.fact, h1.fact, h2.fact];
+    const first = commitSuccession([created.fact], 's0', 's1', 'one');
+    const second = commitSuccession(first.prefix, 's1', 's2', 'two');
+    const prefix = second.prefix;
+    const h2 = second.advanced;
     expect(h2.projection.headSessionId).toBe('s2');
+    expect(h2.projection.historicalSessionIds).toEqual(['s0', 's1']);
     expect(h2.projection.authority).toEqual({
       threadId: THREAD_A,
       sessionId: 's2',
@@ -587,28 +638,13 @@ describe('thread-owned event contract (WO-01)', () => {
     expect(h2.projection).toEqual(oracleProjection(prefix));
     expect(rebuildFrameworkControlProjection(prefix)).toEqual(oracleProjection(prefix));
 
-    const h2First = commitOk(
-      [created.fact],
-      headCommitted({
-        expectedPosition: 2,
-        idempotencyKey: 'k-alt-s2',
-        eventId: 'e-alt-s2',
-        sessionId: 's2',
-      }),
-    );
-    const s1AfterS2 = commitOk(
-      [created.fact, h2First.fact],
-      headCommitted({
-        expectedPosition: 3,
-        idempotencyKey: 'k-alt-s1',
-        eventId: 'e-alt-s1',
-        sessionId: 's1',
-      }),
-    );
-    expect(s1AfterS2.projection.headSessionId).toBe('s1');
-    expect(h2.projection.headSessionId).toBe('s2');
+    const s2First = commitSuccession([created.fact], 's0', 's2', 'alt-s2');
+    const s1AfterS2 = commitSuccession(s2First.prefix, 's2', 's1', 'alt-s1');
+    expect(s1AfterS2.advanced.projection.headSessionId).toBe('s1');
+    expect(s1AfterS2.advanced.projection.historicalSessionIds).toEqual(['s0', 's2']);
+    expect(s2First.advanced.projection.headSessionId).toBe('s2');
 
-    const swapped = [prefix[0], prefix[2], prefix[1]];
+    const swapped = [prefix[0], prefix[2], prefix[1], ...prefix.slice(3)];
     expect(validateCommittedPrefix(swapped)).toMatchObject({
       valid: false,
       reason: 'out_of_order',
@@ -673,11 +709,12 @@ describe('thread-owned event contract (WO-01)', () => {
     const circular: Record<string, unknown> = {};
     circular.self = circular;
 
-    const baseRequest = headCommitted({
+    const baseRequest = successionRequested({
       expectedPosition: 2,
       idempotencyKey: 'k-diag',
       eventId: 'e-diag',
-      sessionId: 's1',
+      successionId: 'succ-diag',
+      candidateSessionId: 's1',
     });
     const invalidKindRequest = { ...baseRequest, kind: 1n } as unknown as ThreadEventCommitRequest;
     expect(() => commitThreadEvent([created.fact], invalidKindRequest)).not.toThrow();
@@ -783,28 +820,58 @@ describe('thread-owned event contract (WO-01)', () => {
     expect(
       commitThreadEvent(
         forged as unknown as EventEnvelope[],
-        headCommitted({
+        successionRequested({
           expectedPosition: 2,
           idempotencyKey: 'k-1',
           eventId: 'e-1',
-          sessionId: 's1',
+          successionId: 'succ-forged',
+          candidateSessionId: 's1',
         }),
       ),
     ).toMatchObject({ status: 'rejected', reason: 'invalid_event' });
 
-    const request = headCommitted({
+    const request = successionRequested({
       expectedPosition: 2,
       idempotencyKey: 'k-head',
       eventId: 'e-head',
-      sessionId: 's1',
+      successionId: 'succ-head',
+      candidateSessionId: 's1',
     });
     const withForgedProjection = { ...request, projection: forged } as unknown as ThreadEventCommitRequest;
-    const result = commitThreadEvent(prefix, withForgedProjection);
-    expect(result.status).toBe('committed');
-    if (result.status === 'committed') {
-      expect(result.projection.headSessionId).toBe('s1');
-      expect(result.projection).toEqual(oracleProjection([created.fact, result.fact]));
-    }
+    const requested = commitOk(prefix, withForgedProjection);
+    expect(requested.projection.headSessionId).toBe('session-0');
+    expect(requested.projection.headFrozen).toBe(true);
+    expect(requested.projection.succession).toEqual({
+      successionId: 'succ-head',
+      candidateSessionId: 's1',
+      phase: 'preparing',
+    });
+    expect(requested.projection).toEqual(oracleProjection([created.fact, requested.fact]));
+    const ready = commitOk(
+      [created.fact, requested.fact],
+      successorReady({
+        expectedPosition: 3,
+        idempotencyKey: 'k-ready',
+        eventId: 'e-ready',
+        successionId: 'succ-head',
+        candidateSessionId: 's1',
+      }),
+    );
+    const advanced = commitOk(
+      [created.fact, requested.fact, ready.fact],
+      headAdvanced({
+        expectedPosition: 4,
+        idempotencyKey: 'k-advance',
+        eventId: 'e-advance',
+        successionId: 'succ-head',
+        fromSessionId: 'session-0',
+        toSessionId: 's1',
+      }),
+    );
+    expect(advanced.projection.headSessionId).toBe('s1');
+    expect(advanced.projection).toEqual(
+      oracleProjection([created.fact, requested.fact, ready.fact, advanced.fact]),
+    );
     expect(prefix).toEqual(snapshot);
 
     const mutablePayload = { inputId: 'input-1' };

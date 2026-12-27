@@ -1,5 +1,5 @@
 /**
- * WO-01 thread-owned 测试辅助：请求构造、独立投影参考判据与可达命令序列执行器。
+ * thread-owned 测试辅助：请求构造、独立投影参考判据与可达命令序列执行器。
  *
  * 独立判据不调用生产折叠/校验函数，只从已提交事实直接求值；生成器只产生
  * 可达合法命令序列，拒绝与篡改用例单列在固定测试与篡改性质中。
@@ -8,10 +8,15 @@
 import type {
   EventEnvelope,
   FrameworkControlProjection,
-  SessionHeadCommittedPayload,
+  SessionSuccessorPreparedPayload,
+  SessionSuccessorReadyPayload,
+  SuccessionFailedPayload,
+  SuccessionProjection,
+  SuccessionRequestedPayload,
   ThreadCreatedPayload,
   ThreadEventCommitRequest,
   ThreadEventKind,
+  ThreadHeadAdvancedPayload,
   InputAcceptedPayload,
   InputConsumedPayload,
 } from '../../src/core/thread-owned/index.js';
@@ -58,13 +63,6 @@ export function threadCreated(
   return buildRequest(options, 'thread.created', payload as unknown as Record<string, unknown>);
 }
 
-export function headCommitted(
-  options: RequestOptions & { sessionId: string },
-): ThreadEventCommitRequest {
-  const payload: SessionHeadCommittedPayload = { sessionId: options.sessionId };
-  return buildRequest(options, 'session.head.committed', payload as unknown as Record<string, unknown>);
-}
-
 export function inputAccepted(
   options: RequestOptions & { inputId: string },
 ): ThreadEventCommitRequest {
@@ -73,10 +71,81 @@ export function inputAccepted(
 }
 
 export function inputConsumed(
-  options: RequestOptions & { inputId: string },
+  options: RequestOptions & { inputId: string; sessionId: string },
 ): ThreadEventCommitRequest {
-  const payload: InputConsumedPayload = { inputId: options.inputId };
+  const payload: InputConsumedPayload = {
+    inputId: options.inputId,
+    sessionId: options.sessionId,
+  };
   return buildRequest(options, 'input.consumed', payload as unknown as Record<string, unknown>);
+}
+
+export function successionRequested(
+  options: RequestOptions & { successionId: string; candidateSessionId: string },
+): ThreadEventCommitRequest {
+  const payload: SuccessionRequestedPayload = {
+    successionId: options.successionId,
+    candidateSessionId: options.candidateSessionId,
+  };
+  return buildRequest(options, 'succession.requested', payload as unknown as Record<string, unknown>);
+}
+
+export function successorPrepared(
+  options: RequestOptions & { successionId: string; candidateSessionId: string },
+): ThreadEventCommitRequest {
+  const payload: SessionSuccessorPreparedPayload = {
+    successionId: options.successionId,
+    candidateSessionId: options.candidateSessionId,
+  };
+  return buildRequest(
+    options,
+    'session.successor.prepared',
+    payload as unknown as Record<string, unknown>,
+  );
+}
+
+export function successorReady(
+  options: RequestOptions & { successionId: string; candidateSessionId: string },
+): ThreadEventCommitRequest {
+  const payload: SessionSuccessorReadyPayload = {
+    successionId: options.successionId,
+    candidateSessionId: options.candidateSessionId,
+  };
+  return buildRequest(
+    options,
+    'session.successor.ready',
+    payload as unknown as Record<string, unknown>,
+  );
+}
+
+export function headAdvanced(
+  options: RequestOptions & {
+    successionId: string;
+    fromSessionId: string;
+    toSessionId: string;
+  },
+): ThreadEventCommitRequest {
+  const payload: ThreadHeadAdvancedPayload = {
+    successionId: options.successionId,
+    fromSessionId: options.fromSessionId,
+    toSessionId: options.toSessionId,
+  };
+  return buildRequest(options, 'thread.head.advanced', payload as unknown as Record<string, unknown>);
+}
+
+export function successionFailed(
+  options: RequestOptions & {
+    successionId: string;
+    candidateSessionId: string;
+    reason?: string;
+  },
+): ThreadEventCommitRequest {
+  const payload: SuccessionFailedPayload = {
+    successionId: options.successionId,
+    candidateSessionId: options.candidateSessionId,
+    reason: options.reason ?? 'test-failure',
+  };
+  return buildRequest(options, 'succession.failed', payload as unknown as Record<string, unknown>);
 }
 
 export function threadArchived(options: RequestOptions): ThreadEventCommitRequest {
@@ -84,8 +153,8 @@ export function threadArchived(options: RequestOptions): ThreadEventCommitReques
 }
 
 /**
- * 独立投影判据：直接扫描事实求最后 head、待处理输入与归档事实，
- * 不调用生产投影/提交实现。
+ * 独立投影判据：直接扫描事实求最后 head、历史 head、进行中的接续候选、
+ * 待处理输入与归档事实，不调用生产投影/提交实现。
  */
 export function oracleProjection(prefix: readonly EventEnvelope[]): FrameworkControlProjection {
   if (prefix.length === 0) {
@@ -99,6 +168,8 @@ export function oracleProjection(prefix: readonly EventEnvelope[]): FrameworkCon
   const threadId = first.threadId;
   let headSessionId = first.payload.initialSessionId;
   const generation = first.payload.generation;
+  const historicalSessionIds: string[] = [];
+  let succession: SuccessionProjection | null = null;
   const acceptedInputIds: string[] = [];
   const consumedInputIds = new Set<string>();
   let archived = false;
@@ -107,8 +178,38 @@ export function oracleProjection(prefix: readonly EventEnvelope[]): FrameworkCon
     switch (fact.kind) {
       case 'thread.created':
         break;
-      case 'session.head.committed':
-        headSessionId = fact.payload.sessionId;
+      case 'succession.requested':
+        succession = {
+          successionId: fact.payload.successionId,
+          candidateSessionId: fact.payload.candidateSessionId,
+          phase: 'preparing',
+        };
+        break;
+      case 'session.successor.prepared':
+        if (succession !== null) {
+          succession = {
+            successionId: succession.successionId,
+            candidateSessionId: succession.candidateSessionId,
+            phase: 'prepared',
+          };
+        }
+        break;
+      case 'session.successor.ready':
+        if (succession !== null) {
+          succession = {
+            successionId: succession.successionId,
+            candidateSessionId: succession.candidateSessionId,
+            phase: 'ready',
+          };
+        }
+        break;
+      case 'thread.head.advanced':
+        historicalSessionIds.push(headSessionId);
+        headSessionId = fact.payload.toSessionId;
+        succession = null;
+        break;
+      case 'succession.failed':
+        succession = null;
         break;
       case 'input.accepted':
         acceptedInputIds.push(fact.payload.inputId);
@@ -118,17 +219,25 @@ export function oracleProjection(prefix: readonly EventEnvelope[]): FrameworkCon
         break;
       case 'thread.archived':
         archived = true;
+        succession = null;
         break;
     }
   }
 
+  const headFrozen = !archived && succession !== null;
   return {
     threadId,
     through: prefix.length,
     headSessionId,
-    authority: archived ? null : { threadId, sessionId: headSessionId, generation },
+    authority:
+      archived || headFrozen
+        ? null
+        : { threadId, sessionId: headSessionId, generation },
     pendingInputIds: acceptedInputIds.filter((inputId) => !consumedInputIds.has(inputId)),
     archived,
+    headFrozen,
+    succession,
+    historicalSessionIds,
   };
 }
 
@@ -138,7 +247,7 @@ export interface AcceptedRecord {
 }
 
 export type RawAction =
-  | { readonly type: 'head'; readonly sessionId: string }
+  | { readonly type: 'head'; readonly sessionId: string; readonly prepare?: boolean }
   | { readonly type: 'accept'; readonly inputId: string }
   | { readonly type: 'consume'; readonly pick: number }
   | { readonly type: 'archive' };
@@ -163,16 +272,22 @@ export interface HistoryRun {
 /**
  * 按可达状态顺序提交一份合法历史；每一步都对照独立判据、零起点重建
  * 与前缀不变性。无法在当前状态成立的动作被跳过，不制造非法前缀。
+ *
+ * `head` 动作展开为完整接续序列：requested -> prepared -> ready -> head.advanced。
  */
 export function runValidHistory(script: HistoryScript): HistoryRun {
   let prefix: EventEnvelope[] = [];
   const records: AcceptedRecord[] = [];
   const acceptedInputIds = new Set<string>();
   const pendingInputIds: string[] = [];
+  const historicalSessionIds = new Set<string>();
   const branches = { head: 0, accept: 0, consume: 0, archive: 0 };
   let keyCounter = 0;
   let eventCounter = 0;
+  let successionCounter = 0;
   let archived = false;
+  let headSessionId = script.initialSessionId;
+  let activeSuccession = false;
 
   const commitAccepted = (request: ThreadEventCommitRequest): EventEnvelope => {
     const before = structuredClone(prefix);
@@ -243,9 +358,49 @@ export function runValidHistory(script: HistoryScript): HistoryRun {
     if (archived) break;
     switch (action.type) {
       case 'head': {
+        if (
+          activeSuccession
+          || action.sessionId === headSessionId
+          || historicalSessionIds.has(action.sessionId)
+        ) {
+          break;
+        }
+        successionCounter += 1;
+        const successionId = `succ-${successionCounter}`;
         commitAccepted(
-          nextRequest('session.head.committed', { sessionId: action.sessionId }, 'succession'),
+          nextRequest(
+            'succession.requested',
+            { successionId, candidateSessionId: action.sessionId },
+            'succession',
+          ),
         );
+        activeSuccession = true;
+        if (action.prepare) {
+          commitAccepted(
+            nextRequest(
+              'session.successor.prepared',
+              { successionId, candidateSessionId: action.sessionId },
+              'succession',
+            ),
+          );
+        }
+        commitAccepted(
+          nextRequest(
+            'session.successor.ready',
+            { successionId, candidateSessionId: action.sessionId },
+            'succession',
+          ),
+        );
+        commitAccepted(
+          nextRequest(
+            'thread.head.advanced',
+            { successionId, fromSessionId: headSessionId, toSessionId: action.sessionId },
+            'succession',
+          ),
+        );
+        historicalSessionIds.add(headSessionId);
+        headSessionId = action.sessionId;
+        activeSuccession = false;
         branches.head += 1;
         break;
       }
@@ -258,10 +413,12 @@ export function runValidHistory(script: HistoryScript): HistoryRun {
         break;
       }
       case 'consume': {
-        if (pendingInputIds.length === 0) break;
+        if (activeSuccession || pendingInputIds.length === 0) break;
         const index = action.pick % pendingInputIds.length;
         const inputId = pendingInputIds[index];
-        commitAccepted(nextRequest('input.consumed', { inputId }, 'consume'));
+        commitAccepted(
+          nextRequest('input.consumed', { inputId, sessionId: headSessionId }, 'consume'),
+        );
         pendingInputIds.splice(index, 1);
         branches.consume += 1;
         break;
@@ -270,6 +427,7 @@ export function runValidHistory(script: HistoryScript): HistoryRun {
         commitAccepted(nextRequest('thread.archived', {}, 'archive'));
         branches.archive += 1;
         archived = true;
+        activeSuccession = false;
         break;
       }
     }

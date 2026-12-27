@@ -28,9 +28,9 @@ import type {
 } from '../../src/core/thread-owned/index.js';
 import {
   THREAD_A,
-  headCommitted,
   inputAccepted,
   oracleProjection,
+  successionRequested,
   threadCreated,
 } from './helpers.js';
 
@@ -263,13 +263,14 @@ async function seedThread(rootDir: string) {
 }
 
 function headRequest(sessionId: string, suffix = 'one'): ThreadEventCommitRequest {
-  return headCommitted({
+  return successionRequested({
     threadId: THREAD_A,
     expectedPosition: 3,
     idempotencyKey: `k-head-${suffix}`,
     eventId: `e-head-${suffix}`,
     cause: 'succession',
-    sessionId,
+    successionId: `succ-${suffix}`,
+    candidateSessionId: sessionId,
   });
 }
 
@@ -322,8 +323,8 @@ describe('thread-owned event store process barriers (WO-02)', () => {
     expect(prefix).toHaveLength(3);
     expect(prefix[2]).toMatchObject({
       position: 3,
-      kind: 'session.head.committed',
-      payload: { sessionId: 's1' },
+      kind: 'succession.requested',
+      payload: { successionId: 'succ-one', candidateSessionId: 's1' },
     });
     expect(await listEventFiles(root)).toEqual(['1.json', '2.json', '3.json']);
 
@@ -333,7 +334,13 @@ describe('thread-owned event store process barriers (WO-02)', () => {
     expect(recovered.snapshotThrough).toBe(2);
     expect(recovered.projection).toEqual(oracleProjection(prefix));
     expect(recovered.projection).toEqual(rebuildFrameworkControlProjection(prefix));
-    expect(recovered.projection.headSessionId).toBe('s1');
+    expect(recovered.projection.headSessionId).toBe('s0');
+    expect(recovered.projection.headFrozen).toBe(true);
+    expect(recovered.projection.succession).toEqual({
+      successionId: 'succ-one',
+      candidateSessionId: 's1',
+      phase: 'preparing',
+    });
 
     // 使用滞后快照重放同一命令：duplicate，不追加第二份事实。
     const replay = duplicate(await reopened.commit(request));
@@ -436,7 +443,7 @@ describe('thread-owned event store process barriers (WO-02)', () => {
     expect(winnerFact).not.toBeNull();
     expect(prefix[2]).toEqual(winnerFact);
     expect(await listEventFiles(root)).toEqual(['1.json', '2.json', '3.json']);
-    expect((await reopened.readProjection(THREAD_A)).headSessionId).toMatch(
+    expect((await reopened.readProjection(THREAD_A)).succession?.candidateSessionId).toMatch(
       /^session-(one|two|three)$/,
     );
     expect(await reopened.readProjection(THREAD_A)).toEqual(oracleProjection(prefix));

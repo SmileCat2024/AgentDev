@@ -1,9 +1,9 @@
 /**
- * Thread-Owned Persistence 0.3.0 Core 最小事实契约（WO-01）。
+ * Thread-Owned Persistence 0.3.0 Core 最小事实契约（WO-01 / WO-03）。
  *
  * 本模块只定义独立于旧 AgentSession / WorkThread 的最小对象模型、
- * 已提交事件包络与 Framework Control Projection 读取面。它不实现持久化
- * 存储（WO-02），也不改写旧运行路径。
+ * 已提交事件包络、Session succession 事件与 Framework Control Projection
+ * 读取面。持久化存储由 WO-02 承接，不改写旧运行路径。
  */
 
 export type ThreadId = string;
@@ -51,25 +51,55 @@ export interface ThreadCreatedPayload {
   readonly generation: number;
 }
 
-export interface SessionHeadCommittedPayload {
-  readonly sessionId: SessionId;
-}
-
 export interface InputAcceptedPayload {
   readonly inputId: string;
 }
 
+/** 消费必须声明执行消费的 Session；提交时校验它等于当前权威 head 且阶段未冻结。 */
 export interface InputConsumedPayload {
   readonly inputId: string;
+  readonly sessionId: SessionId;
 }
 
 export type ThreadArchivedPayload = Record<string, never>;
 
+export interface SuccessionRequestedPayload {
+  /** Thread 内一次尝试唯一；结束后不可用新键重用。 */
+  readonly successionId: string;
+  readonly candidateSessionId: SessionId;
+}
+
+export interface SessionSuccessorPreparedPayload {
+  readonly successionId: string;
+  readonly candidateSessionId: SessionId;
+}
+
+export interface SessionSuccessorReadyPayload {
+  readonly successionId: string;
+  readonly candidateSessionId: SessionId;
+}
+
+export interface ThreadHeadAdvancedPayload {
+  readonly successionId: string;
+  readonly fromSessionId: SessionId;
+  readonly toSessionId: SessionId;
+}
+
+export interface SuccessionFailedPayload {
+  readonly successionId: string;
+  readonly candidateSessionId: SessionId;
+  readonly reason: string;
+}
+
 export interface ThreadEventPayloads {
   readonly 'thread.created': ThreadCreatedPayload;
-  readonly 'session.head.committed': SessionHeadCommittedPayload;
   readonly 'input.accepted': InputAcceptedPayload;
   readonly 'input.consumed': InputConsumedPayload;
+  readonly 'succession.requested': SuccessionRequestedPayload;
+  readonly 'session.successor.prepared': SessionSuccessorPreparedPayload;
+  readonly 'session.successor.ready': SessionSuccessorReadyPayload;
+  readonly 'thread.head.advanced': ThreadHeadAdvancedPayload;
+  readonly 'succession.failed': SuccessionFailedPayload;
   readonly 'thread.archived': ThreadArchivedPayload;
 }
 
@@ -118,17 +148,32 @@ export type ThreadEventCommitRequest = {
  *
  * 该对象是只读派生值，不是第二份事实；写入只能通过已提交事件前缀。
  */
+export type SuccessionPhase = 'preparing' | 'prepared' | 'ready';
+
+/** 进行中的接续候选（未提交，不构成权威 head）。 */
+export interface SuccessionProjection {
+  readonly successionId: string;
+  readonly candidateSessionId: SessionId;
+  readonly phase: SuccessionPhase;
+}
+
 export interface FrameworkControlProjection {
   readonly threadId: ThreadId;
   /** 已折叠的最后一个已提交位置；等于已提交事实数量。 */
   readonly through: number;
-  /** 当前权威 head Session；归档后保留为历史值。 */
+  /** 当前权威 head Session；接续进行中保持旧 head，归档后保留为历史值。 */
   readonly headSessionId: SessionId;
-  /** 当前有效执行权持有者；归档后为 null。 */
+  /** 当前有效执行权持有者；接续冻结或归档后为 null。 */
   readonly authority: Authority | null;
   /** 尚未消费的已接纳输入 ID，按接纳顺序排列。 */
   readonly pendingInputIds: readonly string[];
   readonly archived: boolean;
+  /** 接续进行中冻结旧 head 的新决策（包括消费输入）；提交或失败后解除。 */
+  readonly headFrozen: boolean;
+  /** 当前进行中的接续候选；无或已收口时为 null。 */
+  readonly succession: SuccessionProjection | null;
+  /** 已退位的旧 head Session，按退位顺序排列；不得再被复活为 head 或候选。 */
+  readonly historicalSessionIds: readonly SessionId[];
 }
 
 export type ThreadEventRejectionReason =
@@ -140,7 +185,15 @@ export type ThreadEventRejectionReason =
   | 'thread_archived'
   | 'invalid_event'
   | 'input_conflict'
-  | 'input_not_pending';
+  | 'input_not_pending'
+  | 'succession_active'
+  | 'succession_not_active'
+  | 'succession_mismatch'
+  | 'succession_phase_conflict'
+  | 'succession_not_ready'
+  | 'succession_id_conflict'
+  | 'session_not_authority'
+  | 'session_history_conflict';
 
 export interface ThreadEventRejection {
   readonly status: 'rejected';

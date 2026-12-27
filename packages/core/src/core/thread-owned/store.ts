@@ -1,5 +1,5 @@
 /**
- * Thread-Owned Persistence 0.3.0 可重启事实存储（WO-02）。
+ * Thread-Owned Persistence 0.3.0 可重启事实存储（WO-02 / WO-03）。
  *
  * 存储形态：per-thread 目录下按 position 命名的不可变事实文件
  * （`events/<position>.json`）。一次提交先把规范化事实写入临时文件并 fflush，
@@ -26,10 +26,16 @@ import {
   scanCommittedPrefix,
 } from './contract.js';
 import type { ThreadEventFoldState } from './contract.js';
+import { planSuccessionSettlementAfterReopen } from './succession.js';
+import type {
+  SuccessionReopenSettlement,
+  SuccessionReopenSettlementOptions,
+} from './succession.js';
 import type {
   EventEnvelope,
   FrameworkControlProjection,
   SessionId,
+  SuccessionPhase,
   ThreadEventCommitRequest,
   ThreadEventCommitResult,
   ThreadEventKind,
@@ -98,7 +104,7 @@ export interface ThreadProjectionRecovery {
   readonly snapshotThrough: number | null;
 }
 
-const SNAPSHOT_FORMAT_VERSION = 1;
+const SNAPSHOT_FORMAT_VERSION = 3;
 const EVENT_FILE_PATTERN = /^([1-9][0-9]*)\.json$/;
 const DIGEST_PATTERN = /^sha256:[0-9a-f]{64}$/;
 const FACT_KEYS = [
@@ -112,9 +118,13 @@ const FACT_KEYS = [
 ] as const;
 const PAYLOAD_KEYS: Record<ThreadEventKind, readonly string[]> = {
   'thread.created': ['initialSessionId', 'generation'],
-  'session.head.committed': ['sessionId'],
   'input.accepted': ['inputId'],
-  'input.consumed': ['inputId'],
+  'input.consumed': ['inputId', 'sessionId'],
+  'succession.requested': ['successionId', 'candidateSessionId'],
+  'session.successor.prepared': ['successionId', 'candidateSessionId'],
+  'session.successor.ready': ['successionId', 'candidateSessionId'],
+  'thread.head.advanced': ['successionId', 'fromSessionId', 'toSessionId'],
+  'succession.failed': ['successionId', 'candidateSessionId', 'reason'],
   'thread.archived': [],
 };
 const SNAPSHOT_KEYS = ['formatVersion', 'threadId', 'through', 'prefixDigest', 'state', 'digest'] as const;
@@ -122,16 +132,30 @@ const SNAPSHOT_STATE_KEYS = [
   'headSessionId',
   'generation',
   'archived',
+  'succession',
+  'usedSuccessionIds',
+  'historicalSessionIds',
   'pendingInputIds',
   'acceptedInputIds',
   'eventIds',
   'idempotencyKeys',
 ] as const;
+const SNAPSHOT_SUCCESSION_KEYS = ['successionId', 'candidateSessionId', 'phase'] as const;
+const SUCCESSION_PHASES: readonly SuccessionPhase[] = ['preparing', 'prepared', 'ready'];
+
+interface SnapshotSuccessionFields {
+  readonly successionId: string;
+  readonly candidateSessionId: SessionId;
+  readonly phase: SuccessionPhase;
+}
 
 interface SnapshotStateFields {
   readonly headSessionId: SessionId;
   readonly generation: number;
   readonly archived: boolean;
+  readonly succession: SnapshotSuccessionFields | null;
+  readonly usedSuccessionIds: readonly string[];
+  readonly historicalSessionIds: readonly string[];
   readonly pendingInputIds: readonly string[];
   readonly acceptedInputIds: readonly string[];
   readonly eventIds: readonly string[];
@@ -139,7 +163,7 @@ interface SnapshotStateFields {
 }
 
 interface SnapshotFields {
-  readonly formatVersion: 1;
+  readonly formatVersion: 3;
   readonly threadId: ThreadId;
   readonly through: number;
   readonly prefixDigest: string;
@@ -262,6 +286,15 @@ function snapshotDigestOf(fields: SnapshotFields): string {
       fields.state.headSessionId,
       fields.state.generation,
       fields.state.archived,
+      fields.state.succession === null
+        ? null
+        : [
+            fields.state.succession.successionId,
+            fields.state.succession.candidateSessionId,
+            fields.state.succession.phase,
+          ],
+      fields.state.usedSuccessionIds,
+      fields.state.historicalSessionIds,
       fields.state.pendingInputIds,
       fields.state.acceptedInputIds,
       fields.state.eventIds,
@@ -304,12 +337,42 @@ function validateSnapshot(raw: unknown, threadId: ThreadId): SnapshotFile | stri
   if (!isPositiveSafeInteger(stateRaw.generation)) return 'snapshot generation is invalid';
   if (typeof stateRaw.archived !== 'boolean') return 'snapshot archived flag is invalid';
 
+  let succession: SnapshotSuccessionFields | null = null;
+  if (stateRaw.succession !== null) {
+    if (!isRecord(stateRaw.succession) || !hasExactKeys(stateRaw.succession, SNAPSHOT_SUCCESSION_KEYS)) {
+      return 'snapshot succession has unexpected or missing fields';
+    }
+    const candidate = stateRaw.succession;
+    if (!isNonEmptyString(candidate.successionId)) return 'snapshot successionId is invalid';
+    if (!isNonEmptyString(candidate.candidateSessionId)) {
+      return 'snapshot candidateSessionId is invalid';
+    }
+    if (
+      typeof candidate.phase !== 'string'
+      || !SUCCESSION_PHASES.includes(candidate.phase as SuccessionPhase)
+    ) {
+      return 'snapshot succession phase is invalid';
+    }
+    succession = {
+      successionId: candidate.successionId,
+      candidateSessionId: candidate.candidateSessionId,
+      phase: candidate.phase as SuccessionPhase,
+    };
+  }
+  if (succession !== null && stateRaw.archived) {
+    return 'snapshot archived thread cannot have a pending succession';
+  }
+
+  const usedSuccessionIds = readStringArray(stateRaw.usedSuccessionIds);
+  const historicalSessionIds = readStringArray(stateRaw.historicalSessionIds);
   const pendingInputIds = readStringArray(stateRaw.pendingInputIds);
   const acceptedInputIds = readStringArray(stateRaw.acceptedInputIds);
   const eventIds = readStringArray(stateRaw.eventIds);
   const idempotencyKeys = readStringArray(stateRaw.idempotencyKeys);
   if (
-    pendingInputIds === null
+    usedSuccessionIds === null
+    || historicalSessionIds === null
+    || pendingInputIds === null
     || acceptedInputIds === null
     || eventIds === null
     || idempotencyKeys === null
@@ -317,12 +380,28 @@ function validateSnapshot(raw: unknown, threadId: ThreadId): SnapshotFile | stri
     return 'snapshot state sets must be arrays of non-empty strings';
   }
   if (
-    !isUnique(pendingInputIds)
+    !isUnique(usedSuccessionIds)
+    || !isUnique(historicalSessionIds)
+    || !isUnique(pendingInputIds)
     || !isUnique(acceptedInputIds)
     || !isUnique(eventIds)
     || !isUnique(idempotencyKeys)
   ) {
     return 'snapshot state sets must not contain duplicates';
+  }
+  if (succession !== null && !usedSuccessionIds.includes(succession.successionId)) {
+    return 'snapshot active succession must be a used succession id';
+  }
+  if (historicalSessionIds.includes(stateRaw.headSessionId)) {
+    return 'snapshot historical sessions cannot contain the head';
+  }
+  if (succession !== null) {
+    if (succession.candidateSessionId === stateRaw.headSessionId) {
+      return 'snapshot candidate cannot be the head';
+    }
+    if (historicalSessionIds.includes(succession.candidateSessionId)) {
+      return 'snapshot candidate cannot be a historical head';
+    }
   }
   const acceptedSet = new Set(acceptedInputIds);
   if (!pendingInputIds.every((inputId) => acceptedSet.has(inputId))) {
@@ -335,6 +414,12 @@ function validateSnapshot(raw: unknown, threadId: ThreadId): SnapshotFile | stri
   if (acceptedInputIds.length > through - 1) {
     return 'snapshot accepted input count exceeds committed positions';
   }
+  if (historicalSessionIds.length > through - 1) {
+    return 'snapshot historical session count exceeds committed positions';
+  }
+  if (usedSuccessionIds.length > through - 1) {
+    return 'snapshot used succession id count exceeds committed positions';
+  }
 
   const fields: SnapshotFields = {
     formatVersion: SNAPSHOT_FORMAT_VERSION,
@@ -345,6 +430,9 @@ function validateSnapshot(raw: unknown, threadId: ThreadId): SnapshotFile | stri
       headSessionId: stateRaw.headSessionId,
       generation: stateRaw.generation,
       archived: stateRaw.archived,
+      succession,
+      usedSuccessionIds,
+      historicalSessionIds,
       pendingInputIds,
       acceptedInputIds,
       eventIds,
@@ -370,6 +458,15 @@ function buildSnapshot(
       headSessionId: state.headSessionId,
       generation: state.generation,
       archived: state.archived,
+      succession: state.succession === null
+        ? null
+        : {
+            successionId: state.succession.successionId,
+            candidateSessionId: state.succession.candidateSessionId,
+            phase: state.succession.phase,
+          },
+      usedSuccessionIds: [...state.usedSuccessionIds],
+      historicalSessionIds: [...state.historicalSessionIds],
       pendingInputIds: [...state.pendingInputIds],
       acceptedInputIds: [...state.acceptedInputIds],
       eventIds: [...state.eventIds],
@@ -401,6 +498,22 @@ function snapshotStateMatches(
   if (state.headSessionId !== snapshotState.headSessionId) return false;
   if (state.generation !== snapshotState.generation) return false;
   if (state.archived !== snapshotState.archived) return false;
+  if (state.succession === null) {
+    if (snapshotState.succession !== null) return false;
+  } else {
+    if (snapshotState.succession === null) return false;
+    if (state.succession.successionId !== snapshotState.succession.successionId) return false;
+    if (state.succession.candidateSessionId !== snapshotState.succession.candidateSessionId) {
+      return false;
+    }
+    if (state.succession.phase !== snapshotState.succession.phase) return false;
+  }
+  if (!sameStringSet(state.usedSuccessionIds, snapshotState.usedSuccessionIds)) return false;
+  const historical = [...state.historicalSessionIds];
+  if (historical.length !== snapshotState.historicalSessionIds.length) return false;
+  for (let index = 0; index < historical.length; index++) {
+    if (historical[index] !== snapshotState.historicalSessionIds[index]) return false;
+  }
   const pending = [...state.pendingInputIds];
   if (pending.length !== snapshotState.pendingInputIds.length) return false;
   for (let index = 0; index < pending.length; index++) {
@@ -662,6 +775,46 @@ export class ThreadEventStore {
   async readProjection(threadId: ThreadId): Promise<FrameworkControlProjection> {
     const recovery = await this.recoverProjection(threadId);
     return recovery.projection;
+  }
+
+  /**
+   * 重开进程后收口遗留候选：读取已提交前缀，若存在进行中的 succession，
+   * 追加匹配该候选身份的 `succession.failed`，恢复旧 head 执行权并保留 Inbox。
+   * 若期间已有新的接续尝试，固定原 attempt ID 后只会拒绝，不影响后次尝试。
+   */
+  async settleSuccessionAfterReopen(
+    threadId: ThreadId,
+    options: SuccessionReopenSettlementOptions,
+  ): Promise<SuccessionReopenSettlement> {
+    assertThreadId(threadId);
+    let pinnedSuccessionId = options.successionId;
+    let lastRejection: SuccessionReopenSettlement = {
+      status: 'rejected',
+      reason: 'out_of_order',
+      message: `thread "${threadId}" kept changing during reopen settlement`,
+    };
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const prefix = await this.readCommittedPrefix(threadId);
+      const plan = planSuccessionSettlementAfterReopen(prefix, {
+        ...options,
+        successionId: pinnedSuccessionId,
+      });
+      if (plan.status === 'no_pending_succession' || plan.status === 'rejected') {
+        return plan;
+      }
+      if (pinnedSuccessionId === undefined) {
+        pinnedSuccessionId = (
+          plan.request.payload as { readonly successionId: string }
+        ).successionId;
+      }
+      const result = await this.commit(plan.request);
+      if (result.status === 'rejected' && result.reason === 'out_of_order') {
+        lastRejection = result;
+        continue;
+      }
+      return result;
+    }
+    return lastRejection;
   }
 
   async recoverProjection(threadId: ThreadId): Promise<ThreadProjectionRecovery> {

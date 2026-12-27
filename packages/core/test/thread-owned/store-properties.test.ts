@@ -95,7 +95,9 @@ async function freshRoot(): Promise<string> {
 
 async function listEventFiles(layout: ThreadEventStoreLayout): Promise<string[]> {
   try {
-    return (await readdir(layout.eventsDir)).sort();
+    return (await readdir(layout.eventsDir)).sort(
+      (left, right) => Number.parseInt(left, 10) - Number.parseInt(right, 10),
+    );
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
     throw error;
@@ -123,7 +125,7 @@ async function applySnapshotMutation(
       await writeFile(
         layout.snapshotFile,
         JSON.stringify({
-          formatVersion: 1,
+          formatVersion: 3,
           threadId: THREAD_A,
           through: 99,
           prefixDigest: `sha256:${'a'.repeat(64)}`,
@@ -131,6 +133,9 @@ async function applySnapshotMutation(
             headSessionId: 'forged-head',
             generation: 1,
             archived: false,
+            succession: null,
+            usedSuccessionIds: [],
+            historicalSessionIds: [],
             pendingInputIds: ['ghost'],
             acceptedInputIds: ['ghost'],
             eventIds: [],
@@ -270,7 +275,10 @@ describe('thread-owned event store properties (WO-02)', () => {
 
           if (staleApplied) {
             expect(recovered.source).toBe('snapshot-tail');
-            expect(recovered.snapshotThrough).toBe(1);
+            const expectedThrough = (
+              JSON.parse(snapshotHistory[0]) as { readonly through: number }
+            ).through;
+            expect(recovered.snapshotThrough).toBe(expectedThrough);
           } else if (
             !plan.crashAfterPublish
             && plan.snapshotMutation === 'none'

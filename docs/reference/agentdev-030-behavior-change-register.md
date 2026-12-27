@@ -31,7 +31,7 @@
 - **新行为**：0.3.0 以新的公共 API、对象模型、生命周期和存储契约为准，不承诺旧 API、旧 Session 文件或旧 WorkThread 记录可直接使用。
 - **原因**：旧对象关系不能继续约束 Thread-Owned Persistence 的事实所有权和生命周期语义。
 - **依据**：ADR-0002；AgentDevClaw ADR-0079 D1。
-- **验证证据**：WO-01 已落地最小新契约导出与类型检查，WO-02 追加 `ThreadEventStore` / `ThreadOwnedStoreError` 最小导出、可重启存储、快照失效回退与子进程崩溃/并发证据，见 [Thread-Owned 事件与存储契约](agentdev-030-thread-owned-event-contract.md)；完整导出面、官方包契约测试和旧内部字段依赖检查待补。
+- **验证证据**：WO-01 已落地最小新契约导出与类型检查，WO-02 追加 `ThreadEventStore` / `ThreadOwnedStoreError` 最小导出、可重启存储、快照失效回退与子进程崩溃/并发证据，WO-03 追加接续协议事件/投影/重开收口导出与最小类型面，见 [Thread-Owned 事件与存储契约](agentdev-030-thread-owned-event-contract.md)；完整导出面、官方包契约测试和旧内部字段依赖检查待补。
 - **状态**：accepted
 
 ### BC-002：持续工作的持久化根从 Session 提升为 Thread
@@ -42,7 +42,7 @@
 - **新行为**：Thread 拥有持续工作的身份、head、输入关系、Runtime、Feature 状态版本和 Binding；Session 只表示决策阶段。
 - **原因**：输入、后台工作和外部关系需要跨越 Session 继续归属于同一项工作。
 - **依据**：ADR-0002 不变量 1、2、3。
-- **验证证据**：待补充多 Session、分支和 Runtime 恢复长链路。
+- **验证证据**：WO-03 已提供 Thread 归属的 head、历史 head、Inbox 输入守恒、接续失败隔离与重开收口的 Core 事件契约/账本实现证据（`succession-contract`、`succession-properties`、`succession-process`）；多 Session、Runtime 恢复、分支与 Binding 长链路仍待 WO-04/WO-06/WO-08，见 [Thread-Owned 事件与存储契约](agentdev-030-thread-owned-event-contract.md)。
 - **状态**：accepted
 
 ### BC-003：正常 Session 接续不创建新的 Runtime generation
@@ -52,9 +52,9 @@
 - **旧行为**：Session 建立和 Runtime 重建可能被同一条路径混合表达。
 - **新行为**：正常接续在同一 Runtime 内切换 Session；只有崩溃、迁移、执行环境切换或显式重启才产生新的 Runtime generation。
 - **原因**：阶段切换和运行载体变化是不同事实。
-- **依据**：ADR-0002 不变量 2。
-- **验证证据**：接续模型见上方索引；待补充实现性质和多次接续长链路。
-- **状态**：accepted
+- **依据**：ADR-0002 不变量 2；AgentDevClaw ADR-0079 D3、D4、D8。
+- **验证证据**：WO-03 已落地同 Runtime 接续协议（`succession.requested` / `successor prepared` / `ready` / `thread.head.advanced` / `failed`），固定回归证明连续两次接续前后 `authority.generation` 不变、旧 head 只读且只有一个 head，并保证 `successionId` 在 Thread 内一次尝试唯一（失败/提交/重开/收口后新键重用拒绝，同幂等键原请求仍 duplicate）；独立 fast-check、真实账本/快照/重放与子进程屏障崩溃证据见 [Thread-Owned 事件与存储契约](agentdev-030-thread-owned-event-contract.md)。V6 场景 1 的完整长链路（含工具、外部结果与 Binding）仍待 WO-04/WO-06/WO-08 复验，未标 `verified`。
+- **状态**：implemented
 
 ### BC-004：分支创建新的 Thread
 
@@ -118,3 +118,4 @@
 | 2026-12-27 | 建立 0.3.0 AgentDev 行为变化登记册 | ADR-0002、事实调查报告 |
 | 2026-12-27 | WO-01 最小事件契约与局部导出证据登记（未标 verified） | [Thread-Owned 事件契约](agentdev-030-thread-owned-event-contract.md) |
 | 2026-12-27 | WO-02 可重启事件存储、投影快照独立校验与故障/并发证据登记（未标 verified） | [Thread-Owned 事件与存储契约](agentdev-030-thread-owned-event-contract.md) |
+| 2026-12-27 | WO-03 Session succession 原子协议、冻结/输入守恒/重开收口与故障/并发证据登记；BC-003 标 implemented、未标 verified | [Thread-Owned 事件与存储契约](agentdev-030-thread-owned-event-contract.md) |

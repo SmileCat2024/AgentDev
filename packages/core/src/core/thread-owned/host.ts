@@ -113,7 +113,7 @@ import type {
   ThreadEventRejectionReason,
   ThreadId,
 } from './types.js';
-import { createInputReceipt } from './contract.js';
+import { createInputReceipt, rebuildFrameworkControlProjection } from './contract.js';
 
 export type {
   OfficialFeatureDeclaration,
@@ -237,6 +237,27 @@ export interface ThreadHostRunOptions {
 export type ThreadHostAcceptInputResult =
   | {
       readonly status: 'accepted' | 'duplicate';
+      readonly inputId: string;
+      readonly fact: EventEnvelope;
+      readonly projection: Awaited<ReturnType<ThreadEventStore['readProjection']>>;
+      readonly receipt: InputReceipt;
+    }
+  | {
+      readonly status: 'rejected';
+      readonly reason: ThreadEventRejectionReason;
+      readonly message: string;
+    };
+
+export interface ThreadHostPendingInputAdoption {
+  readonly inputId: string;
+  readonly text: string;
+  readonly metadata?: Record<string, unknown>;
+  readonly turnKind?: TurnKind;
+}
+
+export type ThreadHostAdoptPendingInputResult =
+  | {
+      readonly status: 'adopted';
       readonly inputId: string;
       readonly fact: EventEnvelope;
       readonly projection: Awaited<ReturnType<ThreadEventStore['readProjection']>>;
@@ -699,6 +720,78 @@ export class ThreadHost {
       fact: result.fact,
       projection: result.projection,
       receipt: createInputReceipt(result.fact),
+    };
+  }
+
+  /**
+   * 为账本中已接纳但正文在宿主内存的待处理输入补齐正文。
+   *
+   * 输入正文不进入事件账本（只保存 inputId 与消费边界），因此跨 Session
+   * 接续或 Runtime 恢复重新装配 Host 后，新宿主必须显式从既有 `input.accepted`
+   * 事实回指回执并补齐内容，才能由新 head 按顺序消费；不会追加第二份接纳事实。
+   */
+  async adoptPendingInput(
+    input: ThreadHostPendingInputAdoption,
+  ): Promise<ThreadHostAdoptPendingInputResult> {
+    this.ensureNotDisposed();
+    if (!isRecord(input) || typeof input.inputId !== 'string' || input.inputId.trim().length === 0) {
+      throw new ThreadHostError('invalid_options', 'adoptPendingInput requires a non-empty inputId');
+    }
+    if (typeof input.text !== 'string') {
+      throw new ThreadHostError('invalid_options', 'adoptPendingInput requires string text');
+    }
+    const prefix = await this.store.readCommittedPrefix(this.threadId);
+    if (prefix.length === 0) {
+      return {
+        status: 'rejected',
+        reason: 'missing_thread',
+        message: `thread "${this.threadId}" has no committed thread.created fact`,
+      };
+    }
+    const projection = rebuildFrameworkControlProjection(prefix);
+    if (!projection.pendingInputIds.includes(input.inputId)) {
+      return {
+        status: 'rejected',
+        reason: 'input_not_pending',
+        message: `input "${input.inputId}" is not pending in thread "${this.threadId}"`,
+      };
+    }
+    const fact = prefix.find(
+      (candidate) =>
+        candidate.kind === 'input.accepted'
+        && (candidate.payload as { readonly inputId?: string }).inputId === input.inputId,
+    );
+    if (!fact) {
+      return {
+        status: 'rejected',
+        reason: 'input_not_pending',
+        message: `input "${input.inputId}" has no committed acceptance fact`,
+      };
+    }
+    const receipt = createInputReceipt(fact);
+    const existing = this.pendingInputs.get(input.inputId);
+    if (existing && existing.text !== input.text) {
+      return {
+        status: 'rejected',
+        reason: 'input_conflict',
+        message: `input "${input.inputId}" already has different content in this host`,
+      };
+    }
+    if (!existing) {
+      this.pendingInputs.set(input.inputId, {
+        inputId: input.inputId,
+        text: input.text,
+        ...(input.metadata ? { metadata: { ...input.metadata } } : {}),
+        ...(input.turnKind ? { turnKind: input.turnKind } : {}),
+        acceptedAt: this.now(),
+      });
+    }
+    return {
+      status: 'adopted',
+      inputId: input.inputId,
+      fact,
+      projection,
+      receipt,
     };
   }
 
@@ -1660,17 +1753,6 @@ export class ThreadHost {
     });
     deliveredResult = transformed;
 
-    if (
-      deliveredResult.effectiveCall &&
-      tool.rewritable === true &&
-      deliveredResult.effectiveCall.id === toolCall.id &&
-      this.tools.has(deliveredResult.effectiveCall.name)
-    ) {
-      this.context.rewriteToolCall(deliveredResult.effectiveCall);
-    }
-
-    this.deliverToolMessage(toolCall, deliveredResult, callIndex, toolSource);
-
     const delivery = await this.runtime.deliverToolResult(
       ledgerCallId,
       this.nextMeta('tool.deliver'),
@@ -1683,6 +1765,19 @@ export class ThreadHost {
       );
     }
     facts.push(delivery.fact);
+
+    // 只有 `tool.result.delivered` 已提交后，模型上下文才出现对应工具消息；
+    // 结果已存但未交付（或交付被拒）时不得让后续模型请求误以为已收到。
+    if (
+      deliveredResult.effectiveCall &&
+      tool.rewritable === true &&
+      deliveredResult.effectiveCall.id === toolCall.id &&
+      this.tools.has(deliveredResult.effectiveCall.name)
+    ) {
+      this.context.rewriteToolCall(deliveredResult.effectiveCall);
+    }
+
+    this.deliverToolMessage(toolCall, deliveredResult, callIndex, toolSource);
 
     await this.dispatchToolFinishedObserve({
       toolCall,

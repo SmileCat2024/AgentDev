@@ -44,6 +44,8 @@ export {
 } from './host.js';
 export type {
   ThreadHostAcceptInputResult,
+  ThreadHostAdoptPendingInputResult,
+  ThreadHostPendingInputAdoption,
   ThreadHostCallOutcome,
   ThreadHostDeclaration,
   ThreadHostFeatureStateCaptureResult,

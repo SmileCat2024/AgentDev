@@ -29,11 +29,24 @@ if (!/^[1-9][0-9]*$/.test(rawWorkers)) {
 }
 const maxWorkers = Number(rawWorkers);
 const extraArgs = process.argv.slice(2);
-const targets = extraArgs.length > 0 ? extraArgs : ['test/thread-owned'];
-const args = ['run', ...targets, `--maxWorkers=${maxWorkers}`];
+let reportPath = null;
+const targets = [];
+for (const arg of extraArgs) {
+  if (arg.startsWith('--report=')) {
+    reportPath = arg.slice('--report='.length);
+  } else {
+    targets.push(arg);
+  }
+}
+const finalTargets = targets.length > 0 ? targets : ['test/thread-owned'];
+const args = ['run', ...finalTargets, `--maxWorkers=${maxWorkers}`];
+if (reportPath) {
+  args.push('--reporter=json', `--outputFile=${resolve(repoRoot, reportPath)}`);
+}
 
 console.log(
-  `[thread-owned] controlled concurrency: maxWorkers=${maxWorkers}; testTimeout/coverage unchanged; targets=${targets.join(' ')}`,
+  `[thread-owned] controlled concurrency: maxWorkers=${maxWorkers}; testTimeout/coverage unchanged; targets=${finalTargets.join(' ')}` +
+    (reportPath ? `; report=${reportPath}` : ''),
 );
 
 const child = spawn(process.execPath, [vitestCli, ...args], {

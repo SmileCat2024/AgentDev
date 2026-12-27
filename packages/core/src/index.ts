@@ -450,6 +450,8 @@ export type {
   OfficialFeatureDeclaration,
   OfficialHookDeclaration,
   ThreadHostAcceptInputResult,
+  ThreadHostAdoptPendingInputResult,
+  ThreadHostPendingInputAdoption,
   ThreadHostCallOutcome,
   ThreadHostDeclaration,
   ThreadHostErrorCode,

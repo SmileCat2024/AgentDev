@@ -71,11 +71,20 @@ function buildRequest(
 }
 
 export function threadCreated(
-  options: RequestOptions & { initialSessionId?: string; generation?: number } = {},
+  options: RequestOptions & {
+    initialSessionId?: string;
+    generation?: number;
+    branchOf?: {
+      sourceThreadId: string;
+      sourceThrough: number;
+      sourcePrefixDigest: string;
+    };
+  } = {},
 ): ThreadEventCommitRequest {
   const payload: ThreadCreatedPayload = {
     initialSessionId: options.initialSessionId ?? 'session-0',
     generation: options.generation ?? 1,
+    ...(options.branchOf === undefined ? {} : { branchOf: options.branchOf }),
   };
   return buildRequest(options, 'thread.created', payload as unknown as Record<string, unknown>);
 }
@@ -416,6 +425,101 @@ export function toolOutcomeReconciled(
     'tool.outcome.reconciled',
     payload as unknown as Record<string, unknown>,
   );
+}
+
+export function postHocBranchLineageRequest(
+  options: RequestOptions & {
+    sourceThreadId: string;
+    sourceThrough: number;
+    sourcePrefixDigest: string;
+  },
+): ThreadEventCommitRequest {
+  return {
+    ...buildRequest(options, 'thread.archived', {}),
+    kind: 'thread.branched',
+    payload: {
+      sourceThreadId: options.sourceThreadId,
+      sourceThrough: options.sourceThrough,
+      sourcePrefixDigest: options.sourcePrefixDigest,
+    },
+  } as unknown as ThreadEventCommitRequest;
+}
+
+export function bindingCreated(
+  options: RequestOptions & {
+    bindingId?: string;
+    capability?: string;
+    externalId?: string;
+    recipient?: string;
+    sessionId: string;
+    generation: number;
+  },
+): ThreadEventCommitRequest {
+  return buildRequest(options, 'binding.created', {
+    bindingId: options.bindingId ?? 'binding-a',
+    capability: options.capability ?? 'external-job',
+    externalId: options.externalId ?? 'external-1',
+    recipient: options.recipient ?? 'recipient-a',
+    sessionId: options.sessionId,
+    generation: options.generation,
+  });
+}
+
+export function bindingResultReceived(
+  options: RequestOptions & {
+    bindingId?: string;
+    recipient?: string;
+    resultDigest?: string;
+    generation: number;
+  },
+): ThreadEventCommitRequest {
+  return buildRequest(options, 'binding.result.received', {
+    bindingId: options.bindingId ?? 'binding-a',
+    recipient: options.recipient ?? 'recipient-a',
+    resultDigest: options.resultDigest ?? 'digest-a',
+    generation: options.generation,
+  });
+}
+
+export function bindingResultDelivered(
+  options: RequestOptions & {
+    bindingId?: string;
+    recipient?: string;
+    resultDigest?: string;
+    sessionId: string;
+    generation: number;
+  },
+): ThreadEventCommitRequest {
+  return buildRequest(options, 'binding.result.delivered', {
+    bindingId: options.bindingId ?? 'binding-a',
+    recipient: options.recipient ?? 'recipient-a',
+    resultDigest: options.resultDigest ?? 'digest-a',
+    sessionId: options.sessionId,
+    generation: options.generation,
+  });
+}
+
+export function bindingReconciled(
+  options: RequestOptions & {
+    bindingId?: string;
+    outcome: 'received' | 'absent';
+    resultDigest?: string | null;
+    reconcileRef?: string;
+    sessionId: string;
+    generation: number;
+  },
+): ThreadEventCommitRequest {
+  return buildRequest(options, 'binding.reconciled', {
+    bindingId: options.bindingId ?? 'binding-a',
+    outcome: options.outcome,
+    resultDigest:
+      options.outcome === 'received'
+        ? (options.resultDigest ?? 'digest-reconciled')
+        : null,
+    reconcileRef: options.reconcileRef ?? 'reconcile-1',
+    sessionId: options.sessionId,
+    generation: options.generation,
+  });
 }
 
 /**

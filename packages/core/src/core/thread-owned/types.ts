@@ -47,9 +47,18 @@ export interface InputReceipt {
   readonly eventId: string;
 }
 
+/** 分支首事实中的不可变祖先引用；与初始 head/generation 同一事实原子发布。 */
+export interface ThreadBranchOrigin {
+  readonly sourceThreadId: ThreadId;
+  readonly sourceThrough: number;
+  readonly sourcePrefixDigest: string;
+}
+
 export interface ThreadCreatedPayload {
   readonly initialSessionId: SessionId;
   readonly generation: number;
+  /** 仅分支创建事实携带；普通 Thread 不带该字段，之后不得追加谱系。 */
+  readonly branchOf?: ThreadBranchOrigin;
 }
 
 export interface InputAcceptedPayload {
@@ -140,6 +149,48 @@ export interface ToolOutcomeReconciledPayload {
   readonly outcome: ToolReconcileOutcome;
   /** outcome 为 executed 时必须是实际结果摘要；absent 时为 null。 */
   readonly resultDigest: string | null;
+}
+
+/** Binding 外部工作状态：unknown 由运行时换代后缺结果证据派生，必须显式核对。 */
+export type BindingStatus = 'created' | 'unknown' | 'received' | 'delivered' | 'absent';
+
+export type BindingReconcileOutcome = 'received' | 'absent';
+
+/** Binding 建立事实：外部工作归属于当前 Thread，不随 Session 接续重复创建。 */
+export interface BindingCreatedPayload {
+  readonly bindingId: string;
+  readonly capability: string;
+  readonly externalId: string;
+  readonly recipient: string;
+  readonly sessionId: SessionId;
+  readonly generation: number;
+}
+
+/** 程序已知：外部结果已进入 Thread 事实账本，不代表模型已收到。 */
+export interface BindingResultReceivedPayload {
+  readonly bindingId: string;
+  readonly recipient: string;
+  readonly resultDigest: string;
+  readonly generation: number;
+}
+
+/** 模型已知：外部结果已交付给当前权威 head Session。 */
+export interface BindingResultDeliveredPayload {
+  readonly bindingId: string;
+  readonly recipient: string;
+  readonly resultDigest: string;
+  readonly sessionId: SessionId;
+  readonly generation: number;
+}
+
+/** 恢复/断连后的显式核对收敛事实；只能收敛读取面派生为 unknown 的 Binding。 */
+export interface BindingReconciledPayload {
+  readonly bindingId: string;
+  readonly outcome: BindingReconcileOutcome;
+  readonly resultDigest: string | null;
+  readonly reconcileRef: string;
+  readonly sessionId: SessionId;
+  readonly generation: number;
 }
 
 /** Feature 状态版本来源：捕获/恢复时的 Session 与 Runtime generation。 */
@@ -292,6 +343,10 @@ export interface ThreadEventPayloads {
   readonly 'tool.result.stored': ToolResultStoredPayload;
   readonly 'tool.result.delivered': ToolResultDeliveredPayload;
   readonly 'tool.outcome.reconciled': ToolOutcomeReconciledPayload;
+  readonly 'binding.created': BindingCreatedPayload;
+  readonly 'binding.result.received': BindingResultReceivedPayload;
+  readonly 'binding.result.delivered': BindingResultDeliveredPayload;
+  readonly 'binding.reconciled': BindingReconciledPayload;
   readonly 'feature.state.captured': FeatureStateCapturedPayload;
   readonly 'feature.state.restored': FeatureStateRestoredPayload;
   readonly 'composition.revision.staged': CompositionRevisionStagedPayload;
@@ -405,6 +460,53 @@ export interface ToolOutcomeProjection {
   readonly calls: readonly ToolCallProjection[];
 }
 
+/** Binding 读取面：区分程序已知（结果已入账）与模型已知（已交付 head）。 */
+export interface BindingProjection {
+  readonly bindingId: string;
+  readonly capability: string;
+  readonly externalId: string;
+  readonly recipient: string;
+  readonly status: BindingStatus;
+  readonly createdSessionId: SessionId;
+  readonly createdGeneration: number;
+  readonly programKnowsResult: boolean;
+  readonly modelKnowsResult: boolean;
+  readonly resultDigest: string | null;
+  readonly resultEventId: string | null;
+  readonly deliveredSessionId: SessionId | null;
+  readonly deliveredGeneration: number | null;
+  readonly deliveryEventId: string | null;
+  readonly reconcileOutcome: BindingReconcileOutcome | null;
+  readonly reconcileRef: string | null;
+  readonly reconcileEventId: string | null;
+}
+
+/** Thread 内全部 Binding 读取面；pendingReconciliationIds 由已提交前缀派生。 */
+export interface BindingsProjection {
+  readonly threadId: ThreadId;
+  readonly through: number;
+  readonly bindings: readonly BindingProjection[];
+  readonly pendingReconciliationIds: readonly string[];
+}
+
+/** 分支谱系读取面：只引用不可变祖先前缀，不共享可变 head / Inbox / 状态 / 执行权。 */
+export interface ThreadBranchProjection {
+  readonly threadId: ThreadId;
+  readonly through: number;
+  readonly isBranch: boolean;
+  readonly sourceThreadId: ThreadId | null;
+  readonly sourceThrough: number | null;
+  readonly sourcePrefixDigest: string | null;
+}
+
+/** 已提交事实的游标切片：按最后确认位置重新读取，用于断线对账。 */
+export interface ThreadFactSlice {
+  readonly threadId: ThreadId;
+  readonly cursor: number;
+  readonly through: number;
+  readonly facts: readonly EventEnvelope[];
+}
+
 /** FeatureStateVersion 读取面：值快照按读取克隆，不暴露可变引用。 */
 export interface FeatureStateVersionProjection {
   readonly featureId: string;
@@ -513,6 +615,11 @@ export type ThreadEventRejectionReason =
   | 'tool_call_conflict'
   | 'tool_call_not_found'
   | 'tool_state_conflict'
+  | 'binding_conflict'
+  | 'binding_external_conflict'
+  | 'binding_not_found'
+  | 'binding_state_conflict'
+  | 'binding_recipient_mismatch'
   | 'feature_state_not_found'
   | 'feature_state_conflict'
   | 'feature_state_scope_mismatch'

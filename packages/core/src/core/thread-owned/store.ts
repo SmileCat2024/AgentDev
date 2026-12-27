@@ -28,6 +28,8 @@ import {
   scanCommittedPrefix,
 } from './contract.js';
 import type { ThreadEventFoldState } from './contract.js';
+import { projectBindings } from './bindings.js';
+import { projectThreadBranch } from './branch.js';
 import {
   projectComposition,
   projectDecisions,
@@ -40,6 +42,7 @@ import type {
   SuccessionReopenSettlementOptions,
 } from './succession.js';
 import type {
+  BindingsProjection,
   CompositionProjection,
   DecisionProjection,
   EventEnvelope,
@@ -49,10 +52,12 @@ import type {
   RuntimeStatus,
   SessionId,
   SuccessionPhase,
+  ThreadBranchProjection,
   ThreadEventCommitRequest,
   ThreadEventCommitResult,
   ThreadEventKind,
   ThreadEventRejectionReason,
+  ThreadFactSlice,
   ThreadId,
   ToolOutcomeProjection,
 } from './types.js';
@@ -145,6 +150,17 @@ const PAYLOAD_KEYS: Record<ThreadEventKind, readonly string[]> = {
   'tool.result.stored': ['callId', 'generation', 'sessionId', 'resultDigest'],
   'tool.result.delivered': ['callId', 'generation', 'sessionId'],
   'tool.outcome.reconciled': ['callId', 'generation', 'sessionId', 'outcome', 'resultDigest'],
+  'binding.created': ['bindingId', 'capability', 'externalId', 'recipient', 'sessionId', 'generation'],
+  'binding.result.received': ['bindingId', 'recipient', 'resultDigest', 'generation'],
+  'binding.result.delivered': ['bindingId', 'recipient', 'resultDigest', 'sessionId', 'generation'],
+  'binding.reconciled': [
+    'bindingId',
+    'outcome',
+    'resultDigest',
+    'reconcileRef',
+    'sessionId',
+    'generation',
+  ],
   'feature.state.captured': [
     'featureId',
     'scope',
@@ -617,15 +633,30 @@ function snapshotStateMatches(
   );
 }
 
+const THREAD_CREATED_BRANCH_KEYS = ['initialSessionId', 'generation', 'branchOf'] as const;
+
+function storedPayloadShapeError(kind: ThreadEventKind, payload: Record<string, unknown>): string | null {
+  if (kind === 'thread.created') {
+    if (
+      hasExactKeys(payload, PAYLOAD_KEYS['thread.created'])
+      || hasExactKeys(payload, THREAD_CREATED_BRANCH_KEYS)
+    ) {
+      return null;
+    }
+    return 'stored payload for thread.created has unexpected or missing fields';
+  }
+  if (!hasExactKeys(payload, PAYLOAD_KEYS[kind])) {
+    return `stored payload for ${kind} has unexpected or missing fields`;
+  }
+  return null;
+}
+
 function storedFactShapeError(raw: unknown): string | null {
   if (!isRecord(raw)) return 'stored fact must be an object';
   if (!hasExactKeys(raw, FACT_KEYS)) return 'stored fact has unexpected or missing fields';
   if (!isRecord(raw.payload)) return 'stored fact payload must be an object';
   if (typeof raw.kind === 'string' && raw.kind in PAYLOAD_KEYS) {
-    const expected = PAYLOAD_KEYS[raw.kind as ThreadEventKind];
-    if (!hasExactKeys(raw.payload, expected)) {
-      return `stored payload for ${raw.kind} has unexpected or missing fields`;
-    }
+    return storedPayloadShapeError(raw.kind as ThreadEventKind, raw.payload);
   }
   return null;
 }
@@ -862,6 +893,33 @@ export class ThreadEventStore {
     return Object.freeze([...journal.facts]);
   }
 
+  /**
+   * 按最后确认位置读取其后的已提交事实切片（游标断线对账）。
+   * `cursor` 必须位于 0..已提交位置；返回事实的顺序与账本 position 一致。
+   */
+  async readFactsAfter(threadId: ThreadId, cursor: number): Promise<ThreadFactSlice> {
+    assertThreadId(threadId);
+    if (typeof cursor !== 'number' || !Number.isSafeInteger(cursor) || cursor < 0) {
+      throw new ThreadOwnedValidationError(
+        'invalid_event',
+        'cursor must be a non-negative safe integer',
+      );
+    }
+    const prefix = await this.readCommittedPrefix(threadId);
+    if (cursor > prefix.length) {
+      throw new ThreadOwnedValidationError(
+        'invalid_event',
+        `cursor ${cursor} exceeds committed position ${prefix.length}`,
+      );
+    }
+    return Object.freeze({
+      threadId,
+      cursor,
+      through: prefix.length,
+      facts: Object.freeze(prefix.slice(cursor).map((fact) => fact)),
+    });
+  }
+
   /** 读取控制投影：优先“有效快照 + 尾部重放”，失效则从零重建并修复缓存。 */
   async readProjection(threadId: ThreadId): Promise<FrameworkControlProjection> {
     const recovery = await this.recoverProjection(threadId);
@@ -899,6 +957,18 @@ export class ThreadEventStore {
   async readHookEffects(threadId: ThreadId): Promise<HookEffectProjection> {
     const prefix = await this.readCommittedPrefix(threadId);
     return projectHookEffects(prefix);
+  }
+
+  /** Binding 读取面：始终从已提交事实前缀重建，不读取快照缓存。 */
+  async readBindings(threadId: ThreadId): Promise<BindingsProjection> {
+    const prefix = await this.readCommittedPrefix(threadId);
+    return projectBindings(prefix);
+  }
+
+  /** 分支谱系读取面：从已提交事实前缀重建。 */
+  async readBranchLineage(threadId: ThreadId): Promise<ThreadBranchProjection> {
+    const prefix = await this.readCommittedPrefix(threadId);
+    return projectThreadBranch(prefix);
   }
 
   /**

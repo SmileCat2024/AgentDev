@@ -1,8 +1,9 @@
 /**
- * Thread-Owned Persistence 0.3.0 最小事实契约（WO-01 / WO-03 / WO-04）。
+ * Thread-Owned Persistence 0.3.0 最小事实契约（WO-01 / WO-03 / WO-04 / WO-05 / WO-06）。
  *
- * 仅暴露新内核需要的最小事件边界、Session succession 与 Runtime 恢复、
- * 工具三态接口、校验与派生投影；不接入旧运行路径。
+ * 仅暴露新内核需要的最小事件边界、Session succession、Runtime 恢复、
+ * 工具三态、Feature 状态与装配历史、Binding、分支谱系与游标对账接口、
+ * 校验与派生投影；不接入旧运行路径。
  */
 
 export {
@@ -12,8 +13,35 @@ export {
   createInputReceipt,
   projectToolOutcomes,
   rebuildFrameworkControlProjection,
+  threadPrefixDigest,
   validateCommittedPrefix,
 } from './contract.js';
+
+export { ThreadBindings, projectBindings } from './bindings.js';
+export type {
+  BindingCreateResult,
+  BindingDeliverResult,
+  BindingReceiveResult,
+  BindingReconcileResult,
+  CreateBindingInput,
+  DeliverBindingResultInput,
+  ReconcileBindingInput,
+  ReceiveBindingResultInput,
+  ThreadBindingsOptions,
+} from './bindings.js';
+
+export { branchThread, projectThreadBranch } from './branch.js';
+export type { BranchThreadOptions, BranchThreadResult } from './branch.js';
+
+export { ThreadCursorReconciler } from './cursor.js';
+export type {
+  ThreadCursorApplyResult,
+  ThreadCursorHandlerContext,
+  ThreadCursorNotification,
+  ThreadCursorNotificationHandler,
+  ThreadCursorReconcileResult,
+  ThreadCursorReconcilerOptions,
+} from './cursor.js';
 
 export {
   ThreadFeatureComposition,
@@ -91,6 +119,14 @@ export type {
 export type {
   Authority,
   AxSurfaceEntry,
+  BindingCreatedPayload,
+  BindingProjection,
+  BindingReconcileOutcome,
+  BindingReconciledPayload,
+  BindingResultDeliveredPayload,
+  BindingResultReceivedPayload,
+  BindingsProjection,
+  BindingStatus,
   CommittedPrefixValidation,
   CompositionDeclaredVersion,
   CompositionProjection,
@@ -137,6 +173,8 @@ export type {
   SuccessionRequestedPayload,
   Thread,
   ThreadArchivedPayload,
+  ThreadBranchOrigin,
+  ThreadBranchProjection,
   ThreadCreatedPayload,
   ThreadEventCommitRequest,
   ThreadEventCommitResult,
@@ -144,6 +182,7 @@ export type {
   ThreadEventPayloads,
   ThreadEventRejection,
   ThreadEventRejectionReason,
+  ThreadFactSlice,
   ThreadHeadAdvancedPayload,
   ThreadId,
   SessionId,

@@ -11,6 +11,12 @@ import { createHash } from 'crypto';
 
 import type {
   AxSurfaceEntry,
+  BindingCreatedPayload,
+  BindingReconcileOutcome,
+  BindingReconciledPayload,
+  BindingResultDeliveredPayload,
+  BindingResultReceivedPayload,
+  BindingStatus,
   CommittedPrefixValidation,
   CompositionDeclaredVersion,
   CompositionRevision,
@@ -147,6 +153,31 @@ export interface HookEffectFoldState {
   readonly eventId: string;
 }
 
+export interface ThreadBranchFoldState {
+  readonly sourceThreadId: string;
+  readonly sourceThrough: number;
+  readonly sourcePrefixDigest: string;
+}
+
+/** Binding 折叠状态；unknown 不在事实中伪造，由读取面按当前上下文派生。 */
+export interface BindingFoldState {
+  readonly bindingId: string;
+  readonly capability: string;
+  readonly externalId: string;
+  readonly recipient: string;
+  readonly createdSessionId: string;
+  readonly createdGeneration: number;
+  status: 'created' | 'received' | 'delivered' | 'absent';
+  resultDigest: string | null;
+  resultEventId: string | null;
+  deliveredSessionId: string | null;
+  deliveredGeneration: number | null;
+  deliveryEventId: string | null;
+  reconcileOutcome: BindingReconcileOutcome | null;
+  reconcileRef: string | null;
+  reconcileEventId: string | null;
+}
+
 export interface ThreadEventFoldState {
   readonly threadId: ThreadId;
   headSessionId: string;
@@ -167,6 +198,12 @@ export interface ThreadEventFoldState {
   readonly acceptedInputIds: Set<string>;
   /** 工具调用状态；按开始顺序保存，callId 在 Thread 内唯一。 */
   readonly toolCalls: Map<string, ToolCallFoldState>;
+  /** 分支不可变祖先引用；仅在 thread.branched 后存在。 */
+  branchLineage: ThreadBranchFoldState | null;
+  /** Binding 外部工作；按创建顺序保存，bindingId 在 Thread 内唯一。 */
+  readonly bindings: Map<string, BindingFoldState>;
+  /** 已使用的外部身份 (capability, externalId)；防止跨 Session 重复创建外部工作。 */
+  readonly bindingExternalKeys: Set<string>;
   /** Feature 状态版本；按提交事实顺序保存，版本按 (featureId, scope) 独立递增。 */
   readonly featureStateVersions: FeatureStateVersionFoldState[];
   /** 每个 (featureId, scope) 的最新视图（含动作 actor，用于上下文变化降级）。 */
@@ -188,6 +225,7 @@ function createEmptyFoldState(
   threadId: ThreadId,
   initialSessionId: string,
   generation: number,
+  branchLineage: ThreadBranchFoldState | null = null,
 ): ThreadEventFoldState {
   return {
     threadId,
@@ -201,6 +239,9 @@ function createEmptyFoldState(
     pendingInputIds: new Set<string>(),
     acceptedInputIds: new Set<string>(),
     toolCalls: new Map<string, ToolCallFoldState>(),
+    branchLineage,
+    bindings: new Map<string, BindingFoldState>(),
+    bindingExternalKeys: new Set<string>(),
     featureStateVersions: [],
     featureStateViews: new Map<string, FeatureStateViewFoldState>(),
     compositionRevisions: [],
@@ -217,6 +258,10 @@ function createEmptyFoldState(
 
 export function featureStateKey(featureId: string, scope: string): string {
   return JSON.stringify([featureId, scope]);
+}
+
+export function bindingExternalKey(capability: string, externalId: string): string {
+  return JSON.stringify([capability, externalId]);
 }
 
 /**
@@ -351,6 +396,27 @@ function canonicalJsonText(value: unknown): string {
   return JSON.stringify(value) ?? 'null';
 }
 
+const PREFIX_DIGEST_PATTERN = /^sha256:[0-9a-f]{64}$/;
+
+/** 已提交事实前缀的规范摘要（对象键排序），用于分支不可变祖先引用。 */
+export function threadPrefixDigest(prefix: readonly EventEnvelope[]): string {
+  const hash = createHash('sha256');
+  hash.update(
+    canonicalJsonText(
+      prefix.map((fact) => ({
+        threadId: fact.threadId,
+        position: fact.position,
+        eventId: fact.eventId,
+        idempotencyKey: fact.idempotencyKey,
+        cause: fact.cause,
+        kind: fact.kind,
+        payload: fact.payload,
+      })),
+    ),
+  );
+  return `sha256:${hash.digest('hex')}`;
+}
+
 /** 装配 revision 的四维内容摘要：声明版本、实现身份、有效行为身份、AX surface。 */
 export function compositionRevisionDigest(spec: CompositionRevisionSpec): string {
   const hash = createHash('sha256');
@@ -415,6 +481,10 @@ const EVENT_KINDS: ReadonlySet<string> = new Set<ThreadEventKind>([
   'tool.result.stored',
   'tool.result.delivered',
   'tool.outcome.reconciled',
+  'binding.created',
+  'binding.result.received',
+  'binding.result.delivered',
+  'binding.reconciled',
   'feature.state.captured',
   'feature.state.restored',
   'composition.revision.staged',
@@ -431,6 +501,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
+}
+
+function isDigestString(value: unknown): value is string {
+  return typeof value === 'string' && PREFIX_DIGEST_PATTERN.test(value);
 }
 
 function isPositiveInteger(value: unknown): value is number {
@@ -630,6 +704,42 @@ function normalizePayload(kind: unknown, payload: unknown): NormalizedPayloadRes
       }
       if (!isPositiveInteger(payload.generation)) {
         return { ok: false, message: 'thread.created.generation must be a positive safe integer' };
+      }
+      if (payload.branchOf !== undefined) {
+        if (!isRecord(payload.branchOf)) {
+          return { ok: false, message: 'thread.created.branchOf must be an object' };
+        }
+        if (!isNonEmptyString(payload.branchOf.sourceThreadId)) {
+          return {
+            ok: false,
+            message: 'thread.created.branchOf.sourceThreadId must be a non-empty string',
+          };
+        }
+        if (!isPositiveInteger(payload.branchOf.sourceThrough)) {
+          return {
+            ok: false,
+            message: 'thread.created.branchOf.sourceThrough must be a positive safe integer',
+          };
+        }
+        if (!isDigestString(payload.branchOf.sourcePrefixDigest)) {
+          return {
+            ok: false,
+            message: 'thread.created.branchOf.sourcePrefixDigest must be a sha256 digest',
+          };
+        }
+        return {
+          ok: true,
+          kind,
+          payload: {
+            initialSessionId: payload.initialSessionId,
+            generation: payload.generation,
+            branchOf: {
+              sourceThreadId: payload.branchOf.sourceThreadId,
+              sourceThrough: payload.branchOf.sourceThrough,
+              sourcePrefixDigest: payload.branchOf.sourcePrefixDigest,
+            },
+          },
+        };
       }
       return {
         ok: true,
@@ -889,6 +999,145 @@ function normalizePayload(kind: unknown, payload: unknown): NormalizedPayloadRes
           sessionId: payload.sessionId,
           outcome: 'absent',
           resultDigest: null,
+        },
+      };
+    }
+    case 'binding.created': {
+      if (!isNonEmptyString(payload.bindingId)) {
+        return { ok: false, message: 'binding.created.bindingId must be a non-empty string' };
+      }
+      if (!isNonEmptyString(payload.capability)) {
+        return { ok: false, message: 'binding.created.capability must be a non-empty string' };
+      }
+      if (!isNonEmptyString(payload.externalId)) {
+        return { ok: false, message: 'binding.created.externalId must be a non-empty string' };
+      }
+      if (!isNonEmptyString(payload.recipient)) {
+        return { ok: false, message: 'binding.created.recipient must be a non-empty string' };
+      }
+      if (!isNonEmptyString(payload.sessionId)) {
+        return { ok: false, message: 'binding.created.sessionId must be a non-empty string' };
+      }
+      if (!isPositiveInteger(payload.generation)) {
+        return { ok: false, message: 'binding.created.generation must be a positive safe integer' };
+      }
+      return {
+        ok: true,
+        kind,
+        payload: {
+          bindingId: payload.bindingId,
+          capability: payload.capability,
+          externalId: payload.externalId,
+          recipient: payload.recipient,
+          sessionId: payload.sessionId,
+          generation: payload.generation,
+        },
+      };
+    }
+    case 'binding.result.received': {
+      if (!isNonEmptyString(payload.bindingId)) {
+        return { ok: false, message: 'binding.result.received.bindingId must be a non-empty string' };
+      }
+      if (!isNonEmptyString(payload.recipient)) {
+        return { ok: false, message: 'binding.result.received.recipient must be a non-empty string' };
+      }
+      if (!isNonEmptyString(payload.resultDigest)) {
+        return { ok: false, message: 'binding.result.received.resultDigest must be a non-empty string' };
+      }
+      if (!isPositiveInteger(payload.generation)) {
+        return { ok: false, message: 'binding.result.received.generation must be a positive safe integer' };
+      }
+      return {
+        ok: true,
+        kind,
+        payload: {
+          bindingId: payload.bindingId,
+          recipient: payload.recipient,
+          resultDigest: payload.resultDigest,
+          generation: payload.generation,
+        },
+      };
+    }
+    case 'binding.result.delivered': {
+      if (!isNonEmptyString(payload.bindingId)) {
+        return { ok: false, message: 'binding.result.delivered.bindingId must be a non-empty string' };
+      }
+      if (!isNonEmptyString(payload.recipient)) {
+        return { ok: false, message: 'binding.result.delivered.recipient must be a non-empty string' };
+      }
+      if (!isNonEmptyString(payload.resultDigest)) {
+        return { ok: false, message: 'binding.result.delivered.resultDigest must be a non-empty string' };
+      }
+      if (!isNonEmptyString(payload.sessionId)) {
+        return { ok: false, message: 'binding.result.delivered.sessionId must be a non-empty string' };
+      }
+      if (!isPositiveInteger(payload.generation)) {
+        return { ok: false, message: 'binding.result.delivered.generation must be a positive safe integer' };
+      }
+      return {
+        ok: true,
+        kind,
+        payload: {
+          bindingId: payload.bindingId,
+          recipient: payload.recipient,
+          resultDigest: payload.resultDigest,
+          sessionId: payload.sessionId,
+          generation: payload.generation,
+        },
+      };
+    }
+    case 'binding.reconciled': {
+      if (!isNonEmptyString(payload.bindingId)) {
+        return { ok: false, message: 'binding.reconciled.bindingId must be a non-empty string' };
+      }
+      if (payload.outcome !== 'received' && payload.outcome !== 'absent') {
+        return { ok: false, message: 'binding.reconciled.outcome must be "received" or "absent"' };
+      }
+      if (!isNonEmptyString(payload.reconcileRef)) {
+        return { ok: false, message: 'binding.reconciled.reconcileRef must be a non-empty string' };
+      }
+      if (!isNonEmptyString(payload.sessionId)) {
+        return { ok: false, message: 'binding.reconciled.sessionId must be a non-empty string' };
+      }
+      if (!isPositiveInteger(payload.generation)) {
+        return { ok: false, message: 'binding.reconciled.generation must be a positive safe integer' };
+      }
+      if (payload.outcome === 'received') {
+        if (!isNonEmptyString(payload.resultDigest)) {
+          return {
+            ok: false,
+            message: 'binding.reconciled.resultDigest must be a non-empty string when received',
+          };
+        }
+        return {
+          ok: true,
+          kind,
+          payload: {
+            bindingId: payload.bindingId,
+            outcome: 'received',
+            resultDigest: payload.resultDigest,
+            reconcileRef: payload.reconcileRef,
+            sessionId: payload.sessionId,
+            generation: payload.generation,
+          },
+        };
+      }
+      if (payload.resultDigest !== null) {
+        return {
+          ok: false,
+          message: 'binding.reconciled.resultDigest must be null when absent',
+        };
+      }
+      return {
+        ok: true,
+        kind,
+        payload: {
+          bindingId: payload.bindingId,
+          outcome: 'absent',
+          resultDigest: null,
+          reconcileRef: payload.reconcileRef,
+          sessionId: payload.sessionId,
+          generation: payload.generation,
         },
       };
     }
@@ -1180,7 +1429,17 @@ function payloadSignature(kind: ThreadEventKind, payload: unknown): string {
   switch (kind) {
     case 'thread.created': {
       const value = normalized.payload as ThreadCreatedPayload;
-      return JSON.stringify([value.initialSessionId, value.generation]);
+      return JSON.stringify([
+        value.initialSessionId,
+        value.generation,
+        value.branchOf === undefined
+          ? null
+          : [
+              value.branchOf.sourceThreadId,
+              value.branchOf.sourceThrough,
+              value.branchOf.sourcePrefixDigest,
+            ],
+      ]);
     }
     case 'input.accepted': {
       const value = normalized.payload as InputAcceptedPayload;
@@ -1237,6 +1496,47 @@ function payloadSignature(kind: ThreadEventKind, payload: unknown): string {
         value.sessionId,
         value.outcome,
         value.resultDigest,
+      ]);
+    }
+    case 'binding.created': {
+      const value = normalized.payload as BindingCreatedPayload;
+      return JSON.stringify([
+        value.bindingId,
+        value.capability,
+        value.externalId,
+        value.recipient,
+        value.sessionId,
+        value.generation,
+      ]);
+    }
+    case 'binding.result.received': {
+      const value = normalized.payload as BindingResultReceivedPayload;
+      return JSON.stringify([
+        value.bindingId,
+        value.recipient,
+        value.resultDigest,
+        value.generation,
+      ]);
+    }
+    case 'binding.result.delivered': {
+      const value = normalized.payload as BindingResultDeliveredPayload;
+      return JSON.stringify([
+        value.bindingId,
+        value.recipient,
+        value.resultDigest,
+        value.sessionId,
+        value.generation,
+      ]);
+    }
+    case 'binding.reconciled': {
+      const value = normalized.payload as BindingReconciledPayload;
+      return JSON.stringify([
+        value.bindingId,
+        value.outcome,
+        value.resultDigest,
+        value.reconcileRef,
+        value.sessionId,
+        value.generation,
       ]);
     }
     case 'feature.state.captured': {
@@ -1424,6 +1724,23 @@ function effectiveToolCallStatus(
   return 'started';
 }
 
+/**
+ * Binding 有效状态：创建的 Binding 一旦跨越运行时停止或 generation 变化（或归档），
+ * 其结果证据不足，读取面派生为 unknown，必须由能力方核对显式收敛。
+ */
+export function resolveBindingStatus(
+  state: ThreadEventFoldState,
+  binding: BindingFoldState,
+): BindingStatus {
+  if (binding.status !== 'created') {
+    return binding.status;
+  }
+  if (state.archived || state.runtimeStatus === 'stopped' || state.generation !== binding.createdGeneration) {
+    return 'unknown';
+  }
+  return 'created';
+}
+
 /** 工具三态读取面：完全从已提交事实前缀重建，不依赖或写入快照缓存。 */
 export function projectToolOutcomes(prefix: readonly EventEnvelope[]): ToolOutcomeProjection {
   const scan = scanCommittedPrefix(prefix);
@@ -1450,6 +1767,29 @@ export function projectToolOutcomes(prefix: readonly EventEnvelope[]): ToolOutco
     runtimeStatus: scan.state.runtimeStatus,
     calls: Object.freeze(calls),
   });
+}
+
+/** 仅校验运行中与当前 generation（允许接续冻结期接收外部结果）。 */
+function checkRuntimeGeneration(
+  state: ThreadEventFoldState,
+  generation: number,
+  where: string,
+): ApplyStateResult {
+  if (state.runtimeStatus !== 'running') {
+    return {
+      ok: false,
+      reason: 'runtime_not_running',
+      message: `${where} requires a running runtime (runtime is stopped)`,
+    };
+  }
+  if (generation !== state.generation) {
+    return {
+      ok: false,
+      reason: 'stale_generation',
+      message: `${where} generation ${generation} is not the current runtime generation ${state.generation}`,
+    };
+  }
+  return { ok: true };
 }
 
 /** 工具/运行时绑定事件的统一执行权校验：运行中、当前 generation、未冻结、当前 head。 */
@@ -2315,6 +2655,156 @@ function applyPayloadToState(
       }
       return { ok: true };
     }
+    case 'binding.created': {
+      const value = payload as BindingCreatedPayload;
+      const authority = checkRuntimeBoundAuthority(
+        state,
+        value.generation,
+        value.sessionId,
+        where,
+      );
+      if (!authority.ok) return authority;
+      if (state.bindings.has(value.bindingId)) {
+        return {
+          ok: false,
+          reason: 'binding_conflict',
+          message: `${where} reuses bindingId \"${value.bindingId}\"`,
+        };
+      }
+      const externalKey = bindingExternalKey(value.capability, value.externalId);
+      if (state.bindingExternalKeys.has(externalKey)) {
+        return {
+          ok: false,
+          reason: 'binding_external_conflict',
+          message: `${where} reuses external work \"${value.capability}:${value.externalId}\"`,
+        };
+      }
+      state.bindingExternalKeys.add(externalKey);
+      state.bindings.set(value.bindingId, {
+        bindingId: value.bindingId,
+        capability: value.capability,
+        externalId: value.externalId,
+        recipient: value.recipient,
+        createdSessionId: value.sessionId,
+        createdGeneration: value.generation,
+        status: 'created',
+        resultDigest: null,
+        resultEventId: null,
+        deliveredSessionId: null,
+        deliveredGeneration: null,
+        deliveryEventId: null,
+        reconcileOutcome: null,
+        reconcileRef: null,
+        reconcileEventId: null,
+      });
+      return { ok: true };
+    }
+    case 'binding.result.received': {
+      const value = payload as BindingResultReceivedPayload;
+      const generationCheck = checkRuntimeGeneration(state, value.generation, where);
+      if (!generationCheck.ok) return generationCheck;
+      const binding = state.bindings.get(value.bindingId);
+      if (!binding) {
+        return {
+          ok: false,
+          reason: 'binding_not_found',
+          message: `${where} receives a result for unknown binding \"${value.bindingId}\"`,
+        };
+      }
+      if (binding.recipient !== value.recipient) {
+        return {
+          ok: false,
+          reason: 'binding_recipient_mismatch',
+          message: `${where} recipient \"${value.recipient}\" does not match binding \"${value.bindingId}\"`,
+        };
+      }
+      if (resolveBindingStatus(state, binding) !== 'created') {
+        return {
+          ok: false,
+          reason: 'binding_state_conflict',
+          message: `${where} cannot receive a result while binding \"${value.bindingId}\" is not awaiting its first result`,
+        };
+      }
+      binding.status = 'received';
+      binding.resultDigest = value.resultDigest;
+      binding.resultEventId = eventId;
+      return { ok: true };
+    }
+    case 'binding.result.delivered': {
+      const value = payload as BindingResultDeliveredPayload;
+      const authority = checkRuntimeBoundAuthority(
+        state,
+        value.generation,
+        value.sessionId,
+        where,
+      );
+      if (!authority.ok) return authority;
+      const binding = state.bindings.get(value.bindingId);
+      if (!binding) {
+        return {
+          ok: false,
+          reason: 'binding_not_found',
+          message: `${where} delivers a result for unknown binding \"${value.bindingId}\"`,
+        };
+      }
+      if (binding.recipient !== value.recipient) {
+        return {
+          ok: false,
+          reason: 'binding_recipient_mismatch',
+          message: `${where} recipient \"${value.recipient}\" does not match binding \"${value.bindingId}\"`,
+        };
+      }
+      if (binding.status !== 'received' || binding.resultDigest !== value.resultDigest) {
+        return {
+          ok: false,
+          reason: 'binding_state_conflict',
+          message: `${where} cannot deliver binding \"${value.bindingId}\" without matching received result`,
+        };
+      }
+      binding.status = 'delivered';
+      binding.deliveredSessionId = value.sessionId;
+      binding.deliveredGeneration = value.generation;
+      binding.deliveryEventId = eventId;
+      return { ok: true };
+    }
+    case 'binding.reconciled': {
+      const value = payload as BindingReconciledPayload;
+      const authority = checkRuntimeBoundAuthority(
+        state,
+        value.generation,
+        value.sessionId,
+        where,
+      );
+      if (!authority.ok) return authority;
+      const binding = state.bindings.get(value.bindingId);
+      if (!binding) {
+        return {
+          ok: false,
+          reason: 'binding_not_found',
+          message: `${where} reconciles unknown binding \"${value.bindingId}\"`,
+        };
+      }
+      if (resolveBindingStatus(state, binding) !== 'unknown') {
+        return {
+          ok: false,
+          reason: 'binding_state_conflict',
+          message: `${where} can only reconcile a binding whose outcome is unknown`,
+        };
+      }
+      if (value.outcome === 'received') {
+        binding.status = 'received';
+        binding.resultDigest = value.resultDigest;
+        binding.resultEventId = eventId;
+      } else {
+        binding.status = 'absent';
+        binding.resultDigest = null;
+        binding.resultEventId = null;
+      }
+      binding.reconcileOutcome = value.outcome;
+      binding.reconcileRef = value.reconcileRef;
+      binding.reconcileEventId = eventId;
+      return { ok: true };
+    }
     case 'input.accepted': {
       const value = payload as InputAcceptedPayload;
       if (state.acceptedInputIds.has(value.inputId)) {
@@ -2405,6 +2895,41 @@ function applyPayloadToState(
       return { ok: true };
     }
   }
+}
+
+/**
+ * 创建事实的谱系解析：分支身份、祖先引用与初始 head/generation 只能在同一
+ * `thread.created` 首事实中原子出现；普通创建的 Thread 不会在之后获得谱系。
+ */
+function resolveCreatedBranchLineage(
+  threadId: ThreadId,
+  payload: ThreadCreatedPayload,
+  where: string,
+):
+  | { readonly ok: true; readonly lineage: ThreadBranchFoldState | null }
+  | {
+      readonly ok: false;
+      readonly reason: ThreadEventRejectionReason;
+      readonly message: string;
+    } {
+  if (payload.branchOf === undefined) {
+    return { ok: true, lineage: null };
+  }
+  if (payload.branchOf.sourceThreadId === threadId) {
+    return {
+      ok: false,
+      reason: 'invalid_event',
+      message: `${where} cannot branch thread "${threadId}" from itself`,
+    };
+  }
+  return {
+    ok: true,
+    lineage: Object.freeze({
+      sourceThreadId: payload.branchOf.sourceThreadId,
+      sourceThrough: payload.branchOf.sourceThrough,
+      sourcePrefixDigest: payload.branchOf.sourcePrefixDigest,
+    }),
+  };
 }
 
 export type ApplyCommittedFactResult =
@@ -2543,10 +3068,15 @@ export function applyCommittedFactToState(
 
   if (current === null) {
     const createdPayload = normalized.payload as ThreadCreatedPayload;
+    const branch = resolveCreatedBranchLineage(factThreadId, createdPayload, where);
+    if (!branch.ok) {
+      return { ok: false, reason: branch.reason, message: branch.message };
+    }
     const state = createEmptyFoldState(
       factThreadId,
       createdPayload.initialSessionId,
       createdPayload.generation,
+      branch.lineage,
     );
     state.eventIds.add(fact.eventId);
     state.idempotencyKeys.add(fact.idempotencyKey);
@@ -2772,10 +3302,19 @@ export function commitThreadEvent(
 
   if (state === null) {
     const createdPayload = payload as ThreadCreatedPayload;
+    const branch = resolveCreatedBranchLineage(
+      fact.threadId,
+      createdPayload,
+      `position ${expectedPosition}`,
+    );
+    if (!branch.ok) {
+      return reject(branch.reason, branch.message);
+    }
     state = createEmptyFoldState(
       fact.threadId,
       createdPayload.initialSessionId,
       createdPayload.generation,
+      branch.lineage,
     );
     state.eventIds.add(fact.eventId);
     state.idempotencyKeys.add(fact.idempotencyKey);

@@ -142,6 +142,141 @@ export interface ToolOutcomeReconciledPayload {
   readonly resultDigest: string | null;
 }
 
+/** Feature 状态版本来源：捕获/恢复时的 Session 与 Runtime generation。 */
+export interface FeatureStateSource {
+  readonly sessionId: SessionId;
+  readonly generation: number;
+}
+
+/** Feature State View 状态：只有 live/restored 暴露有效版本，其余状态不伪装为连续。 */
+export type FeatureStateViewStatus =
+  | 'live'
+  | 'restored'
+  | 'unproven'
+  | 'stateless'
+  | 'migration_failed';
+
+export type FeatureStateRestoreStatus = Exclude<FeatureStateViewStatus, 'live'>;
+
+/** 决策对 Feature 状态版本的回指（版本链由 Feature 自己解释，Core 只存关系）。 */
+export interface FeatureStateVersionRef {
+  readonly featureId: string;
+  readonly scope: string;
+  readonly version: number;
+}
+
+/**
+ * Feature 状态捕获事实：Core 只保存身份、范围、版本、父版本、来源与值快照，
+ * 不解释 Feature 私有字段。`snapshot` 在提交时深拷贝并冻结。
+ */
+export interface FeatureStateCapturedPayload {
+  readonly featureId: string;
+  readonly scope: string;
+  readonly version: number;
+  readonly parentVersion: number | null;
+  /** 捕获该版本的 Runtime 身份，同时承担世代/会话 fence。 */
+  readonly source: FeatureStateSource;
+  /** 版本创建/恢复语义原因。 */
+  readonly restoreReason: string;
+  readonly snapshot: unknown;
+}
+
+/**
+ * Feature 状态恢复事实：携带来源与原因，按显式证据区分 restored / unproven /
+ * stateless / migration_failed。后三者不把版本暴露为连续视图。
+ */
+export interface FeatureStateRestoredPayload {
+  readonly featureId: string;
+  readonly scope: string;
+  /** 尝试恢复的版本；stateless 时为 null。 */
+  readonly version: number | null;
+  /** 被恢复版本的来源；缺少或与版本不符时不得恢复为连续，stateless 时为 null。 */
+  readonly source: FeatureStateSource | null;
+  readonly restoreReason: string;
+  readonly status: FeatureStateRestoreStatus;
+  /** 降级/失败/无状态说明；restored 时为 null。 */
+  readonly detail: string | null;
+  /** 执行恢复动作的 Runtime 身份（世代/会话 fence）。 */
+  readonly sessionId: SessionId;
+  readonly generation: number;
+}
+
+export interface CompositionDeclaredVersion {
+  readonly name: string;
+  readonly version: string;
+}
+
+/** 模型可见 AX surface 条目：工具名、描述、参数 schema 与返回契约。 */
+export interface AxSurfaceEntry {
+  readonly name: string;
+  readonly description: string;
+  readonly parameters: unknown;
+  readonly returnContract: unknown;
+}
+
+/** 装配身份四维：声明/包版本、实现身份、有效行为身份、AX surface。 */
+export interface CompositionRevisionSpec {
+  readonly declaredVersions: readonly CompositionDeclaredVersion[];
+  readonly implementationIdentity: string;
+  readonly behaviorIdentity: string;
+  readonly axSurface: readonly AxSurfaceEntry[];
+}
+
+export interface CompositionRevision extends CompositionRevisionSpec {
+  readonly revision: number;
+  readonly digest: string;
+}
+
+/** 热重载候选装配；提交前不是有效装配。 */
+export interface CompositionRevisionStagedPayload extends CompositionRevision {
+  readonly sessionId: SessionId;
+  readonly generation: number;
+}
+
+/** 有效装配 revision 提交事实；首次提交是 revision 1 引导，之后只能提交匹配候选。 */
+export interface CompositionRevisionCommittedPayload extends CompositionRevision {
+  readonly sessionId: SessionId;
+  readonly generation: number;
+}
+
+/** 候选校验失败或显式回退：清空候选，有效 revision 不变。 */
+export interface CompositionRevisionRolledBackPayload {
+  readonly revision: number;
+  readonly digest: string;
+  readonly reason: string;
+  readonly sessionId: SessionId;
+  readonly generation: number;
+}
+
+/** 模型决策事实：回指 Thread（事件归属）、Session、Runtime generation 与有效 revision。 */
+export interface DecisionRecordedPayload {
+  readonly decisionId: string;
+  readonly sessionId: SessionId;
+  readonly generation: number;
+  readonly compositionRevision: number;
+  readonly featureStateRefs: readonly FeatureStateVersionRef[];
+}
+
+/** 影响行为的 Hook 结果类别；纯观察 Hook 不进入核心事实账本。 */
+export type HookBehaviorEffect = 'allow' | 'deny' | 'rewrite' | 'error' | 'retry';
+export type HookEffectKind = HookBehaviorEffect | 'observe';
+
+export interface HookEffectTarget {
+  readonly kind: 'decision' | 'tool-call';
+  readonly id: string;
+}
+
+/** 影响行为的 Hook 结果事实：必须关联具体决策或工具调用。 */
+export interface HookEffectRecordedPayload {
+  readonly hookName: string;
+  readonly effect: HookBehaviorEffect;
+  readonly target: HookEffectTarget;
+  readonly compositionRevision: number;
+  readonly detail: unknown;
+  readonly sessionId: SessionId;
+  readonly generation: number;
+}
+
 export interface ThreadEventPayloads {
   readonly 'thread.created': ThreadCreatedPayload;
   readonly 'input.accepted': InputAcceptedPayload;
@@ -157,6 +292,13 @@ export interface ThreadEventPayloads {
   readonly 'tool.result.stored': ToolResultStoredPayload;
   readonly 'tool.result.delivered': ToolResultDeliveredPayload;
   readonly 'tool.outcome.reconciled': ToolOutcomeReconciledPayload;
+  readonly 'feature.state.captured': FeatureStateCapturedPayload;
+  readonly 'feature.state.restored': FeatureStateRestoredPayload;
+  readonly 'composition.revision.staged': CompositionRevisionStagedPayload;
+  readonly 'composition.revision.committed': CompositionRevisionCommittedPayload;
+  readonly 'composition.revision.rolled_back': CompositionRevisionRolledBackPayload;
+  readonly 'decision.recorded': DecisionRecordedPayload;
+  readonly 'hook.effect.recorded': HookEffectRecordedPayload;
   readonly 'thread.archived': ThreadArchivedPayload;
 }
 
@@ -263,6 +405,89 @@ export interface ToolOutcomeProjection {
   readonly calls: readonly ToolCallProjection[];
 }
 
+/** FeatureStateVersion 读取面：值快照按读取克隆，不暴露可变引用。 */
+export interface FeatureStateVersionProjection {
+  readonly featureId: string;
+  readonly scope: string;
+  readonly version: number;
+  readonly parentVersion: number | null;
+  readonly source: FeatureStateSource;
+  readonly restoreReason: string;
+  readonly snapshot: unknown;
+}
+
+/** 当前 Feature State View：只有 live/restored 提供版本与来源回指。 */
+export interface FeatureStateView {
+  readonly featureId: string;
+  readonly scope: string;
+  readonly status: FeatureStateViewStatus;
+  readonly version: number | null;
+  readonly source: FeatureStateSource | null;
+  readonly reason: string;
+  readonly detail: string | null;
+}
+
+export interface FeatureStateProjection {
+  readonly threadId: ThreadId;
+  readonly through: number;
+  readonly versions: readonly FeatureStateVersionProjection[];
+  readonly views: readonly FeatureStateView[];
+}
+
+export interface CompositionRollbackRecord {
+  readonly revision: number;
+  readonly digest: string;
+  readonly reason: string;
+}
+
+/** 装配读取面：有效 revision 与候选分开，历史通过 revisions 保留。 */
+export interface CompositionProjection {
+  readonly threadId: ThreadId;
+  readonly through: number;
+  readonly effectiveRevision: CompositionRevision | null;
+  readonly candidateRevision: CompositionRevision | null;
+  readonly revisions: readonly CompositionRevision[];
+  readonly rollbacks: readonly CompositionRollbackRecord[];
+}
+
+export interface FeatureStateRefProjection extends FeatureStateVersionRef {
+  readonly source: FeatureStateSource;
+}
+
+/** 决策读取面：解析并回指当时生效的 CompositionRevision 与状态版本来源。 */
+export interface DecisionRecordProjection {
+  readonly decisionId: string;
+  readonly eventId: string;
+  readonly sessionId: SessionId;
+  readonly generation: number;
+  readonly compositionRevision: number;
+  readonly composition: CompositionRevision;
+  readonly featureStateRefs: readonly FeatureStateRefProjection[];
+}
+
+export interface DecisionProjection {
+  readonly threadId: ThreadId;
+  readonly through: number;
+  readonly decisions: readonly DecisionRecordProjection[];
+}
+
+export interface HookEffectRecordProjection {
+  readonly eventId: string;
+  readonly hookName: string;
+  readonly effect: HookBehaviorEffect;
+  readonly target: HookEffectTarget;
+  readonly compositionRevision: number;
+  readonly detail: unknown;
+  readonly sessionId: SessionId;
+  readonly generation: number;
+}
+
+export interface HookEffectProjection {
+  readonly threadId: ThreadId;
+  readonly through: number;
+  readonly effects: readonly HookEffectRecordProjection[];
+}
+
 export type ThreadEventRejectionReason =
   | 'missing_thread'
   | 'thread_mismatch'
@@ -287,7 +512,21 @@ export type ThreadEventRejectionReason =
   | 'runtime_generation_conflict'
   | 'tool_call_conflict'
   | 'tool_call_not_found'
-  | 'tool_state_conflict';
+  | 'tool_state_conflict'
+  | 'feature_state_not_found'
+  | 'feature_state_conflict'
+  | 'feature_state_scope_mismatch'
+  | 'feature_state_source_missing'
+  | 'feature_state_parent_missing'
+  | 'feature_state_view_unavailable'
+  | 'composition_revision_not_ready'
+  | 'composition_revision_conflict'
+  | 'composition_revision_mismatch'
+  | 'composition_candidate_active'
+  | 'composition_candidate_not_staged'
+  | 'composition_candidate_mismatch'
+  | 'decision_conflict'
+  | 'hook_target_not_found';
 
 export interface ThreadEventRejection {
   readonly status: 'rejected';

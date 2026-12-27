@@ -31,7 +31,7 @@
 - **新行为**：0.3.0 以新的公共 API、对象模型、生命周期和存储契约为准，不承诺旧 API、旧 Session 文件或旧 WorkThread 记录可直接使用。
 - **原因**：旧对象关系不能继续约束 Thread-Owned Persistence 的事实所有权和生命周期语义。
 - **依据**：ADR-0002；AgentDevClaw ADR-0079 D1。
-- **验证证据**：WO-01 已落地最小新契约导出与类型检查，WO-02 追加 `ThreadEventStore` / `ThreadOwnedStoreError` 最小导出、可重启存储、快照失效回退与子进程崩溃/并发证据，WO-03 追加接续协议事件/投影/重开收口导出与最小类型面，WO-04 追加 `ThreadRuntime` / `recoverThreadRuntime` / `projectToolOutcomes` / `toolEffectIdempotencyKey` 与运行时/工具契约类型导出，见 [Thread-Owned 事件与存储契约](agentdev-030-thread-owned-event-contract.md) 与 [Runtime 恢复与工具三态契约](agentdev-030-runtime-tool-contract.md)；完整导出面、官方包契约测试和旧内部字段依赖检查待补。
+- **验证证据**：WO-01 已落地最小新契约导出与类型检查，WO-02 追加 `ThreadEventStore` / `ThreadOwnedStoreError` 最小导出、可重启存储、快照失效回退与子进程崩溃/并发证据，WO-03 追加接续协议事件/投影/重开收口导出与最小类型面，WO-04 追加 `ThreadRuntime` / `recoverThreadRuntime` / `projectToolOutcomes` / `toolEffectIdempotencyKey` 与运行时/工具契约类型导出，WO-05 追加 `ThreadFeatureComposition` / `projectFeatureStates` / `projectComposition` / `projectDecisions` / `projectHookEffects` / `compositionRevisionDigest` 与 Feature/装配/决策/Hook 契约类型导出，见 [Thread-Owned 事件与存储契约](agentdev-030-thread-owned-event-contract.md)、[Runtime 恢复与工具三态契约](agentdev-030-runtime-tool-contract.md) 与 [Feature 状态与装配历史契约](agentdev-030-feature-composition-contract.md)；完整导出面、官方包契约测试和旧内部字段依赖检查待补。
 - **状态**：accepted
 
 ### BC-002：持续工作的持久化根从 Session 提升为 Thread
@@ -86,8 +86,8 @@
 - **新行为**：Feature 持有业务状态语义；Core 只保存状态身份、范围、版本、来源、快照引用和恢复关系。
 - **原因**：Core 不应成为所有业务领域的解释器。
 - **依据**：ADR-0002 不变量 7。
-- **验证证据**：待补充 scope、版本恢复和迁移失败测试。
-- **状态**：accepted
+- **验证证据**：WO-05 已落地 Feature 状态版本/视图与真实可调用恢复接口：`feature.state.captured` / `feature.state.restored` 携带 `featureId`、`scope`、`version`、`parentVersion`、`source`、`restoreReason` 与深拷贝冻结值快照；不同 scope 独立版本且跨 scope 恢复 `feature_state_scope_mismatch`，缺来源 `feature_state_source_missing`，缺父版本/无迁移证据 `unproven`、适配器失败 `migration_failed`、声明无状态 `stateless` 彼此区分且只暴露 `unproven`/降级视图；接续或 Runtime 恢复换代后上下文视图自动降级，必须以显式证明恢复；`ThreadEventStore.readFeatureStates` 与 `projectFeatureStates` 从权威前缀重建，重启/旧代 fence 与嵌套值隔离已测；固定回归、独立 reference fast-check 与真实 store fast-check 详见 `feature-composition-contract` / `feature-composition-properties` / `feature-composition-store-properties` 与 [Feature 状态与装配历史契约](agentdev-030-feature-composition-contract.md)。WO-06 分支状态指针与 WO-08 长链路复验仍待完成，未标 `verified`。
+- **状态**：implemented
 
 ### BC-007：Agent 装配具有可回指的历史身份
 
@@ -97,8 +97,8 @@
 - **新行为**：CompositionRevision 区分声明版本、实现身份、有效行为和模型可见 AX surface；历史决策可以回指当时的装配身份。
 - **原因**：实现、行为和工具表面可能独立变化。
 - **依据**：ADR-0002 不变量 9。
-- **验证证据**：待补充装配变更、热重载回退和历史回指测试。
-- **状态**：accepted
+- **验证证据**：WO-05 已落地 `CompositionRevision` 四维身份（`declaredVersions`、`implementationIdentity`、`behaviorIdentity`、`axSurface`）与 `compositionRevisionDigest`；四维逐一变更分别得到不同摘要与 revision，历史 revision 与决策回指保持稳定；真实可调用 `establishComposition` / `stageCompositionCandidate` / `commitCompositionCandidate(validator)` / `rollbackCompositionCandidate` 实现候选、验证、提交与回退，校验失败或抛错只提交 `composition.revision.rolled_back`，候选绝不投影为有效装配；行为 Hook 允许/拒绝/改写/异常/重试关联具体决策或工具调用，纯观察 `observe` 不落事实且直连契约拒绝；`ThreadEventStore.readComposition` / `readDecisions` / `readHookEffects` 与对应投影从权威前缀重建，重启与旧代 fence、嵌套值隔离已测；固定回归、独立 reference fast-check 与真实 store fast-check 详见 `feature-composition-contract` / `feature-composition-properties` / `feature-composition-store-properties` 与 [Feature 状态与装配历史契约](agentdev-030-feature-composition-contract.md)。WO-07 官方包装配接入与 WO-08 长链路复验仍待完成，未标 `verified`。
+- **状态**：implemented
 
 ### BC-008：Core 不负责 Claw 产品层和用户数据迁移
 
@@ -120,3 +120,4 @@
 | 2026-12-27 | WO-02 可重启事件存储、投影快照独立校验与故障/并发证据登记（未标 verified） | [Thread-Owned 事件与存储契约](agentdev-030-thread-owned-event-contract.md) |
 | 2026-12-27 | WO-03 Session succession 原子协议、冻结/输入守恒/重开收口与故障/并发证据登记；BC-003 标 implemented、未标 verified | [Thread-Owned 事件与存储契约](agentdev-030-thread-owned-event-contract.md) |
 | 2026-12-27 | WO-04 Runtime 恢复/世代隔离/竞争恢复与工具执行/交付/未知三态、外部计数、真实子进程屏障与 fast-check 证据登记；BC-005 标 implemented、未标 verified | [Runtime 恢复与工具三态契约](agentdev-030-runtime-tool-contract.md) |
+| 2026-12-27 | WO-05 Feature 状态版本/视图、迁移恢复降级、装配四维身份与热重载回退、决策历史回指、行为 Hook 关联、值隔离与独立 fast-check/真实 store 证据登记；BC-006/BC-007 标 implemented、未标 verified | [Feature 状态与装配历史契约](agentdev-030-feature-composition-contract.md) |

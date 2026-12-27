@@ -28,14 +28,24 @@ import {
   scanCommittedPrefix,
 } from './contract.js';
 import type { ThreadEventFoldState } from './contract.js';
+import {
+  projectComposition,
+  projectDecisions,
+  projectFeatureStates,
+  projectHookEffects,
+} from './feature-composition.js';
 import { planSuccessionSettlementAfterReopen } from './succession.js';
 import type {
   SuccessionReopenSettlement,
   SuccessionReopenSettlementOptions,
 } from './succession.js';
 import type {
+  CompositionProjection,
+  DecisionProjection,
   EventEnvelope,
+  FeatureStateProjection,
   FrameworkControlProjection,
+  HookEffectProjection,
   RuntimeStatus,
   SessionId,
   SuccessionPhase,
@@ -135,6 +145,63 @@ const PAYLOAD_KEYS: Record<ThreadEventKind, readonly string[]> = {
   'tool.result.stored': ['callId', 'generation', 'sessionId', 'resultDigest'],
   'tool.result.delivered': ['callId', 'generation', 'sessionId'],
   'tool.outcome.reconciled': ['callId', 'generation', 'sessionId', 'outcome', 'resultDigest'],
+  'feature.state.captured': [
+    'featureId',
+    'scope',
+    'version',
+    'parentVersion',
+    'source',
+    'restoreReason',
+    'snapshot',
+  ],
+  'feature.state.restored': [
+    'featureId',
+    'scope',
+    'version',
+    'source',
+    'restoreReason',
+    'status',
+    'detail',
+    'sessionId',
+    'generation',
+  ],
+  'composition.revision.staged': [
+    'revision',
+    'digest',
+    'declaredVersions',
+    'implementationIdentity',
+    'behaviorIdentity',
+    'axSurface',
+    'sessionId',
+    'generation',
+  ],
+  'composition.revision.committed': [
+    'revision',
+    'digest',
+    'declaredVersions',
+    'implementationIdentity',
+    'behaviorIdentity',
+    'axSurface',
+    'sessionId',
+    'generation',
+  ],
+  'composition.revision.rolled_back': ['revision', 'digest', 'reason', 'sessionId', 'generation'],
+  'decision.recorded': [
+    'decisionId',
+    'sessionId',
+    'generation',
+    'compositionRevision',
+    'featureStateRefs',
+  ],
+  'hook.effect.recorded': [
+    'hookName',
+    'effect',
+    'target',
+    'compositionRevision',
+    'detail',
+    'sessionId',
+    'generation',
+  ],
   'thread.archived': [],
 };
 const SNAPSHOT_KEYS = ['formatVersion', 'threadId', 'through', 'prefixDigest', 'state', 'digest'] as const;
@@ -808,6 +875,30 @@ export class ThreadEventStore {
   async readToolOutcomes(threadId: ThreadId): Promise<ToolOutcomeProjection> {
     const prefix = await this.readCommittedPrefix(threadId);
     return projectToolOutcomes(prefix);
+  }
+
+  /** Feature 状态版本与当前视图：始终从已提交事实前缀重建，不读取快照缓存。 */
+  async readFeatureStates(threadId: ThreadId): Promise<FeatureStateProjection> {
+    const prefix = await this.readCommittedPrefix(threadId);
+    return projectFeatureStates(prefix);
+  }
+
+  /** 装配历史与候选：始终从已提交事实前缀重建，不读取快照缓存。 */
+  async readComposition(threadId: ThreadId): Promise<CompositionProjection> {
+    const prefix = await this.readCommittedPrefix(threadId);
+    return projectComposition(prefix);
+  }
+
+  /** 模型决策投影：解析决策当时的 CompositionRevision 与 Feature 状态回指。 */
+  async readDecisions(threadId: ThreadId): Promise<DecisionProjection> {
+    const prefix = await this.readCommittedPrefix(threadId);
+    return projectDecisions(prefix);
+  }
+
+  /** 行为 Hook 结果投影：按目标决策/工具调用关联。 */
+  async readHookEffects(threadId: ThreadId): Promise<HookEffectProjection> {
+    const prefix = await this.readCommittedPrefix(threadId);
+    return projectHookEffects(prefix);
   }
 
   /**

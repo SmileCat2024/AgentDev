@@ -7,10 +7,31 @@
  * 持久化存储与重启回放由 WO-02 承接。
  */
 
+import { createHash } from 'crypto';
+
 import type {
+  AxSurfaceEntry,
   CommittedPrefixValidation,
+  CompositionDeclaredVersion,
+  CompositionRevision,
+  CompositionRevisionCommittedPayload,
+  CompositionRevisionRolledBackPayload,
+  CompositionRevisionSpec,
+  CompositionRevisionStagedPayload,
+  CompositionRollbackRecord,
+  DecisionRecordedPayload,
   EventEnvelope,
+  FeatureStateCapturedPayload,
+  FeatureStateRestoreStatus,
+  FeatureStateRestoredPayload,
+  FeatureStateSource,
+  FeatureStateVersionRef,
+  FeatureStateView,
+  FeatureStateViewStatus,
   FrameworkControlProjection,
+  HookBehaviorEffect,
+  HookEffectRecordedPayload,
+  HookEffectTarget,
   InputAcceptedPayload,
   InputConsumedPayload,
   InputReceipt,
@@ -36,6 +57,7 @@ import type {
   ToolCallStatus,
   ToolOutcomeProjection,
   ToolOutcomeReconciledPayload,
+  ToolReconcileOutcome,
   ToolResultDeliveredPayload,
   ToolResultStoredPayload,
 } from './types.js';
@@ -82,6 +104,49 @@ export interface ToolCallFoldState {
   resultDigest: string | null;
 }
 
+/** 折叠状态中的 Feature 状态版本；snapshot 为深拷贝且冻结的值快照。 */
+export interface FeatureStateVersionFoldState {
+  readonly featureId: string;
+  readonly scope: string;
+  readonly version: number;
+  readonly parentVersion: number | null;
+  readonly source: FeatureStateSource;
+  readonly restoreReason: string;
+  readonly snapshot: unknown;
+}
+
+export interface FeatureStateViewFoldState {
+  readonly featureId: string;
+  readonly scope: string;
+  status: FeatureStateViewStatus;
+  version: number | null;
+  source: FeatureStateSource | null;
+  readonly reason: string;
+  detail: string | null;
+  /** 最近一次捕获/恢复动作的 Runtime 身份；与当前世代/会话不符时读取面自动降级。 */
+  readonly actor: FeatureStateSource;
+}
+
+export interface DecisionFoldState {
+  readonly decisionId: string;
+  readonly sessionId: string;
+  readonly generation: number;
+  readonly compositionRevision: number;
+  readonly featureStateRefs: readonly FeatureStateVersionRef[];
+  readonly eventId: string;
+}
+
+export interface HookEffectFoldState {
+  readonly hookName: string;
+  readonly effect: HookBehaviorEffect;
+  readonly target: HookEffectTarget;
+  readonly compositionRevision: number;
+  readonly detail: unknown;
+  readonly sessionId: string;
+  readonly generation: number;
+  readonly eventId: string;
+}
+
 export interface ThreadEventFoldState {
   readonly threadId: ThreadId;
   headSessionId: string;
@@ -102,9 +167,215 @@ export interface ThreadEventFoldState {
   readonly acceptedInputIds: Set<string>;
   /** 工具调用状态；按开始顺序保存，callId 在 Thread 内唯一。 */
   readonly toolCalls: Map<string, ToolCallFoldState>;
+  /** Feature 状态版本；按提交事实顺序保存，版本按 (featureId, scope) 独立递增。 */
+  readonly featureStateVersions: FeatureStateVersionFoldState[];
+  /** 每个 (featureId, scope) 的最新视图（含动作 actor，用于上下文变化降级）。 */
+  readonly featureStateViews: Map<string, FeatureStateViewFoldState>;
+  /** 有效组装 revision 历史；只在 composition.revision.committed 后追加。 */
+  readonly compositionRevisions: CompositionRevision[];
+  /** 候选组装；未提交前不是有效组装。 */
+  compositionCandidate: CompositionRevision | null;
+  readonly compositionRollbacks: CompositionRollbackRecord[];
+  readonly decisions: DecisionFoldState[];
+  readonly decisionIds: Set<string>;
+  readonly hookEffects: HookEffectFoldState[];
   readonly eventIds: Set<string>;
   readonly idempotencyKeys: Set<string>;
   readonly factsByIdempotencyKey: Map<string, EventEnvelope>;
+}
+
+function createEmptyFoldState(
+  threadId: ThreadId,
+  initialSessionId: string,
+  generation: number,
+): ThreadEventFoldState {
+  return {
+    threadId,
+    headSessionId: initialSessionId,
+    generation,
+    runtimeStatus: 'running',
+    archived: false,
+    succession: null,
+    usedSuccessionIds: new Set<string>(),
+    historicalSessionIds: new Set<string>(),
+    pendingInputIds: new Set<string>(),
+    acceptedInputIds: new Set<string>(),
+    toolCalls: new Map<string, ToolCallFoldState>(),
+    featureStateVersions: [],
+    featureStateViews: new Map<string, FeatureStateViewFoldState>(),
+    compositionRevisions: [],
+    compositionCandidate: null,
+    compositionRollbacks: [],
+    decisions: [],
+    decisionIds: new Set<string>(),
+    hookEffects: [],
+    eventIds: new Set<string>(),
+    idempotencyKeys: new Set<string>(),
+    factsByIdempotencyKey: new Map<string, EventEnvelope>(),
+  };
+}
+
+export function featureStateKey(featureId: string, scope: string): string {
+  return JSON.stringify([featureId, scope]);
+}
+
+/**
+ * Feature State View 的有效读取面：捕获/恢复视图只在动作发生时的 Runtime
+ * generation 与 head Session 仍有效时暴露版本；上下文变化后自动降级为
+ * unproven，必须有新的显式恢复证据才能重新连续。
+ */
+export function resolveFeatureStateView(
+  state: ThreadEventFoldState,
+  view: FeatureStateViewFoldState,
+): FeatureStateView {
+  if (
+    (view.status === 'live' || view.status === 'restored')
+    && (view.actor.generation !== state.generation || view.actor.sessionId !== state.headSessionId)
+  ) {
+    return Object.freeze({
+      featureId: view.featureId,
+      scope: view.scope,
+      status: 'unproven' as const,
+      version: null,
+      source: null,
+      reason: 'context_changed',
+      detail: null,
+    });
+  }
+  return Object.freeze({
+    featureId: view.featureId,
+    scope: view.scope,
+    status: view.status,
+    version: view.version,
+    source: view.source === null ? null : Object.freeze({ ...view.source }),
+    reason: view.reason,
+    detail: view.detail,
+  });
+}
+
+function normalizeJsonValue(
+  value: unknown,
+  path: string,
+  stack: Set<object>,
+): { readonly ok: true; readonly value: unknown } | { readonly ok: false; readonly message: string } {
+  if (value === null) {
+    return { ok: true, value: null };
+  }
+  if (typeof value === 'string' || typeof value === 'boolean') {
+    return { ok: true, value };
+  }
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) {
+      return { ok: false, message: `${path} must be a finite JSON number` };
+    }
+    return { ok: true, value };
+  }
+  if (Array.isArray(value)) {
+    if (stack.has(value)) {
+      return { ok: false, message: `${path} contains a circular reference` };
+    }
+    stack.add(value);
+    const items: unknown[] = [];
+    for (let index = 0; index < value.length; index++) {
+      const item = normalizeJsonValue(value[index], `${path}[${index}]`, stack);
+      if (!item.ok) {
+        stack.delete(value);
+        return item;
+      }
+      items.push(item.value);
+    }
+    stack.delete(value);
+    return { ok: true, value: items };
+  }
+  if (typeof value === 'object') {
+    const prototype = Object.getPrototypeOf(value);
+    if (prototype !== Object.prototype && prototype !== null) {
+      return { ok: false, message: `${path} must be a JSON object, array or primitive` };
+    }
+    if (Object.getOwnPropertySymbols(value).length > 0) {
+      return { ok: false, message: `${path} must not contain symbol keys` };
+    }
+    if (stack.has(value)) {
+      return { ok: false, message: `${path} contains a circular reference` };
+    }
+    stack.add(value);
+    const record = value as Record<string, unknown>;
+    const keys = Object.keys(record).sort();
+    const result: Record<string, unknown> = {};
+    for (const key of keys) {
+      const child = normalizeJsonValue(record[key], `${path}.${key}`, stack);
+      if (!child.ok) {
+        stack.delete(value);
+        return child;
+      }
+      result[key] = child.value;
+    }
+    stack.delete(value);
+    return { ok: true, value: result };
+  }
+  return { ok: false, message: `${path} must be JSON-serializable` };
+}
+
+function deepFreezeValue<T>(value: T): T {
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      deepFreezeValue(item);
+    }
+    return Object.freeze(value);
+  }
+  if (typeof value === 'object' && value !== null) {
+    for (const key of Object.keys(value as Record<string, unknown>)) {
+      deepFreezeValue((value as Record<string, unknown>)[key]);
+    }
+    return Object.freeze(value);
+  }
+  return value;
+}
+
+/** 规范化并深拷贝 JSON 值（对象键排序），用于值快照与嵌套载荷隔离。 */
+export function cloneJsonValue(
+  value: unknown,
+): { readonly ok: true; readonly value: unknown } | { readonly ok: false; readonly message: string } {
+  return normalizeJsonValue(value, 'value', new Set<object>());
+}
+
+function canonicalJsonText(value: unknown): string {
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalJsonText(item)).join(',')}]`;
+  }
+  if (value !== null && typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    const keys = Object.keys(record).sort();
+    return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalJsonText(record[key])}`).join(',')}}`;
+  }
+  return JSON.stringify(value) ?? 'null';
+}
+
+/** 装配 revision 的四维内容摘要：声明版本、实现身份、有效行为身份、AX surface。 */
+export function compositionRevisionDigest(spec: CompositionRevisionSpec): string {
+  const hash = createHash('sha256');
+  hash.update(
+    canonicalJsonText([
+      spec.declaredVersions.map((item) => [item.name, item.version]),
+      spec.implementationIdentity,
+      spec.behaviorIdentity,
+      spec.axSurface.map((item) => [
+        item.name,
+        item.description,
+        item.parameters,
+        item.returnContract,
+      ]),
+    ]),
+  );
+  return `sha256:${hash.digest('hex')}`;
+}
+
+function isFeatureStateSource(value: unknown): value is FeatureStateSource {
+  return (
+    isRecord(value)
+    && isNonEmptyString(value.sessionId)
+    && isPositiveInteger(value.generation)
+  );
 }
 
 export type ScanResult =
@@ -144,6 +415,13 @@ const EVENT_KINDS: ReadonlySet<string> = new Set<ThreadEventKind>([
   'tool.result.stored',
   'tool.result.delivered',
   'tool.outcome.reconciled',
+  'feature.state.captured',
+  'feature.state.restored',
+  'composition.revision.staged',
+  'composition.revision.committed',
+  'composition.revision.rolled_back',
+  'decision.recorded',
+  'hook.effect.recorded',
   'thread.archived',
 ]);
 
@@ -202,6 +480,142 @@ function reject(
   message: string,
 ): ThreadEventCommitResult {
   return { status: 'rejected', reason, message };
+}
+
+function normalizeSourceField(
+  value: unknown,
+  path: string,
+  allowNull: boolean,
+): { readonly ok: true; readonly value: FeatureStateSource | null } | { readonly ok: false; readonly message: string } {
+  if (value === null && allowNull) {
+    return { ok: true, value: null };
+  }
+  if (!isRecord(value)) {
+    return { ok: false, message: `${path} must be an object or null` };
+  }
+  if (!isNonEmptyString(value.sessionId)) {
+    return { ok: false, message: `${path}.sessionId must be a non-empty string` };
+  }
+  if (!isPositiveInteger(value.generation)) {
+    return { ok: false, message: `${path}.generation must be a positive safe integer` };
+  }
+  return {
+    ok: true,
+    value: { sessionId: value.sessionId, generation: value.generation },
+  };
+}
+
+function normalizeCompositionSpecFields(
+  payload: Record<string, unknown>,
+): { readonly ok: true; readonly spec: CompositionRevisionSpec } | { readonly ok: false; readonly message: string } {
+  if (!Array.isArray(payload.declaredVersions)) {
+    return { ok: false, message: 'declaredVersions must be an array' };
+  }
+  const declaredVersions: CompositionDeclaredVersion[] = [];
+  const declaredNames = new Set<string>();
+  for (let index = 0; index < payload.declaredVersions.length; index++) {
+    const entry = payload.declaredVersions[index];
+    if (!isRecord(entry)) {
+      return { ok: false, message: `declaredVersions[${index}] must be an object` };
+    }
+    if (!isNonEmptyString(entry.name)) {
+      return { ok: false, message: `declaredVersions[${index}].name must be a non-empty string` };
+    }
+    if (!isNonEmptyString(entry.version)) {
+      return { ok: false, message: `declaredVersions[${index}].version must be a non-empty string` };
+    }
+    if (declaredNames.has(entry.name)) {
+      return { ok: false, message: `declaredVersions contains duplicate name "${entry.name}"` };
+    }
+    declaredNames.add(entry.name);
+    declaredVersions.push({ name: entry.name, version: entry.version });
+  }
+  if (!isNonEmptyString(payload.implementationIdentity)) {
+    return { ok: false, message: 'implementationIdentity must be a non-empty string' };
+  }
+  if (!isNonEmptyString(payload.behaviorIdentity)) {
+    return { ok: false, message: 'behaviorIdentity must be a non-empty string' };
+  }
+  if (!Array.isArray(payload.axSurface)) {
+    return { ok: false, message: 'axSurface must be an array' };
+  }
+  const axSurface: AxSurfaceEntry[] = [];
+  const surfaceNames = new Set<string>();
+  for (let index = 0; index < payload.axSurface.length; index++) {
+    const entry = payload.axSurface[index];
+    if (!isRecord(entry)) {
+      return { ok: false, message: `axSurface[${index}] must be an object` };
+    }
+    if (!isNonEmptyString(entry.name)) {
+      return { ok: false, message: `axSurface[${index}].name must be a non-empty string` };
+    }
+    if (typeof entry.description !== 'string') {
+      return { ok: false, message: `axSurface[${index}].description must be a string` };
+    }
+    if (surfaceNames.has(entry.name)) {
+      return { ok: false, message: `axSurface contains duplicate tool name "${entry.name}"` };
+    }
+    surfaceNames.add(entry.name);
+    const parameters = normalizeJsonValue(entry.parameters, `axSurface[${index}].parameters`, new Set<object>());
+    if (!parameters.ok) {
+      return parameters;
+    }
+    const returnContract = normalizeJsonValue(
+      entry.returnContract,
+      `axSurface[${index}].returnContract`,
+      new Set<object>(),
+    );
+    if (!returnContract.ok) {
+      return returnContract;
+    }
+    axSurface.push({
+      name: entry.name,
+      description: entry.description,
+      parameters: parameters.value,
+      returnContract: returnContract.value,
+    });
+  }
+  return {
+    ok: true,
+    spec: {
+      declaredVersions,
+      implementationIdentity: payload.implementationIdentity,
+      behaviorIdentity: payload.behaviorIdentity,
+      axSurface,
+    },
+  };
+}
+
+function normalizeFeatureStateRefs(
+  value: unknown,
+): { readonly ok: true; readonly refs: FeatureStateVersionRef[] } | { readonly ok: false; readonly message: string } {
+  if (!Array.isArray(value)) {
+    return { ok: false, message: 'featureStateRefs must be an array' };
+  }
+  const refs: FeatureStateVersionRef[] = [];
+  const seen = new Set<string>();
+  for (let index = 0; index < value.length; index++) {
+    const entry = value[index];
+    if (!isRecord(entry)) {
+      return { ok: false, message: `featureStateRefs[${index}] must be an object` };
+    }
+    if (!isNonEmptyString(entry.featureId)) {
+      return { ok: false, message: `featureStateRefs[${index}].featureId must be a non-empty string` };
+    }
+    if (!isNonEmptyString(entry.scope)) {
+      return { ok: false, message: `featureStateRefs[${index}].scope must be a non-empty string` };
+    }
+    if (!isPositiveInteger(entry.version)) {
+      return { ok: false, message: `featureStateRefs[${index}].version must be a positive safe integer` };
+    }
+    const key = featureStateKey(entry.featureId, entry.scope);
+    if (seen.has(key)) {
+      return { ok: false, message: `featureStateRefs contains duplicate scope for "${entry.featureId}"` };
+    }
+    seen.add(key);
+    refs.push({ featureId: entry.featureId, scope: entry.scope, version: entry.version });
+  }
+  return { ok: true, refs };
 }
 
 function normalizePayload(kind: unknown, payload: unknown): NormalizedPayloadResult {
@@ -478,6 +892,278 @@ function normalizePayload(kind: unknown, payload: unknown): NormalizedPayloadRes
         },
       };
     }
+    case 'feature.state.captured': {
+      if (!isNonEmptyString(payload.featureId)) {
+        return { ok: false, message: 'feature.state.captured.featureId must be a non-empty string' };
+      }
+      if (!isNonEmptyString(payload.scope)) {
+        return { ok: false, message: 'feature.state.captured.scope must be a non-empty string' };
+      }
+      if (!isPositiveInteger(payload.version)) {
+        return { ok: false, message: 'feature.state.captured.version must be a positive safe integer' };
+      }
+      if (payload.parentVersion !== null && !isPositiveInteger(payload.parentVersion)) {
+        return {
+          ok: false,
+          message: 'feature.state.captured.parentVersion must be null or a positive safe integer',
+        };
+      }
+      const source = normalizeSourceField(payload.source, 'feature.state.captured.source', false);
+      if (!source.ok) return source;
+      if (!isNonEmptyString(payload.restoreReason)) {
+        return { ok: false, message: 'feature.state.captured.restoreReason must be a non-empty string' };
+      }
+      if (!Object.prototype.hasOwnProperty.call(payload, 'snapshot')) {
+        return { ok: false, message: 'feature.state.captured.snapshot is required' };
+      }
+      const snapshot = normalizeJsonValue(
+        payload.snapshot,
+        'feature.state.captured.snapshot',
+        new Set<object>(),
+      );
+      if (!snapshot.ok) return snapshot;
+      return {
+        ok: true,
+        kind,
+        payload: {
+          featureId: payload.featureId,
+          scope: payload.scope,
+          version: payload.version,
+          parentVersion: payload.parentVersion,
+          source: source.value as FeatureStateSource,
+          restoreReason: payload.restoreReason,
+          snapshot: snapshot.value,
+        },
+      };
+    }
+    case 'feature.state.restored': {
+      if (!isNonEmptyString(payload.featureId)) {
+        return { ok: false, message: 'feature.state.restored.featureId must be a non-empty string' };
+      }
+      if (!isNonEmptyString(payload.scope)) {
+        return { ok: false, message: 'feature.state.restored.scope must be a non-empty string' };
+      }
+      if (!isNonEmptyString(payload.sessionId)) {
+        return { ok: false, message: 'feature.state.restored.sessionId must be a non-empty string' };
+      }
+      if (!isPositiveInteger(payload.generation)) {
+        return { ok: false, message: 'feature.state.restored.generation must be a positive safe integer' };
+      }
+      if (!isNonEmptyString(payload.restoreReason)) {
+        return { ok: false, message: 'feature.state.restored.restoreReason must be a non-empty string' };
+      }
+      const statuses: readonly FeatureStateRestoreStatus[] = [
+        'restored',
+        'unproven',
+        'stateless',
+        'migration_failed',
+      ];
+      if (typeof payload.status !== 'string' || !statuses.includes(payload.status as FeatureStateRestoreStatus)) {
+        return {
+          ok: false,
+          message: 'feature.state.restored.status must be restored, unproven, stateless or migration_failed',
+        };
+      }
+      const status = payload.status as FeatureStateRestoreStatus;
+      if (status === 'stateless') {
+        if (payload.version !== null) {
+          return { ok: false, message: 'feature.state.restored.version must be null when stateless' };
+        }
+      } else if (!isPositiveInteger(payload.version)) {
+        return {
+          ok: false,
+          message: 'feature.state.restored.version must be a positive safe integer unless stateless',
+        };
+      }
+      const source = normalizeSourceField(payload.source, 'feature.state.restored.source', true);
+      if (!source.ok) return source;
+      if (status === 'stateless' && source.value !== null) {
+        return { ok: false, message: 'feature.state.restored.source must be null when stateless' };
+      }
+      if (payload.detail !== null && !isNonEmptyString(payload.detail)) {
+        return { ok: false, message: 'feature.state.restored.detail must be null or a non-empty string' };
+      }
+      if (
+        (status === 'unproven' || status === 'migration_failed')
+        && !isNonEmptyString(payload.detail)
+      ) {
+        return {
+          ok: false,
+          message: `feature.state.restored.detail is required when status is ${status}`,
+        };
+      }
+      return {
+        ok: true,
+        kind,
+        payload: {
+          featureId: payload.featureId,
+          scope: payload.scope,
+          version: payload.version as number | null,
+          source: source.value,
+          restoreReason: payload.restoreReason,
+          status,
+          detail: payload.detail as string | null,
+          sessionId: payload.sessionId,
+          generation: payload.generation,
+        },
+      };
+    }
+    case 'composition.revision.staged':
+    case 'composition.revision.committed': {
+      if (!isPositiveInteger(payload.revision)) {
+        return { ok: false, message: `${kind}.revision must be a positive safe integer` };
+      }
+      if (!isNonEmptyString(payload.sessionId)) {
+        return { ok: false, message: `${kind}.sessionId must be a non-empty string` };
+      }
+      if (!isPositiveInteger(payload.generation)) {
+        return { ok: false, message: `${kind}.generation must be a positive safe integer` };
+      }
+      const spec = normalizeCompositionSpecFields(payload);
+      if (!spec.ok) return spec;
+      const digest = compositionRevisionDigest(spec.spec);
+      if (payload.digest !== digest) {
+        return { ok: false, message: `${kind}.digest does not match the declared composition identity` };
+      }
+      return {
+        ok: true,
+        kind,
+        payload: {
+          revision: payload.revision,
+          digest,
+          declaredVersions: spec.spec.declaredVersions,
+          implementationIdentity: spec.spec.implementationIdentity,
+          behaviorIdentity: spec.spec.behaviorIdentity,
+          axSurface: spec.spec.axSurface,
+          sessionId: payload.sessionId,
+          generation: payload.generation,
+        },
+      };
+    }
+    case 'composition.revision.rolled_back': {
+      if (!isPositiveInteger(payload.revision)) {
+        return { ok: false, message: 'composition.revision.rolled_back.revision must be a positive safe integer' };
+      }
+      if (!isNonEmptyString(payload.digest)) {
+        return { ok: false, message: 'composition.revision.rolled_back.digest must be a non-empty string' };
+      }
+      if (!isNonEmptyString(payload.reason)) {
+        return { ok: false, message: 'composition.revision.rolled_back.reason must be a non-empty string' };
+      }
+      if (!isNonEmptyString(payload.sessionId)) {
+        return { ok: false, message: 'composition.revision.rolled_back.sessionId must be a non-empty string' };
+      }
+      if (!isPositiveInteger(payload.generation)) {
+        return { ok: false, message: 'composition.revision.rolled_back.generation must be a positive safe integer' };
+      }
+      return {
+        ok: true,
+        kind,
+        payload: {
+          revision: payload.revision,
+          digest: payload.digest,
+          reason: payload.reason,
+          sessionId: payload.sessionId,
+          generation: payload.generation,
+        },
+      };
+    }
+    case 'decision.recorded': {
+      if (!isNonEmptyString(payload.decisionId)) {
+        return { ok: false, message: 'decision.recorded.decisionId must be a non-empty string' };
+      }
+      if (!isNonEmptyString(payload.sessionId)) {
+        return { ok: false, message: 'decision.recorded.sessionId must be a non-empty string' };
+      }
+      if (!isPositiveInteger(payload.generation)) {
+        return { ok: false, message: 'decision.recorded.generation must be a positive safe integer' };
+      }
+      if (!isPositiveInteger(payload.compositionRevision)) {
+        return {
+          ok: false,
+          message: 'decision.recorded.compositionRevision must be a positive safe integer',
+        };
+      }
+      const refs = normalizeFeatureStateRefs(payload.featureStateRefs);
+      if (!refs.ok) return refs;
+      if (refs.refs.length === 0) {
+        return { ok: false, message: 'decision.recorded.featureStateRefs must not be empty' };
+      }
+      return {
+        ok: true,
+        kind,
+        payload: {
+          decisionId: payload.decisionId,
+          sessionId: payload.sessionId,
+          generation: payload.generation,
+          compositionRevision: payload.compositionRevision,
+          featureStateRefs: refs.refs,
+        },
+      };
+    }
+    case 'hook.effect.recorded': {
+      if (!isNonEmptyString(payload.hookName)) {
+        return { ok: false, message: 'hook.effect.recorded.hookName must be a non-empty string' };
+      }
+      const effects: readonly HookBehaviorEffect[] = ['allow', 'deny', 'rewrite', 'error', 'retry'];
+      if (payload.effect === 'observe') {
+        return {
+          ok: false,
+          message: 'hook.effect.recorded.effect "observe" is pure observation and must not be committed',
+        };
+      }
+      if (typeof payload.effect !== 'string' || !effects.includes(payload.effect as HookBehaviorEffect)) {
+        return {
+          ok: false,
+          message: 'hook.effect.recorded.effect must be allow, deny, rewrite, error or retry',
+        };
+      }
+      if (!isRecord(payload.target)) {
+        return { ok: false, message: 'hook.effect.recorded.target must be an object' };
+      }
+      if (payload.target.kind !== 'decision' && payload.target.kind !== 'tool-call') {
+        return {
+          ok: false,
+          message: 'hook.effect.recorded.target.kind must be "decision" or "tool-call"',
+        };
+      }
+      if (!isNonEmptyString(payload.target.id)) {
+        return { ok: false, message: 'hook.effect.recorded.target.id must be a non-empty string' };
+      }
+      if (!isPositiveInteger(payload.compositionRevision)) {
+        return {
+          ok: false,
+          message: 'hook.effect.recorded.compositionRevision must be a positive safe integer',
+        };
+      }
+      if (!isNonEmptyString(payload.sessionId)) {
+        return { ok: false, message: 'hook.effect.recorded.sessionId must be a non-empty string' };
+      }
+      if (!isPositiveInteger(payload.generation)) {
+        return { ok: false, message: 'hook.effect.recorded.generation must be a positive safe integer' };
+      }
+      if (!Object.prototype.hasOwnProperty.call(payload, 'detail')) {
+        return { ok: false, message: 'hook.effect.recorded.detail is required (use null for none)' };
+      }
+      const detail = normalizeJsonValue(payload.detail, 'hook.effect.recorded.detail', new Set<object>());
+      if (!detail.ok) return detail;
+      return {
+        ok: true,
+        kind,
+        payload: {
+          hookName: payload.hookName,
+          effect: payload.effect as HookBehaviorEffect,
+          target: {
+            kind: payload.target.kind as HookEffectTarget['kind'],
+            id: payload.target.id,
+          },
+          compositionRevision: payload.compositionRevision,
+          detail: detail.value,
+          sessionId: payload.sessionId,
+          generation: payload.generation,
+        },
+      };
+    }
     case 'thread.archived': {
       return { ok: true, kind, payload: {} };
     }
@@ -553,6 +1239,85 @@ function payloadSignature(kind: ThreadEventKind, payload: unknown): string {
         value.resultDigest,
       ]);
     }
+    case 'feature.state.captured': {
+      const value = normalized.payload as FeatureStateCapturedPayload;
+      return JSON.stringify([
+        value.featureId,
+        value.scope,
+        value.version,
+        value.parentVersion,
+        [value.source.sessionId, value.source.generation],
+        value.restoreReason,
+        value.snapshot,
+      ]);
+    }
+    case 'feature.state.restored': {
+      const value = normalized.payload as FeatureStateRestoredPayload;
+      return JSON.stringify([
+        value.featureId,
+        value.scope,
+        value.version,
+        value.source === null ? null : [value.source.sessionId, value.source.generation],
+        value.restoreReason,
+        value.status,
+        value.detail,
+        value.sessionId,
+        value.generation,
+      ]);
+    }
+    case 'composition.revision.staged':
+    case 'composition.revision.committed': {
+      const value = normalized.payload as
+        | CompositionRevisionStagedPayload
+        | CompositionRevisionCommittedPayload;
+      return JSON.stringify([
+        value.revision,
+        value.digest,
+        value.declaredVersions.map((item) => [item.name, item.version]),
+        value.implementationIdentity,
+        value.behaviorIdentity,
+        value.axSurface.map((item) => [
+          item.name,
+          item.description,
+          item.parameters,
+          item.returnContract,
+        ]),
+        value.sessionId,
+        value.generation,
+      ]);
+    }
+    case 'composition.revision.rolled_back': {
+      const value = normalized.payload as CompositionRevisionRolledBackPayload;
+      return JSON.stringify([
+        value.revision,
+        value.digest,
+        value.reason,
+        value.sessionId,
+        value.generation,
+      ]);
+    }
+    case 'decision.recorded': {
+      const value = normalized.payload as DecisionRecordedPayload;
+      return JSON.stringify([
+        value.decisionId,
+        value.sessionId,
+        value.generation,
+        value.compositionRevision,
+        value.featureStateRefs.map((ref) => [ref.featureId, ref.scope, ref.version]),
+      ]);
+    }
+    case 'hook.effect.recorded': {
+      const value = normalized.payload as HookEffectRecordedPayload;
+      return JSON.stringify([
+        value.hookName,
+        value.effect,
+        [value.target.kind, value.target.id],
+        value.compositionRevision,
+        value.detail,
+        value.sessionId,
+        value.generation,
+      ]);
+    }
     case 'thread.archived':
       return '{}';
   }
@@ -589,7 +1354,7 @@ function materializeFact(fields: {
   if (!normalized.ok) {
     throw new ThreadOwnedValidationError('invalid_event', `cannot materialize fact: ${normalized.message}`);
   }
-  const payload = Object.freeze({ ...(normalized.payload as Record<string, unknown>) });
+  const payload = deepFreezeValue({ ...(normalized.payload as Record<string, unknown>) });
   return Object.freeze({
     threadId: fields.threadId,
     position: fields.position,
@@ -725,6 +1490,464 @@ function checkRuntimeBoundAuthority(
   return { ok: true };
 }
 
+function collectFeatureVersions(
+  state: ThreadEventFoldState,
+  featureId: string,
+  scope: string,
+): FeatureStateVersionFoldState[] {
+  return state.featureStateVersions.filter(
+    (version) => version.featureId === featureId && version.scope === scope,
+  );
+}
+
+function hasFeatureInOtherScope(
+  state: ThreadEventFoldState,
+  featureId: string,
+  scope: string,
+): boolean {
+  return state.featureStateVersions.some(
+    (version) => version.featureId === featureId && version.scope !== scope,
+  );
+}
+
+function frozenCompositionRevision(
+  payload: CompositionRevisionCommittedPayload | CompositionRevisionStagedPayload,
+): CompositionRevision {
+  return deepFreezeValue({
+    revision: payload.revision,
+    digest: payload.digest,
+    declaredVersions: payload.declaredVersions.map((item) => ({
+      name: item.name,
+      version: item.version,
+    })),
+    implementationIdentity: payload.implementationIdentity,
+    behaviorIdentity: payload.behaviorIdentity,
+    axSurface: payload.axSurface.map((item) => ({
+      name: item.name,
+      description: item.description,
+      parameters: item.parameters,
+      returnContract: item.returnContract,
+    })),
+  });
+}
+
+function applyFeatureStateCaptured(
+  state: ThreadEventFoldState,
+  value: FeatureStateCapturedPayload,
+  where: string,
+): ApplyStateResult {
+  const authority = checkRuntimeBoundAuthority(
+    state,
+    value.source.generation,
+    value.source.sessionId,
+    where,
+  );
+  if (!authority.ok) return authority;
+  const versions = collectFeatureVersions(state, value.featureId, value.scope);
+  const last = versions.length > 0 ? versions[versions.length - 1] : null;
+  const expectedVersion = last === null ? 1 : last.version + 1;
+  if (value.version !== expectedVersion) {
+    return {
+      ok: false,
+      reason: 'feature_state_conflict',
+      message: `${where} captures version ${value.version} for "${value.featureId}/${value.scope}", expected ${expectedVersion}`,
+    };
+  }
+  const expectedParent = last === null ? null : last.version;
+  if (value.parentVersion !== expectedParent) {
+    return {
+      ok: false,
+      reason: 'feature_state_parent_missing',
+      message: `${where} captures version ${value.version} with parent ${describeValue(value.parentVersion)}, expected ${
+        describeValue(expectedParent)
+      }`,
+    };
+  }
+  const source = Object.freeze({ ...value.source });
+  const snapshot = deepFreezeValue(value.snapshot);
+  state.featureStateVersions.push({
+    featureId: value.featureId,
+    scope: value.scope,
+    version: value.version,
+    parentVersion: value.parentVersion,
+    source,
+    restoreReason: value.restoreReason,
+    snapshot,
+  });
+  state.featureStateViews.set(featureStateKey(value.featureId, value.scope), {
+    featureId: value.featureId,
+    scope: value.scope,
+    status: 'live',
+    version: value.version,
+    source,
+    reason: value.restoreReason,
+    detail: null,
+    actor: Object.freeze({ sessionId: value.source.sessionId, generation: value.source.generation }),
+  });
+  return { ok: true };
+}
+
+function applyFeatureStateRestored(
+  state: ThreadEventFoldState,
+  value: FeatureStateRestoredPayload,
+  where: string,
+): ApplyStateResult {
+  const authority = checkRuntimeBoundAuthority(state, value.generation, value.sessionId, where);
+  if (!authority.ok) return authority;
+  const key = featureStateKey(value.featureId, value.scope);
+  const actor = Object.freeze({ sessionId: value.sessionId, generation: value.generation });
+  if (value.status === 'stateless') {
+    state.featureStateViews.set(key, {
+      featureId: value.featureId,
+      scope: value.scope,
+      status: 'stateless',
+      version: null,
+      source: null,
+      reason: value.restoreReason,
+      detail: value.detail,
+      actor,
+    });
+    return { ok: true };
+  }
+  const versions = collectFeatureVersions(state, value.featureId, value.scope);
+  if (versions.length === 0) {
+    if (hasFeatureInOtherScope(state, value.featureId, value.scope)) {
+      return {
+        ok: false,
+        reason: 'feature_state_scope_mismatch',
+        message: `${where} restores feature "${value.featureId}" scope "${value.scope}" which has no captured versions`,
+      };
+    }
+    return {
+      ok: false,
+      reason: 'feature_state_not_found',
+      message: `${where} restores feature "${value.featureId}/${value.scope}" which has no captured versions`,
+    };
+  }
+  if (value.version === null) {
+    return {
+      ok: false,
+      reason: 'invalid_event',
+      message: `${where} restores feature "${value.featureId}/${value.scope}" without a version`,
+    };
+  }
+  const target = versions.find((version) => version.version === value.version);
+  if (!target) {
+    return {
+      ok: false,
+      reason: 'feature_state_not_found',
+      message: `${where} restores missing feature state version ${value.version} for "${value.featureId}/${value.scope}"`,
+    };
+  }
+  if (
+    value.source === null
+    || value.source.sessionId !== target.source.sessionId
+    || value.source.generation !== target.source.generation
+  ) {
+    return {
+      ok: false,
+      reason: 'feature_state_source_missing',
+      message: `${where} restores feature state version ${target.version} without matching source`,
+    };
+  }
+  for (let number = target.version; number >= 1; number--) {
+    const entry = versions.find((version) => version.version === number);
+    if (!entry) {
+      return {
+        ok: false,
+        reason: 'feature_state_parent_missing',
+        message: `${where} restores feature state version ${target.version} with missing version ${number}`,
+      };
+    }
+    const expectedParent = number === 1 ? null : number - 1;
+    if (entry.parentVersion !== expectedParent) {
+      return {
+        ok: false,
+        reason: 'feature_state_parent_missing',
+        message: `${where} restores feature state version ${target.version} with broken parent chain at version ${number}`,
+      };
+    }
+  }
+  if (value.status === 'restored') {
+    state.featureStateViews.set(key, {
+      featureId: value.featureId,
+      scope: value.scope,
+      status: 'restored',
+      version: target.version,
+      source: Object.freeze({ ...target.source }),
+      reason: value.restoreReason,
+      detail: value.detail,
+      actor,
+    });
+  } else {
+    state.featureStateViews.set(key, {
+      featureId: value.featureId,
+      scope: value.scope,
+      status: value.status,
+      version: null,
+      source: null,
+      reason: value.restoreReason,
+      detail: value.detail,
+      actor,
+    });
+  }
+  return { ok: true };
+}
+
+function applyCompositionRevisionStaged(
+  state: ThreadEventFoldState,
+  value: CompositionRevisionStagedPayload,
+  where: string,
+): ApplyStateResult {
+  const authority = checkRuntimeBoundAuthority(state, value.generation, value.sessionId, where);
+  if (!authority.ok) return authority;
+  if (state.compositionCandidate !== null) {
+    return {
+      ok: false,
+      reason: 'composition_candidate_active',
+      message: `${where} stages a composition candidate while revision ${state.compositionCandidate.revision} is still pending`,
+    };
+  }
+  const effective = state.compositionRevisions.length > 0
+    ? state.compositionRevisions[state.compositionRevisions.length - 1]
+    : null;
+  if (effective === null) {
+    return {
+      ok: false,
+      reason: 'composition_revision_not_ready',
+      message: `${where} stages a composition candidate before an effective composition revision exists`,
+    };
+  }
+  if (value.revision !== effective.revision + 1) {
+    return {
+      ok: false,
+      reason: 'composition_revision_conflict',
+      message: `${where} stages composition revision ${value.revision}, expected ${effective.revision + 1}`,
+    };
+  }
+  state.compositionCandidate = frozenCompositionRevision(value);
+  return { ok: true };
+}
+
+function applyCompositionRevisionCommitted(
+  state: ThreadEventFoldState,
+  value: CompositionRevisionCommittedPayload,
+  where: string,
+): ApplyStateResult {
+  const authority = checkRuntimeBoundAuthority(state, value.generation, value.sessionId, where);
+  if (!authority.ok) return authority;
+  const effective = state.compositionRevisions.length > 0
+    ? state.compositionRevisions[state.compositionRevisions.length - 1]
+    : null;
+  if (effective === null) {
+    if (value.revision !== 1) {
+      return {
+        ok: false,
+        reason: 'composition_revision_conflict',
+        message: `${where} must bootstrap composition revision 1, got ${value.revision}`,
+      };
+    }
+    if (state.compositionCandidate !== null) {
+      return {
+        ok: false,
+        reason: 'composition_candidate_mismatch',
+        message: `${where} cannot commit a candidate before the initial composition revision`,
+      };
+    }
+    state.compositionRevisions.push(frozenCompositionRevision(value));
+    return { ok: true };
+  }
+  const candidate = state.compositionCandidate;
+  if (candidate === null) {
+    return {
+      ok: false,
+      reason: 'composition_candidate_not_staged',
+      message: `${where} commits composition revision ${value.revision} without a staged candidate`,
+    };
+  }
+  if (candidate.revision !== value.revision || candidate.digest !== value.digest) {
+    return {
+      ok: false,
+      reason: 'composition_candidate_mismatch',
+      message: `${where} commits composition revision ${value.revision} which does not match staged candidate`,
+    };
+  }
+  state.compositionRevisions.push(frozenCompositionRevision(value));
+  state.compositionCandidate = null;
+  return { ok: true };
+}
+
+function applyCompositionRevisionRolledBack(
+  state: ThreadEventFoldState,
+  value: CompositionRevisionRolledBackPayload,
+  where: string,
+): ApplyStateResult {
+  const authority = checkRuntimeBoundAuthority(state, value.generation, value.sessionId, where);
+  if (!authority.ok) return authority;
+  const candidate = state.compositionCandidate;
+  if (candidate === null) {
+    return {
+      ok: false,
+      reason: 'composition_candidate_not_staged',
+      message: `${where} rolls back composition candidate ${value.revision} without a staged candidate`,
+    };
+  }
+  if (candidate.revision !== value.revision || candidate.digest !== value.digest) {
+    return {
+      ok: false,
+      reason: 'composition_candidate_mismatch',
+      message: `${where} rolls back composition candidate ${value.revision} which does not match staged candidate`,
+    };
+  }
+  state.compositionRollbacks.push({
+    revision: value.revision,
+    digest: value.digest,
+    reason: value.reason,
+  });
+  state.compositionCandidate = null;
+  return { ok: true };
+}
+
+function applyDecisionRecorded(
+  state: ThreadEventFoldState,
+  value: DecisionRecordedPayload,
+  where: string,
+  eventId: string,
+): ApplyStateResult {
+  const authority = checkRuntimeBoundAuthority(state, value.generation, value.sessionId, where);
+  if (!authority.ok) return authority;
+  if (state.decisionIds.has(value.decisionId)) {
+    return {
+      ok: false,
+      reason: 'decision_conflict',
+      message: `${where} reuses decisionId "${value.decisionId}"`,
+    };
+  }
+  const effective = state.compositionRevisions.length > 0
+    ? state.compositionRevisions[state.compositionRevisions.length - 1]
+    : null;
+  if (effective === null) {
+    return {
+      ok: false,
+      reason: 'composition_revision_not_ready',
+      message: `${where} records a decision before an effective composition revision exists`,
+    };
+  }
+  if (value.compositionRevision !== effective.revision) {
+    return {
+      ok: false,
+      reason: 'composition_revision_mismatch',
+      message: `${where} records decision with composition revision ${value.compositionRevision}, effective is ${effective.revision}`,
+    };
+  }
+  for (const ref of value.featureStateRefs) {
+    const versions = collectFeatureVersions(state, ref.featureId, ref.scope);
+    if (versions.length === 0) {
+      if (hasFeatureInOtherScope(state, ref.featureId, ref.scope)) {
+        return {
+          ok: false,
+          reason: 'feature_state_scope_mismatch',
+          message: `${where} decision references feature "${ref.featureId}" scope "${ref.scope}" with no captured versions`,
+        };
+      }
+      return {
+        ok: false,
+        reason: 'feature_state_not_found',
+        message: `${where} decision references missing feature state "${ref.featureId}/${ref.scope}"`,
+      };
+    }
+    const version = versions.find((candidate) => candidate.version === ref.version);
+    if (!version) {
+      return {
+        ok: false,
+        reason: 'feature_state_not_found',
+        message: `${where} decision references missing feature state version ${ref.version} for "${ref.featureId}/${ref.scope}"`,
+      };
+    }
+    const view = state.featureStateViews.get(featureStateKey(ref.featureId, ref.scope));
+    if (!view) {
+      return {
+        ok: false,
+        reason: 'feature_state_view_unavailable',
+        message: `${where} decision references feature state "${ref.featureId}/${ref.scope}" without a proven view`,
+      };
+    }
+    const effectiveView = resolveFeatureStateView(state, view);
+    if (
+      (effectiveView.status !== 'live' && effectiveView.status !== 'restored')
+      || effectiveView.version !== ref.version
+      || effectiveView.source === null
+      || effectiveView.source.sessionId !== version.source.sessionId
+      || effectiveView.source.generation !== version.source.generation
+    ) {
+      return {
+        ok: false,
+        reason: 'feature_state_view_unavailable',
+        message: `${where} decision references feature state "${ref.featureId}/${ref.scope}" whose view is not continuous (${effectiveView.status})`,
+      };
+    }
+  }
+  state.decisionIds.add(value.decisionId);
+  state.decisions.push({
+    decisionId: value.decisionId,
+    sessionId: value.sessionId,
+    generation: value.generation,
+    compositionRevision: value.compositionRevision,
+    featureStateRefs: value.featureStateRefs.map((ref) => ({
+      featureId: ref.featureId,
+      scope: ref.scope,
+      version: ref.version,
+    })),
+    eventId,
+  });
+  return { ok: true };
+}
+
+function applyHookEffectRecorded(
+  state: ThreadEventFoldState,
+  value: HookEffectRecordedPayload,
+  where: string,
+  eventId: string,
+): ApplyStateResult {
+  const authority = checkRuntimeBoundAuthority(state, value.generation, value.sessionId, where);
+  if (!authority.ok) return authority;
+  const effective = state.compositionRevisions.length > 0
+    ? state.compositionRevisions[state.compositionRevisions.length - 1]
+    : null;
+  if (effective === null) {
+    return {
+      ok: false,
+      reason: 'composition_revision_not_ready',
+      message: `${where} records a behavior hook effect before an effective composition revision exists`,
+    };
+  }
+  if (value.compositionRevision !== effective.revision) {
+    return {
+      ok: false,
+      reason: 'composition_revision_mismatch',
+      message: `${where} records hook effect with composition revision ${value.compositionRevision}, effective is ${effective.revision}`,
+    };
+  }
+  if (value.target.kind === 'decision' && !state.decisionIds.has(value.target.id)) {
+    return {
+      ok: false,
+      reason: 'hook_target_not_found',
+      message: `${where} records hook effect for missing decision "${value.target.id}"`,
+    };
+  }
+  state.hookEffects.push({
+    hookName: value.hookName,
+    effect: value.effect,
+    target: Object.freeze({ ...value.target }),
+    compositionRevision: value.compositionRevision,
+    detail: deepFreezeValue(value.detail),
+    sessionId: value.sessionId,
+    generation: value.generation,
+    eventId,
+  });
+  return { ok: true };
+}
+
 /**
  * 单一状态迁移/输入校验实现：scan 与 commit 共用，避免两处判定漂移。
  * 仅在成功路径修改 state；输入冲突与消费失败在修改前返回。
@@ -734,6 +1957,7 @@ function applyPayloadToState(
   kind: ThreadEventKind,
   payload: PayloadOfKind,
   where: string,
+  eventId: string,
 ): ApplyStateResult {
   switch (kind) {
     case 'thread.created': {
@@ -1137,6 +2361,44 @@ function applyPayloadToState(
       state.pendingInputIds.delete(value.inputId);
       return { ok: true };
     }
+    case 'feature.state.captured': {
+      return applyFeatureStateCaptured(state, payload as FeatureStateCapturedPayload, where);
+    }
+    case 'feature.state.restored': {
+      return applyFeatureStateRestored(state, payload as FeatureStateRestoredPayload, where);
+    }
+    case 'composition.revision.staged': {
+      return applyCompositionRevisionStaged(
+        state,
+        payload as CompositionRevisionStagedPayload,
+        where,
+      );
+    }
+    case 'composition.revision.committed': {
+      return applyCompositionRevisionCommitted(
+        state,
+        payload as CompositionRevisionCommittedPayload,
+        where,
+      );
+    }
+    case 'composition.revision.rolled_back': {
+      return applyCompositionRevisionRolledBack(
+        state,
+        payload as CompositionRevisionRolledBackPayload,
+        where,
+      );
+    }
+    case 'decision.recorded': {
+      return applyDecisionRecorded(state, payload as DecisionRecordedPayload, where, eventId);
+    }
+    case 'hook.effect.recorded': {
+      return applyHookEffectRecorded(
+        state,
+        payload as HookEffectRecordedPayload,
+        where,
+        eventId,
+      );
+    }
     case 'thread.archived': {
       state.archived = true;
       state.succession = null;
@@ -1281,26 +2543,18 @@ export function applyCommittedFactToState(
 
   if (current === null) {
     const createdPayload = normalized.payload as ThreadCreatedPayload;
-    const state: ThreadEventFoldState = {
-      threadId: factThreadId,
-      headSessionId: createdPayload.initialSessionId,
-      generation: createdPayload.generation,
-      runtimeStatus: 'running',
-      archived: false,
-      succession: null,
-      usedSuccessionIds: new Set<string>(),
-      historicalSessionIds: new Set<string>(),
-      pendingInputIds: new Set<string>(),
-      acceptedInputIds: new Set<string>(),
-      toolCalls: new Map(),
-      eventIds: new Set<string>([fact.eventId]),
-      idempotencyKeys: new Set<string>([fact.idempotencyKey]),
-      factsByIdempotencyKey: new Map<string, EventEnvelope>([[fact.idempotencyKey, fact]]),
-    };
+    const state = createEmptyFoldState(
+      factThreadId,
+      createdPayload.initialSessionId,
+      createdPayload.generation,
+    );
+    state.eventIds.add(fact.eventId);
+    state.idempotencyKeys.add(fact.idempotencyKey);
+    state.factsByIdempotencyKey.set(fact.idempotencyKey, fact);
     return { ok: true, fact, state };
   }
 
-  const applied = applyPayloadToState(current, kind, normalized.payload, where);
+  const applied = applyPayloadToState(current, kind, normalized.payload, where, fact.eventId);
   if (!applied.ok) {
     return { ok: false, reason: applied.reason, message: applied.message };
   }
@@ -1518,24 +2772,22 @@ export function commitThreadEvent(
 
   if (state === null) {
     const createdPayload = payload as ThreadCreatedPayload;
-    state = {
-      threadId: fact.threadId,
-      headSessionId: createdPayload.initialSessionId,
-      generation: createdPayload.generation,
-      runtimeStatus: 'running',
-      archived: false,
-      succession: null,
-      usedSuccessionIds: new Set<string>(),
-      historicalSessionIds: new Set<string>(),
-      pendingInputIds: new Set<string>(),
-      acceptedInputIds: new Set<string>(),
-      toolCalls: new Map(),
-      eventIds: new Set<string>([fact.eventId]),
-      idempotencyKeys: new Set<string>([fact.idempotencyKey]),
-      factsByIdempotencyKey: new Map<string, EventEnvelope>([[fact.idempotencyKey, fact]]),
-    };
+    state = createEmptyFoldState(
+      fact.threadId,
+      createdPayload.initialSessionId,
+      createdPayload.generation,
+    );
+    state.eventIds.add(fact.eventId);
+    state.idempotencyKeys.add(fact.idempotencyKey);
+    state.factsByIdempotencyKey.set(fact.idempotencyKey, fact);
   } else {
-    const applied = applyPayloadToState(state, kind, payload, `position ${expectedPosition}`);
+    const applied = applyPayloadToState(
+      state,
+      kind,
+      payload,
+      `position ${expectedPosition}`,
+      eventId,
+    );
     if (!applied.ok) {
       return reject(applied.reason, applied.message);
     }

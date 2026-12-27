@@ -6,8 +6,13 @@
  */
 
 import type {
+  CompositionRevisionSpec,
   EventEnvelope,
+  FeatureStateSource,
+  FeatureStateVersionRef,
   FrameworkControlProjection,
+  HookBehaviorEffect,
+  HookEffectTarget,
   RuntimeRecoveredPayload,
   RuntimeStatus,
   RuntimeStoppedPayload,
@@ -29,6 +34,7 @@ import type {
 } from '../../src/core/thread-owned/index.js';
 import {
   commitThreadEvent,
+  compositionRevisionDigest,
   rebuildFrameworkControlProjection,
   validateCommittedPrefix,
 } from '../../src/core/thread-owned/index.js';
@@ -157,6 +163,162 @@ export function successionFailed(
     reason: options.reason ?? 'test-failure',
   };
   return buildRequest(options, 'succession.failed', payload as unknown as Record<string, unknown>);
+}
+
+export function featureStateCaptured(
+  options: RequestOptions & {
+    featureId?: string;
+    scope?: string;
+    version: number;
+    parentVersion: number | null;
+    source: FeatureStateSource;
+    restoreReason?: string;
+    snapshot: unknown;
+  },
+): ThreadEventCommitRequest {
+  return buildRequest(options, 'feature.state.captured', {
+    featureId: options.featureId ?? 'feature-a',
+    scope: options.scope ?? 'thread-scope',
+    version: options.version,
+    parentVersion: options.parentVersion,
+    source: {
+      sessionId: options.source.sessionId,
+      generation: options.source.generation,
+    },
+    restoreReason: options.restoreReason ?? 'captured',
+    snapshot: options.snapshot,
+  });
+}
+
+export function featureStateRestored(
+  options: RequestOptions & {
+    featureId?: string;
+    scope?: string;
+    version: number | null;
+    source: FeatureStateSource | null;
+    restoreReason?: string;
+    status: 'restored' | 'unproven' | 'stateless' | 'migration_failed';
+    detail: string | null;
+    sessionId: string;
+    generation: number;
+  },
+): ThreadEventCommitRequest {
+  return buildRequest(options, 'feature.state.restored', {
+    featureId: options.featureId ?? 'feature-a',
+    scope: options.scope ?? 'thread-scope',
+    version: options.version,
+    source:
+      options.source === null
+        ? null
+        : { sessionId: options.source.sessionId, generation: options.source.generation },
+    restoreReason: options.restoreReason ?? 'restore',
+    status: options.status,
+    detail: options.detail,
+    sessionId: options.sessionId,
+    generation: options.generation,
+  });
+}
+
+export function compositionRevisionStaged(
+  options: RequestOptions & {
+    revision: number;
+    spec: CompositionRevisionSpec;
+    sessionId: string;
+    generation: number;
+  },
+): ThreadEventCommitRequest {
+  return buildRequest(options, 'composition.revision.staged', {
+    revision: options.revision,
+    digest: compositionRevisionDigest(options.spec),
+    declaredVersions: options.spec.declaredVersions,
+    implementationIdentity: options.spec.implementationIdentity,
+    behaviorIdentity: options.spec.behaviorIdentity,
+    axSurface: options.spec.axSurface,
+    sessionId: options.sessionId,
+    generation: options.generation,
+  });
+}
+
+export function compositionRevisionCommitted(
+  options: RequestOptions & {
+    revision: number;
+    spec: CompositionRevisionSpec;
+    sessionId: string;
+    generation: number;
+  },
+): ThreadEventCommitRequest {
+  return buildRequest(options, 'composition.revision.committed', {
+    revision: options.revision,
+    digest: compositionRevisionDigest(options.spec),
+    declaredVersions: options.spec.declaredVersions,
+    implementationIdentity: options.spec.implementationIdentity,
+    behaviorIdentity: options.spec.behaviorIdentity,
+    axSurface: options.spec.axSurface,
+    sessionId: options.sessionId,
+    generation: options.generation,
+  });
+}
+
+export function compositionRevisionRolledBack(
+  options: RequestOptions & {
+    revision: number;
+    digest: string;
+    reason?: string;
+    sessionId: string;
+    generation: number;
+  },
+): ThreadEventCommitRequest {
+  return buildRequest(options, 'composition.revision.rolled_back', {
+    revision: options.revision,
+    digest: options.digest,
+    reason: options.reason ?? 'rolled-back',
+    sessionId: options.sessionId,
+    generation: options.generation,
+  });
+}
+
+export function decisionRecorded(
+  options: RequestOptions & {
+    decisionId: string;
+    sessionId: string;
+    generation: number;
+    compositionRevision: number;
+    featureStateRefs: readonly FeatureStateVersionRef[];
+  },
+): ThreadEventCommitRequest {
+  return buildRequest(options, 'decision.recorded', {
+    decisionId: options.decisionId,
+    sessionId: options.sessionId,
+    generation: options.generation,
+    compositionRevision: options.compositionRevision,
+    featureStateRefs: options.featureStateRefs.map((ref) => ({
+      featureId: ref.featureId,
+      scope: ref.scope,
+      version: ref.version,
+    })),
+  });
+}
+
+export function hookEffectRecorded(
+  options: RequestOptions & {
+    hookName?: string;
+    effect: HookBehaviorEffect | 'observe';
+    target: HookEffectTarget;
+    compositionRevision: number;
+    detail: unknown;
+    sessionId: string;
+    generation: number;
+  },
+): ThreadEventCommitRequest {
+  return buildRequest(options, 'hook.effect.recorded', {
+    hookName: options.hookName ?? 'hook-a',
+    effect: options.effect,
+    target: { kind: options.target.kind, id: options.target.id },
+    compositionRevision: options.compositionRevision,
+    detail: options.detail,
+    sessionId: options.sessionId,
+    generation: options.generation,
+  });
 }
 
 export function threadArchived(options: RequestOptions): ThreadEventCommitRequest {

@@ -192,6 +192,8 @@
 
 > WO-04 Runtime 恢复、世代 fence 与工具三态的实现契约、快照格式 v4 与限制见 [Runtime 恢复与工具三态契约](agentdev-030-runtime-tool-contract.md)。WO-04 已提供 INV-001、003、010、011 的 Core 侧局部证据：真实可调用的 `recoverThreadRuntime` / `ThreadRuntime` / `executeToolCall` / `reconcileToolCall` / `deliverToolResult` 接口，崩溃/停机恢复生成新 generation 且保持 Thread、当前 Session、Inbox 与接续候选；完整世代隔离覆盖输入、接续、工具、停止与竞争恢复（竞争唯一胜者、迟到旧代请求 `stale_generation` 且不写账本）；工具执行、结果持久化与模型交付证据分离，`unknown` 仅能由能力方核对证据显式收敛，禁止静默重做；真实子进程屏障覆盖副作用前/执行中/生效后存结果前/存结果后交付前/交付后确认前崩溃，外部副作用计数与调用日志位于账本之外并逐项对照，另有独立 reference 与真实 store 两组 fast-check。这些证据可用于 V3 与 V6 场景 3 的 Core 侧部分，但仍不改变上表性质卡片状态，也不提前标记 `verified`：未执行 WO-08 长链路验收，未复跑 TLC（由派发方负责），未覆盖 WO-06 Binding/branch 与宿主认证/租约。
 
+> WO-05 Feature 状态版本、Feature State View、装配四维身份、热重载回退、决策回指与行为 Hook 关联的实现契约与限制见 [Feature 状态与装配历史契约](agentdev-030-feature-composition-contract.md)。WO-05 已提供 INV-008、012、013、014 的 Core 侧局部证据：真实可调用的 `ThreadFeatureComposition` 接口（捕获/迁移恢复、候选 stage→验证提交/回退、决策记录、行为 Hook 记录）与 `ThreadEventStore` 只读投影；恢复事件携带 featureId、scope、version、source、父版本、restore reason，错误 scope / 缺来源拒绝、缺父版本/无适配器/迁移失败/无状态显式降级，接续或 Runtime 恢复换代后上下文变化自动降级为 `unproven` 且旧代写入 `stale_generation`；四维内容分别变更得到不同摘要与 revision，历史决策解析当时的 CompositionRevision 保持不变；行为 Hook 的允许/拒绝/改写/异常/重试关联具体决策或工具调用，纯观察不落事实；值快照/嵌套 detail 深拷贝冻结并按次克隆，另有独立 reference 与真实 store 两组 fast-check、重启与旧代证据。这些证据可用于 V4 与 V6 场景 4、5 的 Core 侧部分，但仍不改变上表性质卡片状态，也不提前标记 `verified`：未执行 WO-08 长链路验收，未复跑 TLC（由派发方负责），未覆盖 WO-06 Binding/branch、WO-07 官方包接入与宿主认证/租约。
+
 | 性质 | 已检查的有限模型关系 | 实现性质测试的独立判据 | 工单 / V6 场景 |
 |---|---|---|---|
 | INV-001 | ThreadSuccession、RuntimeRecovery、ThreadOwnedPersistence：身份保持 | 每次切换后用初始 Thread ID 回查输入与外部工作 | WO-03、04、06 / 1、3、6 |

@@ -123,7 +123,7 @@
 
 ## WO-17：ThreadHost 观测接口与通知通道（O1）
 
-**状态**：待派发。计划：[ThreadHost 观测面对标计划](../plans/2026-12-28-agentdev-030-thread-observation-alignment-plan.md) §3、§4.1、§4.3、§6 O1。
+**状态**：已完成并验收，提交 `62d1672`；证据见 [WO-17 验收报告](../reference/agentdev-030-wo17-acceptance-report.md)。计划：[ThreadHost 观测面对标计划](../plans/2026-12-28-agentdev-030-thread-observation-alignment-plan.md) §3、§4.1、§4.3、§6 O1。
 
 **目标**：给 `ThreadHostOptions` 加 `observer`（`onNotification` / `onSessionEvent` / `onExecutionStatus` + `scope`），实现 O1 的通知与执行状态通道。
 

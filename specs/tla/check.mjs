@@ -5,9 +5,11 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
+// Each fault is [expectedProperty, exactSourceLine, replacement]. The source
+// line must occur exactly once in the model so the injection site is unambiguous.
 const cases = {
   ThreadSuccession: [
-    ['NoInputLoss', 'UNCHANGED <<accepted, inbox, consumed>>', "inbox' = {} /\\ UNCHANGED <<accepted, consumed>>"],
+    ['NoInputLoss', "inbox' = {} /\\ UNCHANGED <<accepted, consumed>>", "inbox' = {} /\\ UNCHANGED <<accepted, inbox, consumed>>"],
     ['CommitBoundary', 'Commit ==\n  /\\ phase = "ready"', 'Commit ==\n  /\\ phase # "open"'],
   ],
   RuntimeRecovery: [
@@ -27,7 +29,19 @@ const cases = {
       'Append(decisions, [rev |-> 1, state |-> view])'],
   ],
   ThreadOwnedPersistence: [
-    ['Isolation', '!["branch"] = Initial("branch")', '!["branch"] = Initial("branch"), !["root"].phase = "preparing"'],
+    ['Isolation', '["branch"] = Initial("branch")', '["branch"] = Initial("branch"), ["root"].phase = "preparing"'],
+  ],
+  MessageBlocks: [
+    // Re-committing an existing block: the ledger-level form of "restart
+    // regenerated the blockId".
+    ['StableIdentity', "  /\\ ~ HasCommit(ledger, b)\n", ''],
+    // Deriving from sources not yet committed: a dangling derivedFrom.
+    ['OriginAcyclic', "  /\\ \\A b \\in from : HasCommit(ledger, b)\n", ''],
+    // Rebuilder that ignores retire facts: a decision cites a block that
+    // was already hidden when the decision was taken.
+    ['DecisionReconstructible',
+      "IsCommit(xs, k) /\\ ~ \\E j \\in 1..n : xs[j].kind = \"retire\" /\\ xs[j].block = xs[k].block",
+      "IsCommit(xs, k)"],
   ],
 };
 const args = process.argv.slice(2);

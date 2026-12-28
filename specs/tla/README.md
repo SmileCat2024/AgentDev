@@ -4,15 +4,18 @@
 
 ## 复跑
 
-使用 Node.js、PATH 中的 Java 和本机 `tla2tools.jar`。在仓库根目录设置 `TLA2TOOLS_JAR` 指向 jar 文件（Windows 用 `C:/...` 形式）。无需安装 npm 依赖。
+使用 Node.js、PATH 中的 Java 和本机 `tla2tools.jar`。`TLA2TOOLS_JAR` 指向 jar 文件（Windows 用 `C:/...` 形式），它不是仓库配置，每个会话需自行设置。无需安装 npm 依赖。
+
+jar 由 TLA+ VS Code 插件安装，位于 `%USERPROFILE%\.local\share\tlaplus\<版本>\tla2tools.jar`。该路径不存在时，在 `%USERPROFILE%\.local\share` 下按 `tla2tools*.jar` 查找。
 
 ```sh
+export TLA2TOOLS_JAR="C:/Users/<user>/.local/share/tlaplus/<version>/tla2tools.jar"
 node specs/tla/check.mjs
 node specs/tla/check.mjs --controls
 node specs/tla/check.mjs --controls EventProjection RuntimeRecovery
 ```
 
-默认运行 `ThreadSuccession`、`RuntimeRecovery`、`ToolOutcome`、`EventProjection`、`FeatureReferences` 和联合模型 `ThreadOwnedPersistence`。每个模型及同名配置单独复制到临时目录，用一个 Java 进程做广度优先检查。`--controls` 在原模型之外再逐个运行故意修改的副本。源文件不变。任一原模型未正常完成、队列未清空、故障未命中指定性质或运行环境错误，整批都不能通过。
+默认运行 `ThreadSuccession`、`RuntimeRecovery`、`ToolOutcome`、`EventProjection`、`FeatureReferences`、联合模型 `ThreadOwnedPersistence` 和消息块模型 `MessageBlocks`。每个模型及同名配置单独复制到临时目录，用一个 Java 进程做广度优先检查。`--controls` 在原模型之外再逐个运行故意修改的副本。源文件不变。任一原模型未正常完成、队列未清空、故障未命中指定性质或运行环境错误，整批都不能通过。
 
 ## 如何读结果
 

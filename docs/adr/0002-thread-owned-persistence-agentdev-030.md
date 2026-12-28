@@ -1,7 +1,7 @@
 # ADR-0002：Thread-Owned Persistence 作为 AgentDev 0.3.0 内核契约
 
 - 日期：2026-12-27
-- 状态：Proposed（Feature 状态与装配历史已实现；消息块 Thread 化尚未实现；物理后端仍不是长期契约）
+- 状态：Proposed（Feature 状态、装配历史与消息块 Core 逻辑闭环已完成既定范围；物理后端仍不是长期契约，Claw 接入尚未开始）
 - 范围：AgentDev Core、官方运行包和 Core 公共契约
 - 上位文档：[AgentDevClaw-0.3.0 ADR-0079](../../../AgentDevClaw-0.3.0/docs/adr/0079-thread-owned-persistence-agentdev-030.md)
 

@@ -2,7 +2,7 @@
 
 - 适用范围：AgentDev Core、官方运行包和 Core 直接承诺的宿主适配边界
 - 上位依据：AgentDevClaw-0.3.0 `docs/adr/0079-thread-owned-persistence-agentdev-030.md`
-- 状态：既有 15 条生命周期、账本、恢复、工具、Feature、装配和 Binding 规则已完成其既定范围；消息块 Thread 化规则新增但尚未实现。有限模型和既有实现证据不能覆盖消息块身份、来源关系或 Session surface。既有证据见[模型矩阵](../plans/2026-12-27-agentdev-030-tla-model-matrix.md)与[WO-08 验收报告](agentdev-030-wo08-acceptance-report.md)。
+- 状态：既有 15 条生命周期、账本、恢复、工具、Feature、装配和 Binding 规则已完成其既定范围；INV-016 至 INV-019 的消息块 Thread 化规则已完成 Core 逻辑闭环与阶段验收。模型、实现性质、长链路和进程故障证据见[模型矩阵](../plans/2026-12-27-agentdev-030-tla-model-matrix.md)、[WO-08 验收报告](agentdev-030-wo08-acceptance-report.md)与[WO-11 验收报告](agentdev-030-wo11-acceptance-report.md)。
 
 本文档把上位 ADR 的架构不变量整理为可执行的性质卡片。它不定义具体表结构，也不把当前实现当成契约。每张卡片都必须在实现后补充测试文件、模型配置、结果和提交引用。
 
@@ -163,7 +163,7 @@
 - **反例**：重启后同一已提交块的身份变化，或两个 Thread 通过可变 block 共享状态。
 - **依据**：AgentDevClaw ADR-0079 D11；消息块缺口调查 §5。
 - **测试层级**：TLA+ 或参考模型、实现性质测试、长链路恢复。
-- **状态**：blocked（当前 Core 只有 `Message[]` / `ContextSnapshot`，尚无 Thread 级 block 身份）。
+- **状态**：verified（WO-10/WO-11 的实现性质、独立判据、长链路和进程故障证据）。
 
 ### INV-017：Session surface 可重建
 
@@ -174,7 +174,7 @@
 - **反例**：相同事实前缀重建出不同 surface，或模型请求使用未记录的块。
 - **依据**：AgentDevClaw ADR-0079 D3、D11；消息块缺口调查 §3。
 - **测试层级**：参考模型、实现性质测试、供应商编译契约、长链路。
-- **状态**：blocked。
+- **状态**：verified（WO-10/WO-11 的实现性质、独立判据、长链路和进程故障证据）。
 
 ### INV-018：消息块来源关系守恒
 
@@ -185,7 +185,7 @@
 - **反例**：派生块无来源、跨 Thread 来源或来源循环。
 - **依据**：AgentDevClaw ADR-0079 D11；消息块缺口调查 §3.2、§6。
 - **测试层级**：实现性质测试、故障测试、长链路。
-- **状态**：blocked。
+- **状态**：verified（WO-10/WO-11 的实现性质、独立判据、长链路和进程故障证据）。
 
 ### INV-019：决策输入可回指
 
@@ -197,7 +197,7 @@
 - **依据**：AgentDevClaw ADR-0079 D11；消息块缺口调查 §3.1、§6。
 - **设计裁决**：决策记录账本前缀长度而非显式 block ID 列表。显式列表会与重建器产生一致性义务，退化为"增量和过滤一致"；记录前缀后，"决策回指"成为可证伪命题——重建器忽略退役或读越前缀都会被独立写出的期望集合抓住。模型对照 `ff111d7f077d` 验证了这一点。
 - **测试层级**：实现性质测试、故障注入、长链路。
-- **状态**：blocked（模型已通过，实现未开始）。
+- **状态**：verified（WO-10/WO-11 的实现性质、独立判据、长链路和进程故障证据）。
 
 ## 6. 装配与观察
 
@@ -233,9 +233,9 @@
 
 ## 7. 性质覆盖矩阵
 
-> **既有范围收口**：WO-08 完成了生命周期、账本、恢复、工具、Feature 状态、装配、Binding 和官方包的既定范围。该证据不覆盖 ContextBlock 身份、来源关系或 Session surface。INV-016 至 INV-019 当前为 `blocked`；消息块缺口和后续 V7 见[调查报告](../investigations/2026-12-28-agentdev-030-message-block-gap.md)与[验证计划](../plans/2026-12-27-agentdev-030-verification-and-dispatch-plan.md)。
+> **阶段收口**：WO-08 完成生命周期、账本、恢复、工具、Feature 状态、装配、Binding 和官方包的既定范围；WO-10/WO-11 完成 ContextBlock 身份、来源关系、Session surface、接续/精简/恢复/分支长链路与进程故障证据。INV-016 至 INV-019 已标记 `verified`。真实供应商适配、物理后端和 Claw 产品层仍属后续阶段。
 
-下表的模型列只列已经检查的抽象关系，范围见[模型矩阵](../plans/2026-12-27-agentdev-030-tla-model-matrix.md)。右侧是实现和待实现的测试任务，工单见[派发包](../dispatch/agentdev-030-work-order-bundle.md)，场景号对应验证计划 V6/V7。模型结果不改变卡片的 `verified` 状态；INV-016 至 INV-019 在消息块阶段完成前保持 `blocked`。
+下表的模型列只列已经检查的抽象关系，范围见[模型矩阵](../plans/2026-12-27-agentdev-030-tla-model-matrix.md)。右侧是实现测试和后续测试任务，工单见[派发包](../dispatch/agentdev-030-work-order-bundle.md)，场景号对应验证计划 V6/V7。模型结果不单独证明实现；INV-016 至 INV-019 的 `verified` 结论同时依据 WO-10/WO-11 的实现、独立判据、长链路和进程故障证据。
 
 > WO-01 最小事件契约、WO-02 可重启事件存储/快照/故障证据与 WO-03 Session succession 原子协议、重开收口、快照格式 v2 及限制见 [Thread-Owned 事件与存储契约](agentdev-030-thread-owned-event-contract.md)。WO-03 已提供 INV-002、003、009 的 Core 侧纯函数、真实账本/快照/重放（含 `successionId` Thread 内一次尝试唯一与重开后不可重用）、独立 fast-check、固定回归、竞争唯一胜者与真实子进程屏障崩溃证据，可用于 V6 场景 1、2 的局部实现证据；但仍不改变下表性质卡片状态，也不提前标记 `verified`：WO-06（Binding/branch）与 WO-08 长链路复验仍待后续工单。
 

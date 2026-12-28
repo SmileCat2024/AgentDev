@@ -1,7 +1,7 @@
 # AgentDev 0.3.0 消息块 Thread 化缺口调查
 
 - 日期：2026-12-28
-- 状态：重大缺口已确认；消息块基础契约待设计与实现
+- 状态：历史调查已完成；缺口已由 WO-10/WO-11 收口，真实供应商适配与 Claw 接入仍待后续阶段
 - 范围：Thread / Session 上下文事实、消息块身份、来源关系、上下文 surface、接续与恢复
 - 依据：AgentDevClaw-0.3.0 `docs/plans/2026-12-26-thread-owned-persistence-rearchitecture.md` §3.2、§3.3、§5.3、P3、验收标准 3/4/7；AgentDev-0.3.0 当前 Core `Message`、`Context`、`ContextSnapshot`、`session-format` 与 Thread-Owned 实现
 
@@ -18,7 +18,7 @@ AgentDev 0.3.0 已完成 Feature 状态版本与恢复契约，但没有完成�
 - 原始块、摘要块、折叠工具块、替代块之间的状态关系；
 - 接续、精简、恢复后可解释的上下文 surface。
 
-因此，之前把 AgentDev 0.3.0 描述为“Thread 拥有上下文消息块及其来源关系”并把完整阶段标为可进入 Claw 接入，是过度结论。当前应改为：**Feature 状态已完成；消息块基础事实和 Session surface 尚未实现。**
+这份调查确定了消息块逻辑与 Feature 状态之间的边界，并形成了 WO-10/WO-11 的实现范围。当前 Core 已具备 ContextBlock 身份、来源关系、Session surface 和长链路恢复证据；真实供应商适配、物理后端和 Claw 产品层接入仍不属于本阶段。
 
 ## 2. 代码事实
 

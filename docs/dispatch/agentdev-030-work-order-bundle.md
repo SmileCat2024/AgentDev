@@ -2,8 +2,8 @@
 
 - 适用仓库：`D:\code\AgentDev-0.3.0`
 - 上位契约：AgentDevClaw-0.3.0 `docs/adr/0079-thread-owned-persistence-agentdev-030.md`
-- 工单状态：WO-01 至 WO-09 已完成既定范围；Feature 状态、装配历史、工具三态和 Binding 已完成其既定契约。消息块 Thread 化尚未实现，不能把现有 Message/Context 回放当作消息块完成证据；WO-10 起改为消息块逻辑契约、Session surface 和相关验证，物理后端 seam 后置。
-- 规则：每个工单完成后先做阶段验收，再开放依赖它的下一工单；当前调查确认 WO-01 至 WO-09 只证明既有生命周期、Feature 状态、装配、Binding 和当前文件 Adapter，未证明消息块 Thread 化；WO-10/WO-11 先负责消息块逻辑契约与长链路，WO-12 后置为按需的物理后端 seam，Claw 隔离探针另行安排；消息块阶段完成前不进入 Claw Thread-Owned 实际运行链路
+- 工单状态：WO-01 至 WO-11 已完成 AgentDev Core 既定范围；Feature 状态、装配历史、工具三态、Binding 和消息块逻辑闭环已有实现与验证证据。真实供应商适配、物理后端 seam 和 Claw 接入仍未完成。
+- 规则：每个工单完成后先做阶段验收，再开放依赖它的下一工单；WO-10/WO-11 已完成消息块 Core 逻辑契约与长链路，WO-12 后置为按需的物理后端 seam，WO-13 负责 Claw 隔离 API 探针；在真实供应商适配和 Claw 隔离探针完成前，不进入 Claw Thread-Owned 实际运行链路。
 - 后续路线：[消息块缺口调查](../investigations/2026-12-28-agentdev-030-message-block-gap.md) → 消息块契约与验证计划；[逻辑存储与物理后端收敛计划](../plans/2026-12-28-agentdev-030-storage-seam-and-backend-plan.md) 后置为独立工程议题
 
 ## 共用验收入口
@@ -26,7 +26,7 @@
 
 ## WO-10：消息块逻辑契约与 Session surface
 
-**状态**：待设计裁决，尚未派发。
+**状态**：已完成并验收，提交 `c8b4196`。
 
 **目标**：在不泄漏供应商消息格式、也不重做已完成 Feature 状态契约的前提下，建立 Thread 范围内 ContextBlock 身份、来源关系和 Session surface 的最小逻辑接口。
 
@@ -64,7 +64,7 @@
 
 ## WO-11：消息块与接续/精简/恢复/分支长链路
 
-**状态**：WO-10 验收后派发。
+**状态**：已完成并验收，测试与文档已纳入 WO-11 阶段提交。
 
 **目标**：只验证消息块逻辑在 Session 接续、精简/摘要、Runtime 恢复、分支和模型编译失败时保持可回指；不扩展到块编辑体验或便捷共享 API。
 
@@ -81,7 +81,7 @@
 
 ## WO-12：逻辑存储 seam 与物理后端基准
 
-**状态**：WO-10/11 完成后按实际需要派发。
+**状态**：待基准决定是否实施。
 
 **目标**：将逻辑 Thread Store 与当前文件 Adapter 解耦，并基于真实数据规模决定是否需要后端替换或 Feature 状态正文外置。
 

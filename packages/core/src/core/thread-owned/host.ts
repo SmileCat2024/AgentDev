@@ -45,14 +45,17 @@ import type {
   ExecutionStatus,
   ModelRequestOutcome,
   PendingWakeup,
+  PreCallStartContext,
   StepFinishDecisionContext,
   ToolContext,
   ToolFinishedDecisionContext,
   ToolResultTransformContext,
+  TurnInterruptedContext,
   TurnSettledContext,
 } from '../lifecycle.js';
 import type {
   AgentConfig,
+  CallTurnOptions,
   ExecutionStatusSnapshot,
   LLMChatOptions,
   LLMClient,
@@ -542,6 +545,8 @@ interface RunObservationState {
   segment?: ObservationSegment;
   started: boolean;
   finished: boolean;
+  /** 本轮是否已派发过 TurnInterrupted（AbortSignal 导致取消终态时每轮至多一次）。 */
+  turnInterrupted: boolean;
 }
 
 /** 宿主对外暴露的最小 Agent 兼容外观：仅满足官方 Feature 在钩子/tool 上下文里的既有约定。 */
@@ -1188,6 +1193,7 @@ export class ThreadHost {
       throttle: { lastNotificationTime: 0, lastLLMPhase: null },
       started: false,
       finished: false,
+      turnInterrupted: false,
     };
     const observe = (notification: Notification): void => {
       // 执行状态消费未节流原始序列（与旧 beginSegment().observe 一致）
@@ -1249,9 +1255,45 @@ export class ThreadHost {
     };
     const source = readMetadataString(metadata, 'source');
     const sourceRef = readMetadataString(metadata, 'sourceRef');
+    const turnKind: TurnKind = options.turnKind ?? pending.turnKind ?? 'user';
     let turnId = '';
 
     try {
+      // PreCallStart 准入 guard 在任何 Call 生命周期副作用之前（旧语义）：拒绝时
+      // 不消费输入、不写账本事实、不发 call.start / turn.started，输入保持 pending。
+      const admission = await this.hooksRegistry.executeDecision(
+        CoreLifecycle.PreCallStart,
+        {
+          input: pending.text,
+          options: {
+            kind: turnKind,
+            ...(source !== undefined ? { source } : {}),
+            ...(sourceRef !== undefined ? { sourceRef } : {}),
+          } satisfies CallTurnOptions,
+          ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
+          agent: this.facade as unknown as PreCallStartContext['agent'],
+        } satisfies PreCallStartContext,
+      );
+      if (normalizeDecision(admission) === Decision.Deny) {
+        const reason =
+          typeof admission === 'object' &&
+          typeof admission.reason === 'string' &&
+          admission.reason.length > 0
+            ? admission.reason
+            : 'input admission denied by PreCallStart hook';
+        return this.rejectedOutcome(
+          'admission_denied',
+          reason,
+          startedAt,
+          inputId,
+          { facts, decisionIds, toolCallIds },
+          pickOutcomeExtras({
+            ...(source !== undefined ? { source } : {}),
+            ...(sourceRef !== undefined ? { sourceRef } : {}),
+            pendingWakeups: this.collectPendingWakeups(),
+          }),
+        );
+      }
       await this.repairOpenToolTail(facts);
       if (this.pendingContributions.length > 0) {
         await this.flushPendingContributions({ factSink: facts });
@@ -1263,7 +1305,6 @@ export class ThreadHost {
       this.turnCounter += 1;
       turnId = this.makeId('turn');
       this.currentTurnId = turnId;
-      const turnKind: TurnKind = options.turnKind ?? pending.turnKind ?? 'user';
       this.facade.setCurrentInput(pending.text);
       await this.dispatchObserveHooks(CoreLifecycle.CallStart, {
         input: pending.text,
@@ -2162,6 +2203,7 @@ export class ThreadHost {
     try {
       for (let step = 0; step < maxSteps; step += 1) {
         if (options.signal?.aborted) {
+          await this.dispatchTurnInterrupted({ observation, turnId });
           this.currentTurnId = null;
           return this.finishCall({
             status: 'cancelled',
@@ -2394,7 +2436,7 @@ export class ThreadHost {
             hasActiveSubAgents: false,
             hasPendingMessages: false,
             hasPendingWakeups: this.collectPendingWakeups().length > 0,
-            waitCalled: false,
+            waitCalled: toolCalls.some((call) => call.name === 'wait'),
           } satisfies StepFinishDecisionContext,
           decisionTarget,
           facts,
@@ -3010,6 +3052,27 @@ export class ThreadHost {
   }
 
   // ========== 内部：Hooks ==========
+
+  /**
+   * AbortSignal 导致回合进入取消终态时派发 TurnInterrupted（每轮至多一次）。
+   * 上下文对齐旧 `TurnInterruptedContext`；ThreadHost 没有 TurnAuthority 撤销模型，
+   * 因此 `cause` 恒为 null、`callActive` 按触发时仍在执行填 true。
+   */
+  private async dispatchTurnInterrupted(input: {
+    readonly observation: RunObservationState;
+    readonly turnId: string;
+  }): Promise<void> {
+    if (input.observation.turnInterrupted) return;
+    input.observation.turnInterrupted = true;
+    await this.dispatchObserveHooks(CoreLifecycle.TurnInterrupted, {
+      turnId: input.turnId,
+      runtimeInstanceId: `${this.threadId}:${this.sessionId}:${this.generation}`,
+      cause: null,
+      revokedAt: this.now(),
+      callActive: true,
+      agent: this.facade as unknown as TurnInterruptedContext['agent'],
+    } satisfies TurnInterruptedContext);
+  }
 
   private async dispatchObserveHooks(
     lifecycle: CoreLifecycle,

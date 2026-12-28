@@ -9,7 +9,7 @@ import { join, resolve } from 'node:path';
 // line must occur exactly once in the model so the injection site is unambiguous.
 const cases = {
   ThreadSuccession: [
-    ['NoInputLoss', "inbox' = {} /\\ UNCHANGED <<accepted, consumed>>", "inbox' = {} /\\ UNCHANGED <<accepted, inbox, consumed>>"],
+    ['NoInputLoss', 'UNCHANGED <<accepted, inbox, consumed>>', "inbox' = {} /\\ UNCHANGED <<accepted, consumed>>"],
     ['CommitBoundary', 'Commit ==\n  /\\ phase = "ready"', 'Commit ==\n  /\\ phase # "open"'],
   ],
   RuntimeRecovery: [
@@ -29,19 +29,17 @@ const cases = {
       'Append(decisions, [rev |-> 1, state |-> view])'],
   ],
   ThreadOwnedPersistence: [
-    ['Isolation', '["branch"] = Initial("branch")', '["branch"] = Initial("branch"), ["root"].phase = "preparing"'],
+    ['Isolation', '!["branch"] = Initial("branch")', '!["branch"] = Initial("branch"), !["root"].phase = "preparing"'],
   ],
   MessageBlocks: [
-    // Re-committing an existing block: the ledger-level form of "restart
-    // regenerated the blockId".
-    ['StableIdentity', "  /\\ ~ HasCommit(ledger, b)\n", ''],
-    // Deriving from sources not yet committed: a dangling derivedFrom.
-    ['OriginAcyclic', "  /\\ \\A b \\in from : HasCommit(ledger, b)\n", ''],
-    // Rebuilder that ignores retire facts: a decision cites a block that
-    // was already hidden when the decision was taken.
-    ['DecisionReconstructible',
-      "IsCommit(xs, k) /\\ ~ \\E j \\in 1..n : xs[j].kind = \"retire\" /\\ xs[j].block = xs[k].block",
-      "IsCommit(xs, k)"],
+    ['StableIdentity', 'fresh |-> {"E"}', 'fresh |-> {"A","E"}'],
+    ['OriginAcyclic', 'parents == IF folded THEN {"B"}', 'parents == IF folded THEN {"X"}'],
+    ['ReplayExact', 'base == xs[start].ids', 'base == IF xs[start].ids = ADC THEN <<"A","C","D">> ELSE xs[start].ids'],
+    ['Arrangement', 'PublishedIds == proposal', 'PublishedIds == ABC'],
+    ['DecisionReconstructible', 'Historical(n) == Replay(log,n)', 'Historical(n) == Replay(log,Len(log))'],
+    ['RequestCut', 'at |-> flight', 'at |-> IF log[Len(log)].op = "input" THEN Len(log) ELSE flight'],
+    ['ReplayExact', `  /\\ live' = Append(live,"E")`, `  /\\ live' = Append(live,"Z")`],
+    ['ReplayExact', `  /\\ UNCHANGED <<log,live,flight,audit>>\nCancel ==`, `  /\\ live' = ids /\\ UNCHANGED <<log,flight,audit>>\nCancel ==`],
   ],
 };
 const args = process.argv.slice(2);
@@ -68,7 +66,7 @@ function run(name, fault) {
     writeFileSync(join(cwd, `${name}.tla`), source);
     writeFileSync(join(cwd, `${name}.cfg`), cfg);
     const result = spawnSync('java', ['-XX:+UseParallelGC', '-Xmx512m', '-cp', jar,
-      'tlc2.TLC', '-workers', '1', '-fp', '1', '-config', `${name}.cfg`, `${name}.tla`],
+      'tlc2.TLC', '-workers', '1', '-fp', process.env.TLA_FP || '1', '-config', `${name}.cfg`, `${name}.tla`],
       { cwd, encoding: 'utf8', windowsHide: true });
     if (result.error) throw result.error;
     const text = result.stdout + result.stderr;

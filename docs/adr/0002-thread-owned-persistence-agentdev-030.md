@@ -1,7 +1,7 @@
 # ADR-0002：Thread-Owned Persistence 作为 AgentDev 0.3.0 内核契约
 
 - 日期：2026-12-27
-- 状态：Proposed（Feature 状态、装配历史与消息块 Core 逻辑闭环已完成既定范围；物理后端仍不是长期契约，Claw 接入尚未开始）
+- 状态：Proposed；下述 Session 规则已裁决，实施状态见 [WO-14/15](../dispatch/agentdev-030-session-arrangement.md)。WO-11 是旧全局过滤语义的历史验收。
 - 范围：AgentDev Core、官方运行包和 Core 公共契约
 - 上位文档：[AgentDevClaw-0.3.0 ADR-0079](../../../AgentDevClaw-0.3.0/docs/adr/0079-thread-owned-persistence-agentdev-030.md)
 
@@ -31,6 +31,14 @@ AgentDev 0.3.0 是新的公共 API 世代。它以 Thread-Owned Persistence 作�
 - [`docs/dispatch/agentdev-030-work-order-bundle.md`](../dispatch/agentdev-030-work-order-bundle.md)
 
 本 ADR 只锁定逻辑对象所有权、生命周期和不变量，不规定表结构、具体模块拆分或当前物理介质。`ThreadEventStore` 的本地目录文件实现属于当前验证后端，不是逻辑契约；逻辑存储必须保留替换物理后端的空间。Feature 状态的业务语义属于 Feature，当前是否把状态正文内嵌事件或外置存储属于未决物理选择。若实现证明这些性质需要改变，必须修订 ADR，不得只修改代码或计划。
+
+## Session 内只追加，Session 之间自由编排（2026-12-28，已裁决）
+
+Thread 保存不可变块（含正文与来源）。Session 由初始有序引用和本代追加组成。同一 Session 的任意已提交上下文都必须是其后续上下文的有序前缀；不允许用 Thread 全局退役、宿主数组改写或投影过滤实现精简。丢弃、重排、折叠只发生在接续时。`[A,B,C] → [A,D,C]` 中 D 派生自 B，第三代仍可重新选 B，原 Session 保持 `[A,B,C]`。来源不决定位置。
+
+策略读历史、提出新块和有序引用。Core 校验同 Thread 归属、来源、内容、工具结构、候选资格与执行权；候选、新块和新 head 在同一提交边界生效。失败不改变原编排。Feature 可自愿提供业务建议；没有贡献者，接续同样完整。恢复不重排，也不隐式换 Session。
+
+决策引用实际构造请求时固定的账本前缀，按当时 Session 重建正文和顺序。请求期间的新事实不能倒灌。每代只存一次初始引用，不按决策复制全文。公共行为、兼容边界和验收见 [Session 编排契约](../reference/agentdev-030-session-arrangement.md)。
 
 ## 必须保持的不变量
 

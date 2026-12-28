@@ -174,6 +174,8 @@ describe('thread-owned event store properties (WO-02)', () => {
         const run = runValidHistory(script);
         const records = run.records;
         let store = new ThreadEventStore({ rootDir: root });
+        // 先走公共读取入口初始化当前代际存储根标记，再模拟提交前缓存损坏/伪造。
+        expect(await store.readCommittedPrefix(THREAD_A)).toEqual([]);
         const committedPrefix: EventEnvelope[] = [];
         const cards: Array<{ readonly request: ThreadEventCommitRequest; readonly fact: EventEnvelope }> = [];
         const snapshotHistory: string[] = [];

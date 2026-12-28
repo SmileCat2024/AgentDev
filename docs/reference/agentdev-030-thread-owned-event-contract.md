@@ -1,8 +1,9 @@
-# AgentDev 0.3.0 Thread-Owned 事件与存储契约（WO-01 / WO-02 / WO-03）
+# AgentDev 0.3.0 Thread-Owned 事件与存储契约（WO-01 / WO-02 / WO-03 / WO-09）
 
-- 日期：2026-12-27
-- 状态：WO-01 最小事件契约、WO-02 可重启事件存储/投影恢复与 WO-03 Session succession 原子协议已实现并带独立判据、性质与故障测试；WO-04 Runtime 恢复与工具三态见 [Runtime 恢复与工具三态契约](agentdev-030-runtime-tool-contract.md)。不把任何性质卡片标记为 `verified`，也不提前标全链验收
+- 日期：2026-12-27，2026-12-28 增补 WO-09 存储根格式代际
+- 状态：WO-01 最小事件契约、WO-02 可重启事件存储/投影恢复、WO-03 Session succession 原子协议与 WO-09 存储根最小格式代际已实现并带独立判据、性质与故障测试；WO-04 Runtime 恢复与工具三态见 [Runtime 恢复与工具三态契约](agentdev-030-runtime-tool-contract.md)。不把任何性质卡片标记为 `verified`，也不提前标全链验收
 - 范围：`packages/core/src/core/thread-owned/`、`packages/core/test/thread-owned/`、`packages/core/src/index.ts` 最小导出
+- WO-09 工单：[WO-09 存储根最小版本边界](../dispatch/agentdev-030-wo09-storage-root-generation.md)；调查：[存储与版本最小收敛](../investigations/2026-12-28-agentdev-030-storage-version-minimum.md)
 - 依据：本仓库 ADR-0002；AgentDevClaw-0.3.0 ADR-0079 D8；[WO-01/WO-02/WO-03](../dispatch/agentdev-030-work-order-bundle.md)；INV-001、002、003、005、006、007、009、010；[验证计划 V0/V1/V2/V6 场景 1、2、9](../plans/2026-12-27-agentdev-030-verification-and-dispatch-plan.md)
 - 行为变化：新增 0.3.0 新契约导出面与同 Runtime 接续协议，属于 BC-001、BC-002、BC-003 的局部实现/验证证据；不修改旧 AgentSession、FileSessionStore、WorkThread 运行路径
 
@@ -90,10 +91,12 @@ WO-01 的类型与纯函数位于 `packages/core/src/core/thread-owned/`，不�
 `ThreadEventStore({ rootDir })` 以 per-thread 目录保存不可变事实与可选投影快照：
 
 ```text
-<rootDir>/threads/thread-<sha256(threadId)>/
-  events/<position>.json      # 已提交事实，按 position 命名的不可变文件
-  tmp/                        # 临时发布文件；崩溃遗留物不被读取
-  projection.json             # 投影快照缓存，不是事实
+<rootDir>/
+  storage-root.json           # 根格式代际标记（WO-09，详见下文）
+  threads/thread-<sha256(threadId)>/
+    events/<position>.json    # 已提交事实，按 position 命名的不可变文件
+    tmp/                      # 临时发布文件；崩溃遗留物不被读取
+    projection.json           # 投影快照缓存，不是事实
 ```
 
 - **事实层与原子发布**：每条事实先把规范化 JSON 写入 `tmp/` 下唯一临时文件并 `sync`，再用 `fs.link` 原子发布到 `events/<position>.json`。链接成功是唯一提交点；链接 `EEXIST` 表示同一位置已有胜者。不会出现半行、半提交文件或需要恢复的过期锁。`events/` 中只接受匹配 `^[1-9][0-9]*\.json$` 的普通文件，位置必须从 1 连续递增。
@@ -108,6 +111,28 @@ WO-01 的类型与纯函数位于 `packages/core/src/core/thread-owned/`，不�
 - **等价不可变事实层替代单一 NDJSON journal + 锁**：跨进程同位置唯一胜者由文件系统原子 `link` 保证，无需进程锁/过期锁处理；代价是每条事件一个文件、读取需列目录、无压缩与清理。临时文件区在崩溃后可能遗留孤儿，当前不自动清扫；只 `sync` 临时文件，不承诺断电级目录同步。
 - **快照独立校验的代价**：每次读取（即使命中快照）都会解析并折叠前缀事实来核对快照状态；WO-02 优先保证“快照不成为第二真相”，不承诺快照带来的读取加速。若未来需要无重放加速，必须先决定受信任检查点或签名机制，不能削弱当前校验。
 - **存储可信边界**：事件文件本身没有签名；若攻击者能同时改写事实文件并把整段历史改成另一段语义合法历史，或同时伪造与事实一致的全部校验值，本切片无法区分（属于存储完整性/认证范围，未在 WO-02 决策）。当前校验覆盖缓存篡改、滞后、损坏、自洽但状态错误、跨线程内容，以及事件账本的结构与契约损坏。删除最高位置事实文件且未产生缺号时，账本会表现为一段更短的有效历史；要检测尾删需要另行裁决受信任的账本清单/指针，快照不作为该权威。
+
+### 存储根格式代际与初始化/拒绝边界（WO-09）
+
+`ThreadEventStore` 在存储根放置一个最小格式标记，只表达 Thread-Owned 存储目录/文件布局代际，不与快照 `formatVersion: 4`、Runtime generation、Feature state version、Composition revision 或 package/API 版本合并：
+
+```text
+<rootDir>/
+  storage-root.json           # 根级格式标记，不进入任何 Thread 目录
+  threads/thread-<sha256(threadId)>/...
+```
+
+- **标记契约**：`storage-root.json` 内容为严格单字段 JSON `{"formatGeneration":1}`；`formatGeneration` 必须是正安全整数，且当前仅接受 `1`（`THREAD_STORE_ROOT_FORMAT_GENERATION`）。多余/缺失字段、非法 JSON、类型错误、零/负数/小数均为非法标记。标记文件名与代际由 `THREAD_STORE_ROOT_MARKER_FILE` / `THREAD_STORE_ROOT_FORMAT_GENERATION` 导出。
+- **首次打开与幂等初始化**：`commit`、`readCommittedPrefix`、`recoverProjection` 及其派生的所有读写入口在访问数据前先确保根格式。`rootDir` 不存在、存在但为空，或仅含进行中的标记临时文件（`.storage-root.json.<pid>-<uuid>.tmp`）时视为空根：创建根目录，把标记完整内容写入根目录内唯一临时文件并 `sync`，再用原子硬链接发布到 `storage-root.json`。初始化只创建根标记，不创建 Thread 目录、不写事件事实。已有当前代际标记直接通过，不重复写入。
+- **并发初始化**：原子硬链接保证同一根至多一个发布胜者；`EEXIST` 的实例不覆盖标记，而是重新读取最终标记并按代际判定。若检查空目录期间另一实例已发布标记或已开始写数据，同样重新读取最终标记；标记已为当前代际则通过，否则按未知代际/非法标记/无标记非空根拒绝。
+- **正常读写不回归**：当前代际根的提交、重启恢复、投影快照/重建与 Thread 隔离行为不变；加入根标记不改变事件账本、快照或投影结果。
+- **显式拒绝（稳定错误码）**：`ThreadOwnedStoreError.code` 新增：
+  - `unsupported_storage_generation`：标记结构合法但代际不是 `1`（如 `2`、`99`）；
+  - `invalid_storage_marker`：标记 JSON 非法、字段多余/缺失、类型或取值范围非法、或标记路径不是普通文件；
+  - `unversioned_storage_root`：无标记但存储根已含数据或其它非标记条目（包括已初始化过的 Thread 数据、任意外部文件）；不允许通过删除标记把已有数据静默当作当前格式；
+  - `storage_root_io_error`：根目录/标记读取或初始化 IO 失败（如根路径为普通文件、目录不可访问）。
+- **拒绝路径副作用边界**：所有拒绝都在读取/写入任何 Thread 事件与快照之前发生；不删除、不迁移、不重写、不补写标记或任何事件/快照，也不伪造 Thread 事实。初始化/标记读取异常同样直接失败，不创建 Thread 或事件。
+- **不做迁移**：本轮不实现旧格式迁移。未来出现真实旧根时须另立定向迁移工单；不得把当前拒绝逻辑改成静默猜测或自动“修复”。
 
 ### Session succession 原子协议与重开收口（WO-03）
 
@@ -126,6 +151,7 @@ WO-01 的类型与纯函数位于 `packages/core/src/core/thread-owned/`，不�
 - WO-01 类型：`ThreadId`、`SessionId`、`Thread`、`Session`、`RuntimeGeneration`、`Authority`、`InputReceipt`、`EventEnvelope`、`ThreadEventKind`、`ThreadEventPayloads`、`ThreadEventCommitRequest`、`ThreadEventCommitResult`、`ThreadEventRejection`、`ThreadEventRejectionReason`、`FrameworkControlProjection`、`CommittedPrefixValidation` 与各 payload 类型；
 - WO-02 值：`ThreadEventStore`、`ThreadOwnedStoreError`；
 - WO-02 类型：`ThreadEventStoreOptions`、`ThreadEventStoreLayout`、`ThreadEventCommitPhase`、`ThreadEventCommitBarrierContext`、`ThreadOwnedStoreErrorCode`、`ThreadProjectionRecovery`、`ThreadProjectionRecoverySource`、`ThreadProjectionSnapshotStatus`；
+- WO-09 值：`THREAD_STORE_ROOT_MARKER_FILE`、`THREAD_STORE_ROOT_FORMAT_GENERATION`；`ThreadOwnedStoreErrorCode` 增加 `invalid_storage_marker`、`unsupported_storage_generation`、`unversioned_storage_root`、`storage_root_io_error`；
 - WO-03 值：`planSuccessionSettlementAfterReopen`、`settleSuccessionAfterReopen`；
 - WO-03 类型：`SuccessionPhase`、`SuccessionProjection`、`SuccessionRequestedPayload`、`SessionSuccessorPreparedPayload`、`SessionSuccessorReadyPayload`、`ThreadHeadAdvancedPayload`、`SuccessionFailedPayload`、`SuccessionReopenSettlement`、`SuccessionReopenSettlementOptions`、`SuccessionReopenSettlementPlan`。
 
@@ -172,6 +198,20 @@ WO-02 的 `ThreadEventStore` 方法：`commit(request)`、`readCommittedPrefix(t
 
 说明：仓库现有 `packages/core/tsconfig.test.json` 将 `test/**/*` 纳入但继承 `rootDir: ./src`，直接运行会产生既有 `TS6059` 配置错误，与本工单无关；因此测试文件类型另行用上述直接 tsc 命令核对（不修改既有配置）。测试运行器与 fast-check 来自现有依赖；子进程替身使用既有 `tsx` devDependency 经 Node `--import`/`--loader` 加载，不新增依赖。既有 WO-01/WO-02 测试已适配 succession 事件协议（`session.head.committed` 移除、`input.consumed` 声明 `sessionId`、投影新增字段）与 WO-04 快照 formatVersion 4（追加 `runtimeStatus`，见 [Runtime 恢复与工具三态契约](agentdev-030-runtime-tool-contract.md)），覆盖保持不变。
 
+#### 已运行命令（2026-12-28，WO-09 完成后）
+
+| 命令 | 结果 |
+|---|---|
+| `npm test -w @agentdevjs/core -- test/thread-owned/store-root-format.test.ts` | 通过：新增 10 项（9 固定 + 1 条 fast-check 生成历史性质），0 失败 |
+| `npm run test:thread-owned:controlled` | 通过：22 个测试文件、104 项测试，0 失败 |
+| `npm test -w @agentdevjs/core -- test/official-host.test.ts test/official-packages-lifecycle.property.test.ts` | 通过：2 个测试文件、19 项测试，0 失败（确认既有 store 调用方不回归） |
+| `npm run typecheck -w @agentdevjs/core` | 通过：`tsc --noEmit` 退出码 0 |
+| `npm run build -w @agentdevjs/core` | 通过：tsup ESM 与 DTS 构建成功，退出码 0 |
+| `git diff --check` | 通过：退出码 0 |
+| `npx tsc --noEmit --strict --target ES2022 --module ESNext --moduleResolution bundler --esModuleInterop --skipLibCheck --types vitest/globals,node packages/core/test/thread-owned/store-root-format.test.ts packages/core/test/thread-owned/store-properties.test.ts packages/core/src/core/thread-owned/store.ts` | 通过：退出码 0 |
+
+说明：Windows 上默认并行 `npm test -w @agentdevjs/core -- test/thread-owned` 会出现既有 5s 超时（多 worker 同时 fsync 造成磁盘争用，含 fast-check 用例）；仓库既有受控并发入口 `npm run test:thread-owned:controlled` 不降低覆盖或超时，全量 104 项通过。为此 `store-properties.test.ts` 在模拟提交前缓存损坏/伪造前先经公共读取入口初始化根标记，其余测试覆盖不变。
+
 ### 测试资产与判据
 
 - `packages/core/test/thread-owned/helpers.ts`
@@ -187,6 +227,7 @@ WO-02 的 `ThreadEventStore` 方法：`commit(request)`、`readCommittedPrefix(t
   - 独立参考状态机（`numRuns: 120`，每条用例含生成的可达覆盖序列 + 12–22 步随机命令）：逐步自算期望状态与拒绝原因，对照生产提交结果、投影、零起点重建、前缀不变；覆盖并统计请求/准备/就绪/提交/失败/接纳/消费、冻结期消费拒绝、旧 Session 消费拒绝、未就绪提交拒绝、历史候选拒绝、迟到失败拒绝、**已用 `successionId` 新键重用拒绝**与连续两次提交均实际到达。
   - 真实账本/快照/重启/重开收口（`numRuns: 8`，每条用例含生成的两次连续成功接续、输入守恒、旧 Session 消费拒绝、未收口候选重开收口、重复提交、已用 ID 重用拒绝与快照失效回退前置，加随机交错尾部）：同时对照独立参考、`oracleProjection`、零起点重建与磁盘事实清单；断言提交、连续接续、duplicate、收口失败、重启、快照命中与失效重建均 > 0。
 - `packages/core/test/thread-owned/succession-process.test.ts`（WO-03 3 项固定，真实子进程；`fixtures/succession-worker.ts` 父子控制行屏障，不使用 sleep）：`thread.head.advanced` 发布前终止（旧 head 保持、遗留候选可由重开收口、交接输入守恒、迟到推进被拒绝、重开收口后旧 `successionId` 重用拒绝而新 ID 可重试）、发布后投影前终止（新 head 持久生效、滞后快照尾部恢复、重开收口为 no-op、旧 Session 消费拒绝）、3 个真实进程同位置竞争提交 `thread.head.advanced`（唯一胜者，败者 `out_of_order`，单一 head）。
+- `packages/core/test/thread-owned/store-root-format.test.ts`（WO-09 9 项固定 + 1 条 fast-check，生成历史 `numRuns: 8`）：新空根/不存在根初始化并可重开且不创建 Thread 目录或事件、无标记空根初始化、两实例并发初始化只留一个合法标记且无临时文件残留、当前代际提交/重启/投影恢复/Thread 隔离、未知代际（2/99）拒绝且事件/快照/标记字节不变、非法标记（坏 JSON、非对象、缺字段、多余字段、重复字段、错误类型、0/负数/小数）拒绝且内容不变、无标记已有 Thread 数据或外部条目拒绝且不补写标记、根路径为文件或标记路径为目录时不伪造 Thread 事实、生成合法事件历史在移除并重新加入根标记前后投影一致。
 
 ### 未验证项（不得据此标记性质 verified）
 

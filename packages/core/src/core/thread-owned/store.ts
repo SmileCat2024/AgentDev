@@ -13,6 +13,10 @@
  * 幂等、顺序、世代 fence 与归档判定全部来自已提交事实前缀。账本损坏（非法
  * JSON、缺号、越序、重复键、跨线程内容等）显式抛出 ThreadOwnedStoreError，
  * 不静默截断或回退到缓存。工具三态读取面不进入快照缓存，始终从权威前缀重建。
+ *
+ * 存储根格式代际（WO-09）：存储根下的 `storage-root.json` 只表达目录/文件
+ * 布局格式，当前代际为 1。空根首次打开时幂等创建标记；未知代际、非法标记、
+ * 无标记但已有数据的根显式拒绝，且拒绝路径不改写事件或快照。
  */
 
 import { createHash, randomUUID } from 'crypto';
@@ -88,7 +92,21 @@ export interface ThreadEventStoreLayout {
   readonly snapshotFile: string;
 }
 
-export type ThreadOwnedStoreErrorCode = 'invalid_root_dir' | 'corrupted_ledger';
+export type ThreadOwnedStoreErrorCode =
+  | 'invalid_root_dir'
+  | 'corrupted_ledger'
+  | 'invalid_storage_marker'
+  | 'unsupported_storage_generation'
+  | 'unversioned_storage_root'
+  | 'storage_root_io_error';
+
+/** 存储根格式标记文件名（位于存储根，不进入任何 Thread 目录）。 */
+export const THREAD_STORE_ROOT_MARKER_FILE = 'storage-root.json';
+/** 当前 Thread-Owned 存储根格式代际。 */
+export const THREAD_STORE_ROOT_FORMAT_GENERATION = 1;
+const ROOT_MARKER_KEYS = ['formatGeneration'] as const;
+const ROOT_MARKER_KEY_PATTERN = /"formatGeneration"\s*:/g;
+const ROOT_MARKER_TMP_PATTERN = /^\.storage-root\.json\.[0-9]+-[0-9a-f-]+\.tmp$/;
 
 /** 存储层显式失败：损坏账本等非正常事件拒绝路径。 */
 export class ThreadOwnedStoreError extends Error {
@@ -353,6 +371,126 @@ function errorCode(error: unknown): string | undefined {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+type StorageRootMarkerEvaluation =
+  | { readonly status: 'current' }
+  | { readonly status: 'missing' }
+  | { readonly status: 'invalid'; readonly message: string }
+  | { readonly status: 'unsupported'; readonly message: string };
+
+async function readStorageRootMarker(markerPath: string): Promise<StorageRootMarkerEvaluation> {
+  let content: string;
+  try {
+    content = await readFile(markerPath, 'utf8');
+  } catch (error) {
+    const code = errorCode(error);
+    if (code === 'ENOENT') return { status: 'missing' };
+    if (code === 'EISDIR') {
+      return { status: 'invalid', message: 'storage root marker must be a regular file' };
+    }
+    throw new ThreadOwnedStoreError(
+      'storage_root_io_error',
+      `storage root marker could not be read: ${errorMessage(error)}`,
+    );
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(content);
+  } catch (error) {
+    return {
+      status: 'invalid',
+      message: `storage root marker is not valid JSON (${errorMessage(error)})`,
+    };
+  }
+  if (
+    !isRecord(parsed)
+    || !hasExactKeys(parsed, ROOT_MARKER_KEYS)
+    || content.match(ROOT_MARKER_KEY_PATTERN)?.length !== 1
+  ) {
+    return {
+      status: 'invalid',
+      message: 'storage root marker has unexpected, duplicate or missing fields',
+    };
+  }
+  const generation = parsed.formatGeneration;
+  if (typeof generation !== 'number' || !Number.isSafeInteger(generation) || generation < 1) {
+    return {
+      status: 'invalid',
+      message: 'storage root marker formatGeneration must be a positive safe integer',
+    };
+  }
+  if (generation !== THREAD_STORE_ROOT_FORMAT_GENERATION) {
+    return {
+      status: 'unsupported',
+      message: `storage root format generation ${generation} is not supported (current is ${
+        THREAD_STORE_ROOT_FORMAT_GENERATION
+      })`,
+    };
+  }
+  return { status: 'current' };
+}
+
+function judgeStorageRootMarker(
+  evaluation: StorageRootMarkerEvaluation,
+): 'current' | 'missing' {
+  if (evaluation.status === 'current') return 'current';
+  if (evaluation.status === 'missing') return 'missing';
+  if (evaluation.status === 'unsupported') {
+    throw new ThreadOwnedStoreError('unsupported_storage_generation', evaluation.message);
+  }
+  throw new ThreadOwnedStoreError('invalid_storage_marker', evaluation.message);
+}
+
+async function listStorageRootEntries(rootDir: string): Promise<string[]> {
+  try {
+    return await readdir(rootDir);
+  } catch (error) {
+    if (errorCode(error) === 'ENOENT') return [];
+    throw new ThreadOwnedStoreError(
+      'storage_root_io_error',
+      `storage root "${rootDir}" could not be inspected: ${errorMessage(error)}`,
+    );
+  }
+}
+
+/**
+ * 幂等发布根格式标记：完整内容写入同目录临时文件并 sync，再用原子硬链接
+ * 发布到最终路径。链接 EEXIST 表示另一实例已发布胜者标记，由调用方重新读取
+ * 并按最终标记判定。
+ */
+async function initializeStorageRootMarker(rootDir: string, markerPath: string): Promise<void> {
+  const bytes = Buffer.from(
+    JSON.stringify({ formatGeneration: THREAD_STORE_ROOT_FORMAT_GENERATION }),
+    'utf8',
+  );
+  const tmp = join(rootDir, `.${THREAD_STORE_ROOT_MARKER_FILE}.${process.pid}-${randomUUID()}.tmp`);
+  let handle: Awaited<ReturnType<typeof open>> | null = null;
+  try {
+    await mkdir(rootDir, { recursive: true });
+    handle = await open(tmp, 'wx');
+    await handle.writeFile(bytes);
+    await handle.sync();
+    await handle.close();
+    handle = null;
+    try {
+      await link(tmp, markerPath);
+    } catch (error) {
+      if (errorCode(error) !== 'EEXIST') throw error;
+    }
+  } catch (error) {
+    if (error instanceof ThreadOwnedStoreError) throw error;
+    throw new ThreadOwnedStoreError(
+      'storage_root_io_error',
+      `storage root marker could not be initialized: ${errorMessage(error)}`,
+    );
+  } finally {
+    if (handle !== null) {
+      await handle.close().catch(() => {});
+    }
+    await unlink(tmp).catch(() => {});
+  }
 }
 
 function assertThreadId(threadId: ThreadId): void {
@@ -845,6 +983,7 @@ export class ThreadEventStore {
     const threadId = requestSnapshot.threadId;
     const layout = this.layoutFor(threadId);
     const snapshotRequest = requestSnapshot as ThreadEventCommitRequest;
+    await this.ensureRootFormat();
     let beforePublishCalled = false;
 
     for (;;) {
@@ -889,6 +1028,7 @@ export class ThreadEventStore {
   async readCommittedPrefix(threadId: ThreadId): Promise<readonly EventEnvelope[]> {
     assertThreadId(threadId);
     const layout = this.layoutFor(threadId);
+    await this.ensureRootFormat();
     const journal = await this.loadJournalValidated(threadId, layout);
     return Object.freeze([...journal.facts]);
   }
@@ -1014,6 +1154,7 @@ export class ThreadEventStore {
   async recoverProjection(threadId: ThreadId): Promise<ThreadProjectionRecovery> {
     assertThreadId(threadId);
     const layout = this.layoutFor(threadId);
+    await this.ensureRootFormat();
     const entries = await listEventEntries(threadId, layout);
     if (entries.length === 0) {
       throw new ThreadOwnedValidationError(
@@ -1118,6 +1259,37 @@ export class ThreadEventStore {
       snapshotStatus,
       snapshotThrough: null,
     };
+  }
+
+  /**
+   * 确保存储根带有当前代际标记：已有当前标记直接通过；空根幂等初始化；
+   * 未知代际、非法标记、无标记但已有数据均显式拒绝。拒绝路径不读取、创建、
+   * 删除或改写任何 Thread 事件与快照。
+   */
+  private async ensureRootFormat(): Promise<void> {
+    const markerPath = join(this.rootDir, THREAD_STORE_ROOT_MARKER_FILE);
+    const initial = judgeStorageRootMarker(await readStorageRootMarker(markerPath));
+    if (initial === 'current') return;
+
+    const entries = await listStorageRootEntries(this.rootDir);
+    const nonMarkerEntries = entries.filter((name) => !ROOT_MARKER_TMP_PATTERN.test(name));
+    if (nonMarkerEntries.length > 0) {
+      // 并发初始化时标记可能在检查空目录前已由另一实例发布：重新读取按最终标记判定。
+      const recheck = judgeStorageRootMarker(await readStorageRootMarker(markerPath));
+      if (recheck === 'current') return;
+      throw new ThreadOwnedStoreError(
+        'unversioned_storage_root',
+        `storage root "${this.rootDir}" contains existing entries but no storage root marker`,
+      );
+    }
+
+    await initializeStorageRootMarker(this.rootDir, markerPath);
+    const final = judgeStorageRootMarker(await readStorageRootMarker(markerPath));
+    if (final === 'current') return;
+    throw new ThreadOwnedStoreError(
+      'storage_root_io_error',
+      `storage root "${this.rootDir}" marker could not be confirmed after initialization`,
+    );
   }
 
   private async callCommitBarrier(

@@ -4,7 +4,7 @@
 - 适用范围：AgentDev Core、官方运行包和 AgentDev 仓库内的验证资产
 - 上位决策：AgentDevClaw-0.3.0 `docs/adr/0079-thread-owned-persistence-agentdev-030.md`
 - 事实基线：`docs/investigations/2026-12-27-agentdev-030-core-fact-survey.md`
-- 计划状态：WO-01 至 WO-08 已实现；WO-08 已执行 V6 九组长链路、逐包复验与受控并发并在返修后复验（结果见[WO-08 验收报告](../reference/agentdev-030-wo08-acceptance-report.md)）。**派发方本轮已全量复跑 TLC：退出码 0，六模型八对照全部通过**；额外全仓回归由派发方负责。
+- 计划状态：WO-01 至 WO-08 已实现；WO-08 已执行 V6 九组长链路、逐包复验与受控并发并在返修后复验（结果见[WO-08 验收报告](../reference/agentdev-030-wo08-acceptance-report.md)）。**派发方本轮已全量复跑 TLC：退出码 0，六模型八对照全部通过**；额外全仓回归由派发方负责。WO-09（存储根格式代际最小边界，代际 `1`，`storage-root.json` 标记与初始化/拒绝契约）已实现，契约与证据见 [Thread-Owned 事件与存储契约](../reference/agentdev-030-thread-owned-event-contract.md) 与 [WO-09 工单](../dispatch/agentdev-030-wo09-storage-root-generation.md)。
 
 ## 1. 文档分工
 

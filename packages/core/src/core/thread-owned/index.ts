@@ -108,7 +108,12 @@ export type {
   ThreadFeatureCompositionOptions,
 } from './feature-composition.js';
 
-export { ThreadEventStore, ThreadOwnedStoreError } from './store.js';
+export {
+  THREAD_STORE_ROOT_FORMAT_GENERATION,
+  THREAD_STORE_ROOT_MARKER_FILE,
+  ThreadEventStore,
+  ThreadOwnedStoreError,
+} from './store.js';
 export type {
   ThreadEventCommitBarrierContext,
   ThreadEventCommitPhase,

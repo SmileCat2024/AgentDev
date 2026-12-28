@@ -162,6 +162,12 @@ export type SessionEvent =
 
 export type SessionEventListener = (event: SessionEvent) => void;
 
+/**
+ * 按实例投递的会话事件 sink：提供时不走全局订阅注册表，供 ThreadHost 等
+ * 宿主把事件直接路由到自己的 observer；缺省仍走全局 emitSessionEvent。
+ */
+export type SessionEventSink = (event: SessionEvent) => void;
+
 // ========== 订阅管理 ==========
 
 const listeners = new Set<SessionEventListener>();
@@ -170,6 +176,14 @@ let nextItemSeq = 0;
 
 function nextItemId(): string {
   return `item_${nextItemSeq++}`;
+}
+
+function dispatchSessionEvent(event: SessionEvent, sink?: SessionEventSink): void {
+  if (sink) {
+    sink(event);
+    return;
+  }
+  emitSessionEvent(event);
 }
 
 /**
@@ -204,26 +218,30 @@ export function emitSessionEvent(event: SessionEvent): void {
  * reasoning / agent_message 以 completed 出现（一次性内容），
  * 每个 toolCall 以 started 出现（等待执行结果）。
  */
-export function emitAssistantResponseEvents(response: LLMResponse, turn: number): void {
-  if (listeners.size === 0) return;
+export function emitAssistantResponseEvents(
+  response: LLMResponse,
+  turn: number,
+  sink?: SessionEventSink,
+): void {
+  if (!sink && listeners.size === 0) return;
 
   if (response.reasoning && response.reasoning.trim()) {
-    emitSessionEvent({
+    dispatchSessionEvent({
       type: 'item.completed',
       item: { id: nextItemId(), turn, type: 'reasoning', text: response.reasoning },
-    });
+    }, sink);
   }
 
   if (response.content && response.content.trim()) {
-    emitSessionEvent({
+    dispatchSessionEvent({
       type: 'item.completed',
       item: { id: nextItemId(), turn, type: 'agent_message', text: response.content },
-    });
+    }, sink);
   }
 
   if (response.toolCalls) {
     for (const call of response.toolCalls) {
-      emitSessionEvent({
+      dispatchSessionEvent({
         type: 'item.started',
         item: {
           id: call.id ?? nextItemId(),
@@ -233,7 +251,7 @@ export function emitAssistantResponseEvents(response: LLMResponse, turn: number)
           arguments: call.arguments,
           status: 'in_progress',
         },
-      });
+      }, sink);
     }
   }
 }
@@ -241,10 +259,15 @@ export function emitAssistantResponseEvents(response: LLMResponse, turn: number)
 /**
  * 发射工具结果条目事件（与 emitAssistantResponseEvents 的 started 配对，靠 call.id 关联）。
  */
-export function emitToolResultEvents(call: ToolCall, result: ToolExecResult, turn: number): void {
-  if (listeners.size === 0) return;
+export function emitToolResultEvents(
+  call: ToolCall,
+  result: ToolExecResult,
+  turn: number,
+  sink?: SessionEventSink,
+): void {
+  if (!sink && listeners.size === 0) return;
 
-  emitSessionEvent({
+  dispatchSessionEvent({
     type: 'item.completed',
     item: {
       id: call.id ?? nextItemId(),
@@ -258,7 +281,7 @@ export function emitToolResultEvents(call: ToolCall, result: ToolExecResult, tur
         : { error: result.error ?? 'tool execution failed' }),
       ...(result.interrupted ? { interrupted: result.interrupted } : {}),
     },
-  });
+  }, sink);
 }
 
 /**
@@ -269,8 +292,13 @@ export function emitToolResultEvents(call: ToolCall, result: ToolExecResult, tur
  * 输入身份（source/sourceRef/consumedSourceRefs，ADR-0031 步骤一）同样从
  * outcome 透传；缺省时不加字段。
  */
-export function emitTurnCompleted(turn: number, usage?: TurnUsage, outcome?: CallOutcome): void {
-  emitSessionEvent({
+export function emitTurnCompleted(
+  turn: number,
+  usage?: TurnUsage,
+  outcome?: CallOutcome,
+  sink?: SessionEventSink,
+): void {
+  dispatchSessionEvent({
     type: 'turn.completed',
     turn,
     ...(usage ? { usage } : {}),
@@ -283,7 +311,7 @@ export function emitTurnCompleted(turn: number, usage?: TurnUsage, outcome?: Cal
     ...(outcome?.consumedSourceRefs && outcome.consumedSourceRefs.length > 0
       ? { consumedSourceRefs: outcome.consumedSourceRefs }
       : {}),
-  });
+  }, sink);
 }
 
 /**
@@ -295,12 +323,16 @@ export function emitTurnCompleted(turn: number, usage?: TurnUsage, outcome?: Cal
  */
 import type { CallOutcome, PendingWakeup } from './lifecycle.js';
 
-export function emitTurnFailed(turn: number, source: string | CallOutcome): void {
+export function emitTurnFailed(
+  turn: number,
+  source: string | CallOutcome,
+  sink?: SessionEventSink,
+): void {
   if (typeof source === 'string') {
-    emitSessionEvent({ type: 'turn.failed', turn, error: { message: source } });
+    dispatchSessionEvent({ type: 'turn.failed', turn, error: { message: source } }, sink);
     return;
   }
-  emitSessionEvent({
+  dispatchSessionEvent({
     type: 'turn.failed',
     turn,
     error: {
@@ -319,7 +351,7 @@ export function emitTurnFailed(turn: number, source: string | CallOutcome): void
     ...(source.consumedSourceRefs && source.consumedSourceRefs.length > 0
       ? { consumedSourceRefs: source.consumedSourceRefs }
       : {}),
-  });
+  }, sink);
 }
 
 /**
@@ -327,12 +359,16 @@ export function emitTurnFailed(turn: number, source: string | CallOutcome): void
  * 与 turn.failed 区分：取消代表回合被显式中断且已按中断语义收尾，
  * 消费端（无头 CLI / 线程看板）不应将其计入失败。
  */
-export function emitTurnCancelled(turn: number, source?: CallOutcome): void {
+export function emitTurnCancelled(
+  turn: number,
+  source?: CallOutcome,
+  sink?: SessionEventSink,
+): void {
   if (!source) {
-    emitSessionEvent({ type: 'turn.cancelled', turn });
+    dispatchSessionEvent({ type: 'turn.cancelled', turn }, sink);
     return;
   }
-  emitSessionEvent({
+  dispatchSessionEvent({
     type: 'turn.cancelled',
     turn,
     error: {
@@ -346,5 +382,5 @@ export function emitTurnCancelled(turn: number, source?: CallOutcome): void {
     ...(source.consumedSourceRefs && source.consumedSourceRefs.length > 0
       ? { consumedSourceRefs: source.consumedSourceRefs }
       : {}),
-  });
+  }, sink);
 }

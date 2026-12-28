@@ -43,6 +43,7 @@ import type {
   ExecutionError,
   ExecutionReason,
   ExecutionStatus,
+  ModelRequestOutcome,
   PendingWakeup,
   StepFinishDecisionContext,
   ToolContext,
@@ -64,7 +65,16 @@ import type {
   ToolExecutionContext,
   TurnKind,
 } from '../types.js';
-import type { SessionEvent } from '../session-events.js';
+import {
+  emitAssistantResponseEvents,
+  emitToolResultEvents,
+  emitTurnCancelled,
+  emitTurnCompleted,
+  emitTurnFailed,
+  type SessionEvent,
+  type SessionEventSink,
+} from '../session-events.js';
+import { UsageStats } from '../usage.js';
 import {
   createCallFinish,
   createCallStart,
@@ -159,6 +169,39 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** 从 input/options metadata 里读取来源身份字符串；缺省或空串返回 undefined。 */
+function readMetadataString(
+  metadata: Record<string, unknown>,
+  key: string,
+): string | undefined {
+  const value = metadata[key];
+  return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
+interface ThreadHostOutcomeExtras {
+  readonly model?: ModelRequestOutcome;
+  readonly pendingWakeups?: PendingWakeup[];
+  readonly source?: string;
+  readonly sourceRef?: string;
+}
+
+/** ThreadHostCallOutcome / CallOutcome 共同承受的对齐字段；缺省的不写键。 */
+function pickOutcomeExtras(input: {
+  readonly model?: ModelRequestOutcome;
+  readonly pendingWakeups?: readonly PendingWakeup[];
+  readonly source?: string;
+  readonly sourceRef?: string;
+}): ThreadHostOutcomeExtras {
+  return {
+    ...(input.model !== undefined ? { model: input.model } : {}),
+    ...(input.pendingWakeups && input.pendingWakeups.length > 0
+      ? { pendingWakeups: [...input.pendingWakeups] }
+      : {}),
+    ...(input.source !== undefined ? { source: input.source } : {}),
+    ...(input.sourceRef !== undefined ? { sourceRef: input.sourceRef } : {}),
+  };
 }
 
 function digestToolResult(result: ToolExecResult): string {
@@ -385,6 +428,18 @@ export interface ThreadHostCallOutcome {
   readonly toolCallIds: readonly string[];
   readonly facts: readonly EventEnvelope[];
   readonly error?: { readonly code: string; readonly message: string };
+  /** 最后一次模型请求的来源信息（对齐 CallOutcome.model；拿到 stopReason 才带）。 */
+  readonly model?: ModelRequestOutcome;
+  /** 回合结束时刻仍待唤醒的工作快照；非空才带。 */
+  readonly pendingWakeups?: PendingWakeup[];
+  /** 触发输入的来源身份（来自 input/options metadata 的 source 字符串；无则省略）。 */
+  readonly source?: string;
+  /** 触发输入的来源侧标识（来自 input/options metadata 的 sourceRef 字符串；无则省略）。 */
+  readonly sourceRef?: string;
+  /** 本回合内经 step 边界注入的排队输入身份；ThreadHost 无此注入语义，恒省略。 */
+  readonly consumedSourceRefs?: string[];
+  /** 外部打断申报原因；当前 ThreadHost 不产生，保留字段对齐 CallOutcome。 */
+  readonly interruptedBy?: string;
   readonly startedAt: number;
   readonly finishedAt: number;
 }
@@ -623,6 +678,11 @@ export class ThreadHost {
   private readonly executionStatus: ExecutionStatusTracker;
   private readonly initializedFeatures: AgentFeature[] = [];
   private readonly facade: ThreadHostAgentFacade;
+  private readonly usageStats = new UsageStats();
+  private readonly sessionEventSink: SessionEventSink = (event) => {
+    this.deliverObserverSessionEvent(event);
+  };
+  private lastCallOutcome: ThreadHostCallOutcome | null = null;
   private observerClosed = false;
 
   private contextConstructed = false;
@@ -770,6 +830,16 @@ export class ThreadHost {
   /** 最新实时执行状态快照（与旧 Agent 同名查询口）。 */
   readExecutionStatus(): ExecutionStatusSnapshot {
     return this.executionStatus.read(this.runtimeInstanceId);
+  }
+
+  /** 当前实例累计用量统计（与旧 Agent 同名查询口）。 */
+  getUsage(): UsageStats {
+    return this.usageStats;
+  }
+
+  /** 最近一次经 runInput 落定的 outcome（与旧 Agent 同名查询口）。 */
+  getLastCallOutcome(): ThreadHostCallOutcome | null {
+    return this.lastCallOutcome ? { ...this.lastCallOutcome } : null;
   }
 
   getModelControl(): FeatureModelControl {
@@ -1127,7 +1197,7 @@ export class ThreadHost {
         this.deliverObserverNotification(notification);
       }
     };
-    return await runWithNotificationScope(
+    const outcome = await runWithNotificationScope(
       this.agentId,
       () =>
         this.runInputScoped({
@@ -1144,6 +1214,9 @@ export class ThreadHost {
         }),
       observe,
     );
+    this.usageStats.endCall(callIndex);
+    this.lastCallOutcome = outcome;
+    return outcome;
   }
 
   private async runInputScoped(input: {
@@ -1170,6 +1243,12 @@ export class ThreadHost {
       callIndex,
       observation,
     } = input;
+    const metadata = {
+      ...(pending.metadata ?? {}),
+      ...(options.metadata ?? {}),
+    };
+    const source = readMetadataString(metadata, 'source');
+    const sourceRef = readMetadataString(metadata, 'sourceRef');
     let turnId = '';
 
     try {
@@ -1184,10 +1263,6 @@ export class ThreadHost {
       this.turnCounter += 1;
       turnId = this.makeId('turn');
       this.currentTurnId = turnId;
-      const metadata = {
-        ...(pending.metadata ?? {}),
-        ...(options.metadata ?? {}),
-      };
       const turnKind: TurnKind = options.turnKind ?? pending.turnKind ?? 'user';
       this.facade.setCurrentInput(pending.text);
       await this.dispatchObserveHooks(CoreLifecycle.CallStart, {
@@ -1218,7 +1293,11 @@ export class ThreadHost {
           facts,
           decisionIds,
           toolCallIds,
-        });
+        }, pickOutcomeExtras({
+          ...(source !== undefined ? { source } : {}),
+          ...(sourceRef !== undefined ? { sourceRef } : {}),
+          pendingWakeups: this.collectPendingWakeups(),
+        }));
       }
       if (consume.status === 'duplicate') {
         return this.rejectedOutcome(
@@ -1227,6 +1306,11 @@ export class ThreadHost {
           startedAt,
           inputId,
           { facts, decisionIds, toolCallIds },
+          pickOutcomeExtras({
+            ...(source !== undefined ? { source } : {}),
+            ...(sourceRef !== undefined ? { sourceRef } : {}),
+            pendingWakeups: this.collectPendingWakeups(),
+          }),
         );
       }
       facts.push(consume.fact);
@@ -1238,6 +1322,12 @@ export class ThreadHost {
       observation.segment = this.executionStatus.beginSegment();
       observation.started = true;
       emitNotification(createCallStart());
+      this.deliverObserverSessionEvent({
+        type: 'turn.started',
+        turn: callIndex,
+        ...(source !== undefined ? { source } : {}),
+        ...(sourceRef !== undefined ? { sourceRef } : {}),
+      });
       return await this.executeCall({
         pending,
         effectiveInput,
@@ -1249,6 +1339,8 @@ export class ThreadHost {
         callIndex,
         turnId,
         observation,
+        ...(source !== undefined ? { source } : {}),
+        ...(sourceRef !== undefined ? { sourceRef } : {}),
       });
     } catch (error) {
       this.currentTurnId = null;
@@ -1264,7 +1356,11 @@ export class ThreadHost {
           facts,
           decisionIds,
           toolCallIds,
-        });
+        }, pickOutcomeExtras({
+          ...(source !== undefined ? { source } : {}),
+          ...(sourceRef !== undefined ? { sourceRef } : {}),
+          pendingWakeups: this.collectPendingWakeups(),
+        }));
       }
       if (error instanceof ThreadHostError) {
         this.settleObservationOnFailure(
@@ -1284,6 +1380,11 @@ export class ThreadHost {
           toolCallIds,
           facts,
           error: { code: error.code, message: error.message },
+          ...pickOutcomeExtras({
+            ...(source !== undefined ? { source } : {}),
+            ...(sourceRef !== undefined ? { sourceRef } : {}),
+            pendingWakeups: this.collectPendingWakeups(),
+          }),
           startedAt,
           finishedAt: this.now(),
         };
@@ -2027,6 +2128,8 @@ export class ThreadHost {
     readonly callIndex: number;
     readonly turnId: string;
     readonly observation: RunObservationState;
+    readonly source?: string;
+    readonly sourceRef?: string;
   }): Promise<ThreadHostCallOutcome> {
     const {
       pending,
@@ -2039,10 +2142,22 @@ export class ThreadHost {
       callIndex,
       turnId,
       observation,
+      source,
+      sourceRef,
     } = input;
     const maxSteps = options.maxSteps ?? this.maxSteps;
     let lastResponse = '';
     let steps = 0;
+    let providerStopReason: string | null | undefined;
+    const currentModel = (): ModelRequestOutcome | undefined =>
+      providerStopReason !== undefined ? { providerStopReason } : undefined;
+    const buildExtras = (pendingWakeups: readonly PendingWakeup[]): ThreadHostOutcomeExtras =>
+      pickOutcomeExtras({
+        pendingWakeups,
+        ...(source !== undefined ? { source } : {}),
+        ...(sourceRef !== undefined ? { sourceRef } : {}),
+        ...(currentModel() !== undefined ? { model: currentModel() } : {}),
+      });
 
     try {
       for (let step = 0; step < maxSteps; step += 1) {
@@ -2062,6 +2177,9 @@ export class ThreadHost {
             callIndex,
             turnId,
             observation,
+            ...(source !== undefined ? { source } : {}),
+            ...(sourceRef !== undefined ? { sourceRef } : {}),
+            ...(currentModel() !== undefined ? { model: currentModel() } : {}),
           });
         }
         await this.syncWorkingContext();
@@ -2105,6 +2223,8 @@ export class ThreadHost {
           );
         }
 
+        // 模型归因以请求发出时刻的 meta 为准（与旧 react-loop 一致）。
+        const modelAtRequest = this.getModelControl().getLLMMeta();
         let response: LLMResponse;
         try {
           const chatOptions: LLMChatOptions | undefined = options.signal
@@ -2134,7 +2254,24 @@ export class ThreadHost {
             turnId,
             observation,
             error: { code: 'model_request_failed', message },
+            ...(source !== undefined ? { source } : {}),
+            ...(sourceRef !== undefined ? { sourceRef } : {}),
+            ...(currentModel() !== undefined ? { model: currentModel() } : {}),
           });
+        }
+
+        providerStopReason = response.stopReason;
+        if (response.usage) {
+          this.usageStats.record(
+            callIndex,
+            step,
+            response.usage,
+            {
+              ...(modelAtRequest.modelName ? { modelName: modelAtRequest.modelName } : {}),
+              ...(modelAtRequest.presetName ? { presetName: modelAtRequest.presetName } : {}),
+            },
+            response.timing,
+          );
         }
 
         // 只有包含目标工具结果的实际模型请求成功取得响应，才确认
@@ -2155,6 +2292,7 @@ export class ThreadHost {
           message: buildAssistantBlockMessage(normalizedResponse),
           factSink: facts,
         });
+        emitAssistantResponseEvents(normalizedResponse, callIndex, this.sessionEventSink);
         await this.syncWorkingContext();
 
         const decisionId = this.makeId('decision');
@@ -2220,6 +2358,9 @@ export class ThreadHost {
             callIndex,
             turnId,
             observation,
+            ...(source !== undefined ? { source } : {}),
+            ...(sourceRef !== undefined ? { sourceRef } : {}),
+            ...(currentModel() !== undefined ? { model: currentModel() } : {}),
           });
         }
 
@@ -2276,6 +2417,9 @@ export class ThreadHost {
             callIndex,
             turnId,
             observation,
+            ...(source !== undefined ? { source } : {}),
+            ...(sourceRef !== undefined ? { sourceRef } : {}),
+            ...(currentModel() !== undefined ? { model: currentModel() } : {}),
           });
         }
       }
@@ -2283,7 +2427,7 @@ export class ThreadHost {
       this.currentTurnId = null;
       if (error instanceof ThreadHostLedgerRejection) {
         const finishedAt = this.now();
-        this.finishCallObservation(observation, turnId, {
+        const observationOutcome: CallOutcome = {
           status: 'failed',
           reason: 'error',
           response: lastResponse,
@@ -2291,7 +2435,10 @@ export class ThreadHost {
           startedAt,
           finishedAt,
           error: { category: error.reason, message: error.message },
-        });
+          ...buildExtras(this.collectPendingWakeups()),
+        };
+        this.finishCallObservation(observation, turnId, observationOutcome);
+        this.emitTurnSessionEvent({ turn: callIndex, outcome: observationOutcome });
         return {
           status: 'rejected',
           reason: error.reason,
@@ -2302,13 +2449,14 @@ export class ThreadHost {
           toolCallIds,
           facts,
           error: { code: error.reason, message: error.message },
+          ...buildExtras(this.collectPendingWakeups()),
           startedAt,
           finishedAt,
         };
       }
       if (error instanceof ThreadHostError) {
         const finishedAt = this.now();
-        this.finishCallObservation(observation, turnId, {
+        const observationOutcome: CallOutcome = {
           status: 'failed',
           reason: 'error',
           response: lastResponse,
@@ -2316,7 +2464,10 @@ export class ThreadHost {
           startedAt,
           finishedAt,
           error: { category: error.code, message: error.message },
-        });
+          ...buildExtras(this.collectPendingWakeups()),
+        };
+        this.finishCallObservation(observation, turnId, observationOutcome);
+        this.emitTurnSessionEvent({ turn: callIndex, outcome: observationOutcome });
         return {
           status: 'error',
           reason: error.code,
@@ -2327,19 +2478,24 @@ export class ThreadHost {
           toolCallIds,
           facts,
           error: { code: error.code, message: error.message },
+          ...buildExtras(this.collectPendingWakeups()),
           startedAt,
           finishedAt,
         };
       }
-      this.finishCallObservation(observation, turnId, {
+      const finishedAt = this.now();
+      const observationOutcome: CallOutcome = {
         status: 'failed',
         reason: 'error',
         response: lastResponse,
         steps,
         startedAt,
-        finishedAt: this.now(),
+        finishedAt,
         error: { category: 'exception', message: errorMessage(error) },
-      });
+        ...buildExtras(this.collectPendingWakeups()),
+      };
+      this.finishCallObservation(observation, turnId, observationOutcome);
+      this.emitTurnSessionEvent({ turn: callIndex, outcome: observationOutcome });
       throw error;
     }
 
@@ -2358,6 +2514,9 @@ export class ThreadHost {
       callIndex,
       turnId,
       observation,
+      ...(source !== undefined ? { source } : {}),
+      ...(sourceRef !== undefined ? { sourceRef } : {}),
+      ...(currentModel() !== undefined ? { model: currentModel() } : {}),
     });
   }
 
@@ -2376,6 +2535,9 @@ export class ThreadHost {
     readonly turnId: string;
     readonly observation: RunObservationState;
     readonly error?: { readonly code: string; readonly message: string };
+    readonly source?: string;
+    readonly sourceRef?: string;
+    readonly model?: ModelRequestOutcome;
   }): Promise<ThreadHostCallOutcome> {
     const finishedAt = this.now();
     const executionStatus: ExecutionStatus =
@@ -2401,6 +2563,12 @@ export class ThreadHost {
         }
       : undefined;
     const pendingWakeups = this.collectPendingWakeups();
+    const extras = pickOutcomeExtras({
+      pendingWakeups,
+      ...(input.source !== undefined ? { source: input.source } : {}),
+      ...(input.sourceRef !== undefined ? { sourceRef: input.sourceRef } : {}),
+      ...(input.model !== undefined ? { model: input.model } : {}),
+    });
     const outcome: CallOutcome = {
       status: executionStatus,
       reason: executionReason,
@@ -2409,7 +2577,7 @@ export class ThreadHost {
       startedAt: input.startedAt,
       finishedAt,
       ...(executionError ? { error: executionError } : {}),
-      ...(pendingWakeups.length > 0 ? { pendingWakeups } : {}),
+      ...extras,
     };
 
     await this.dispatchObserveHooks(CoreLifecycle.CallFinish, {
@@ -2422,6 +2590,7 @@ export class ThreadHost {
       outcome,
     } satisfies CallFinishContext);
     this.finishCallObservation(input.observation, input.turnId, outcome);
+    this.emitTurnSessionEvent({ turn: input.callIndex, outcome });
     await this.dispatchObserveHooks(CoreLifecycle.TurnSettled, {
       turnId: input.turnId,
       runtimeInstanceId: `${this.threadId}:${this.sessionId}:${this.generation}`,
@@ -2442,6 +2611,7 @@ export class ThreadHost {
       toolCallIds: input.toolCallIds,
       facts: input.facts,
       ...(input.error ? { error: input.error } : {}),
+      ...extras,
       startedAt: input.startedAt,
       finishedAt,
     };
@@ -2486,6 +2656,7 @@ export class ThreadHost {
     if (guard.decision === Decision.Deny) {
       const result = buildErrorExecResult(guard.reason ?? 'Tool blocked by reverse hook');
       await this.commitToolResultBlock(toolCall, result, toolSource, facts);
+      emitToolResultEvents(toolCall, result, callIndex, this.sessionEventSink);
       await this.syncWorkingContext();
       await this.dispatchToolFinishedObserve({
         toolCall,
@@ -2504,6 +2675,7 @@ export class ThreadHost {
         : 'This tool is currently disabled and cannot be used.';
       const result = buildErrorExecResult(message);
       await this.commitToolResultBlock(toolCall, result, toolSource, facts);
+      emitToolResultEvents(toolCall, result, callIndex, this.sessionEventSink);
       await this.syncWorkingContext();
       await this.dispatchToolFinishedObserve({
         toolCall,
@@ -2615,6 +2787,7 @@ export class ThreadHost {
       toolSource,
       facts,
     );
+    emitToolResultEvents(toolCall, deliveredResult, callIndex, this.sessionEventSink);
     await this.syncWorkingContext();
     const blockMessage = committedResult.message;
     this.pendingToolDeliveries.set(ledgerCallId, {
@@ -3204,6 +3377,50 @@ export class ThreadHost {
     }
   }
 
+  private deliverObserverSessionEvent(event: SessionEvent): void {
+    const observer = this.options.observer;
+    if (!observer?.onSessionEvent || this.observerClosed) return;
+    try {
+      observer.onSessionEvent(event, this.observationScope());
+    } catch (error) {
+      this.logger.warn('observer.onSessionEvent failed', {
+        type: event.type,
+        message: errorMessage(error),
+      });
+    }
+  }
+
+  /**
+   * 回合终态会话事件：completed → turn.completed（带本 call 用量汇总与 outcome 透传字段），
+   * cancelled → turn.cancelled，其余失败（含 limit_reached / rejected / error）→ turn.failed。
+   */
+  private emitTurnSessionEvent(input: {
+    readonly turn: number;
+    readonly outcome: CallOutcome;
+  }): void {
+    if (input.outcome.status === 'completed') {
+      const callUsage = this.usageStats.getCallUsage(input.turn)?.totalUsage;
+      emitTurnCompleted(
+        input.turn,
+        callUsage
+          ? {
+              inputTokens: callUsage.inputTokens,
+              outputTokens: callUsage.outputTokens,
+              totalTokens: callUsage.totalTokens,
+            }
+          : undefined,
+        input.outcome,
+        this.sessionEventSink,
+      );
+      return;
+    }
+    if (input.outcome.status === 'cancelled') {
+      emitTurnCancelled(input.turn, input.outcome, this.sessionEventSink);
+      return;
+    }
+    emitTurnFailed(input.turn, input.outcome, this.sessionEventSink);
+  }
+
   private publishExecutionStatusToObserver(): void {
     const observer = this.options.observer;
     if (!observer?.onExecutionStatus || this.observerClosed) return;
@@ -3309,6 +3526,7 @@ export class ThreadHost {
       readonly decisionIds?: string[];
       readonly toolCallIds?: string[];
     },
+    extras?: ThreadHostOutcomeExtras,
   ): ThreadHostCallOutcome {
     return {
       status: 'rejected',
@@ -3320,6 +3538,7 @@ export class ThreadHost {
       toolCallIds: progress?.toolCallIds ?? [],
       facts: progress?.facts ?? [],
       error: { code: String(reason), message },
+      ...(extras ?? {}),
       startedAt,
       finishedAt: this.now(),
     };

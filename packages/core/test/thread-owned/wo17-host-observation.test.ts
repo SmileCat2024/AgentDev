@@ -363,7 +363,16 @@ describe('WO-17 ThreadHost observation (O1)', () => {
         stage: 'completed',
         callActive: false,
       });
-      expect(observed.sessionEvents).toHaveLength(0);
+      expect(observed.sessionEvents.map(({ event }) => event.type)).toEqual([
+        'turn.started',
+        'item.started',
+        'item.completed',
+        'item.completed',
+        'turn.completed',
+      ]);
+      for (const { scope } of observed.sessionEvents) {
+        expect(scope).toEqual({ threadId, sessionId: 's0', generation: 1 });
+      }
     } finally {
       await host.dispose();
     }
@@ -580,8 +589,24 @@ describe('WO-17 ThreadHost observation (O1)', () => {
       expect(
         observedB.notifications.filter(({ notification }) => notification.type === 'call.start'),
       ).toHaveLength(1);
-      expect(observedA.sessionEvents).toHaveLength(0);
-      expect(observedB.sessionEvents).toHaveLength(0);
+      expect(observedA.sessionEvents.length).toBeGreaterThan(0);
+      expect(observedB.sessionEvents.length).toBeGreaterThan(0);
+      for (const { scope } of observedA.sessionEvents) {
+        expect(scope).toEqual({
+          threadId: threadA,
+          sessionId: 's0',
+          generation: 1,
+          agentId: 'agent-a',
+        });
+      }
+      for (const { scope } of observedB.sessionEvents) {
+        expect(scope).toEqual({
+          threadId: threadB,
+          sessionId: 's1',
+          generation: 2,
+          agentId: 'agent-b',
+        });
+      }
     } finally {
       await hostA.dispose();
       await hostB.dispose();

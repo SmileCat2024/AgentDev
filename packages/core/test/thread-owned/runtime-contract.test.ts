@@ -8,12 +8,13 @@
 
 import { afterAll, describe, expect, it } from 'vitest';
 import { createHash } from 'node:crypto';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import {
   ThreadEventStore,
+  openFileThreadStore,
   ThreadOwnedValidationError,
   ThreadRuntime,
   commitThreadEvent,
@@ -40,6 +41,7 @@ import {
   threadArchived,
   threadCreated,
 } from './helpers.js';
+import { createFileStoreTestSupport } from './file-store-test-support.js';
 
 const roots: string[] = [];
 
@@ -145,7 +147,7 @@ function expectProjectionConsistent(
 describe('thread-owned runtime recovery and tool outcome contract (WO-04)', () => {
   it('recovers to a new runtime generation while keeping thread, session, inbox and succession, and fences old generation', async () => {
     const root = await freshRoot();
-    const store = new ThreadEventStore({ rootDir: root });
+    const store = openFileThreadStore({ rootDir: root });
 
     committed(
       await store.commit(
@@ -343,7 +345,7 @@ describe('thread-owned runtime recovery and tool outcome contract (WO-04)', () =
 
   it('rejects invalid recovery payloads and supports idempotent recovery retries', async () => {
     const root = await freshRoot();
-    const store = new ThreadEventStore({ rootDir: root });
+    const store = openFileThreadStore({ rootDir: root });
     committed(
       await store.commit(
         threadCreated({
@@ -421,7 +423,7 @@ describe('thread-owned runtime recovery and tool outcome contract (WO-04)', () =
 
   it('separates tool execution, stored result and delivery evidence, and never turns unknown into success or redo', async () => {
     const root = await freshRoot();
-    const store = new ThreadEventStore({ rootDir: root });
+    const store = openFileThreadStore({ rootDir: root });
     const adapter = new WitnessAdapter();
     committed(
       await store.commit(
@@ -679,7 +681,7 @@ describe('thread-owned runtime recovery and tool outcome contract (WO-04)', () =
 
   it('resolves competing recovery commits to exactly one winner and one generation', async () => {
     const root = await freshRoot();
-    const seed = new ThreadEventStore({ rootDir: root });
+    const seed = openFileThreadStore({ rootDir: root });
     committed(
       await seed.commit(
         threadCreated({
@@ -701,8 +703,8 @@ describe('thread-owned runtime recovery and tool outcome contract (WO-04)', () =
       if (arrived === 2) bothArrived.resolve();
       await release.promise;
     };
-    const storeA = new ThreadEventStore({ rootDir: root, commitBarrier: gate });
-    const storeB = new ThreadEventStore({ rootDir: root, commitBarrier: gate });
+    const storeA = openFileThreadStore({ rootDir: root, commitBarrier: gate });
+    const storeB = openFileThreadStore({ rootDir: root, commitBarrier: gate });
 
     const metaA = meta('recover-race-a');
     const metaB = meta('recover-race-b');
@@ -718,7 +720,7 @@ describe('thread-owned runtime recovery and tool outcome contract (WO-04)', () =
     expect(rejectedResults).toHaveLength(1);
     expect(rejectedResults[0]).toMatchObject({ status: 'rejected', reason: 'stale_generation' });
 
-    const reopened = new ThreadEventStore({ rootDir: root });
+    const reopened = openFileThreadStore({ rootDir: root });
     const prefix = await reopened.readCommittedPrefix(THREAD_A);
     expect(prefix).toHaveLength(2);
     expect(prefix[1]).toMatchObject({
@@ -774,7 +776,7 @@ describe('thread-owned runtime recovery and tool outcome contract (WO-04)', () =
 
   it('stores runtime status in snapshot v4, rebuilds tool outcomes from facts and rejects stale runtime snapshots', async () => {
     const root = await freshRoot();
-    const store = new ThreadEventStore({ rootDir: root });
+    const store = openFileThreadStore({ rootDir: root });
     committed(
       await store.commit(
         threadCreated({
@@ -791,8 +793,8 @@ describe('thread-owned runtime recovery and tool outcome contract (WO-04)', () =
     committed(await runtime.recordToolResult('c1', 'digest:c1', meta('store-c1')));
     committed(await runtime.stop('down', meta('stop')));
 
-    const layout = store.layoutFor(THREAD_A);
-    const snapshotText = await readFile(layout.snapshotFile, 'utf8');
+    const support = createFileStoreTestSupport(root);
+    const snapshotText = (await support.readSnapshotText(THREAD_A)) as string;
     const snapshot = JSON.parse(snapshotText) as {
       formatVersion: number;
       threadId: string;
@@ -833,7 +835,7 @@ describe('thread-owned runtime recovery and tool outcome contract (WO-04)', () =
     const forged = JSON.parse(snapshotText) as typeof snapshot;
     forged.state.runtimeStatus = 'running';
     forged.digest = recomputeSnapshotDigest(forged);
-    await writeFile(layout.snapshotFile, JSON.stringify(forged, null, 2), 'utf8');
+    await support.writeSnapshotText(THREAD_A, JSON.stringify(forged, null, 2));
     const recovered = await store.recoverProjection(THREAD_A);
     expect(recovered.source).toBe('rebuild');
     expect(recovered.snapshotStatus).toBe('invalid');
@@ -848,7 +850,7 @@ describe('thread-owned runtime recovery and tool outcome contract (WO-04)', () =
 
   it('keeps archived thread boundaries explicit for in-flight tool calls', async () => {
     const root = await freshRoot();
-    const store = new ThreadEventStore({ rootDir: root });
+    const store = openFileThreadStore({ rootDir: root });
     const adapter = new WitnessAdapter();
     committed(
       await store.commit(

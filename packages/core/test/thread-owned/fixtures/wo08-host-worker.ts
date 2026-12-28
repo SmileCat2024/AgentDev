@@ -13,6 +13,7 @@ import { join } from 'node:path';
 
 import {
   ThreadEventStore,
+  openFileThreadStore,
   assembleThreadHost,
   type AgentFeature,
   type LLMClient,
@@ -162,7 +163,7 @@ class WitnessLLM implements LLMClient {
 
 async function run(): Promise<unknown> {
   await mkdir(input.witnessDir, { recursive: true });
-  const store = new ThreadEventStore({ rootDir: input.rootDir });
+  const store = openFileThreadStore({ rootDir: input.rootDir });
   const feature = new FileEffectToolFeature({
     effectDir: join(input.witnessDir, 'effects'),
   });

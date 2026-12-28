@@ -7,15 +7,14 @@
 
 import { afterAll, describe, expect, it } from 'vitest';
 import fc from 'fast-check';
-import { mkdir, mkdtemp, readFile, readdir, rm, unlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { ThreadEventStore, rebuildFrameworkControlProjection } from '../../src/core/thread-owned/index.js';
+import { openFileThreadStore, rebuildFrameworkControlProjection } from '../../src/core/thread-owned/index.js';
 import type {
   EventEnvelope,
   ThreadEventCommitRequest,
-  ThreadEventStoreLayout,
 } from '../../src/core/thread-owned/index.js';
 import {
   THREAD_A,
@@ -23,6 +22,8 @@ import {
   runValidHistory,
 } from './helpers.js';
 import type { HistoryScript, RawAction } from './helpers.js';
+import { createFileStoreTestSupport } from './file-store-test-support.js';
+import type { FileStoreTestSupport } from './file-store-test-support.js';
 
 const nonEmptyText = fc
   .string({ minLength: 1, maxLength: 12 })
@@ -93,19 +94,8 @@ async function freshRoot(): Promise<string> {
   return root;
 }
 
-async function listEventFiles(layout: ThreadEventStoreLayout): Promise<string[]> {
-  try {
-    return (await readdir(layout.eventsDir)).sort(
-      (left, right) => Number.parseInt(left, 10) - Number.parseInt(right, 10),
-    );
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
-    throw error;
-  }
-}
-
 async function applySnapshotMutation(
-  layout: ThreadEventStoreLayout,
+  support: FileStoreTestSupport,
   mutation: SnapshotMutation,
   snapshotHistory: readonly string[],
   currentPrefixLength: number,
@@ -114,16 +104,14 @@ async function applySnapshotMutation(
     case 'none':
       return false;
     case 'delete':
-      await unlink(layout.snapshotFile).catch(() => {});
+      await support.deleteSnapshot(THREAD_A);
       return false;
     case 'corrupt':
-      await mkdir(layout.threadDir, { recursive: true });
-      await writeFile(layout.snapshotFile, '{"broken":', 'utf8');
+      await support.writeSnapshotText(THREAD_A, '{"broken":');
       return false;
     case 'forged':
-      await mkdir(layout.threadDir, { recursive: true });
-      await writeFile(
-        layout.snapshotFile,
+      await support.writeSnapshotText(
+        THREAD_A,
         JSON.stringify({
           formatVersion: 3,
           threadId: THREAD_A,
@@ -143,12 +131,11 @@ async function applySnapshotMutation(
           },
           digest: `sha256:${'b'.repeat(64)}`,
         }),
-        'utf8',
       );
       return false;
     case 'stale':
       if (snapshotHistory.length > 0 && currentPrefixLength > 1) {
-        await writeFile(layout.snapshotFile, snapshotHistory[0], 'utf8');
+        await support.writeSnapshotText(THREAD_A, snapshotHistory[0]);
         return true;
       }
       return false;
@@ -170,10 +157,10 @@ describe('thread-owned event store properties (WO-02)', () => {
     await fc.assert(
       fc.asyncProperty(scriptArb, async (script) => {
         const root = await freshRoot();
-        const layout = new ThreadEventStore({ rootDir: root }).layoutFor(THREAD_A);
+        const support = createFileStoreTestSupport(root);
         const run = runValidHistory(script);
         const records = run.records;
-        let store = new ThreadEventStore({ rootDir: root });
+        let store = openFileThreadStore({ rootDir: root });
         // 先走公共读取入口初始化当前代际存储根标记，再模拟提交前缓存损坏/伪造。
         expect(await store.readCommittedPrefix(THREAD_A)).toEqual([]);
         const committedPrefix: EventEnvelope[] = [];
@@ -185,15 +172,15 @@ describe('thread-owned event store properties (WO-02)', () => {
           const plan = script.plans[index % script.plans.length];
 
           if (plan.restart) {
-            store = new ThreadEventStore({ rootDir: root });
+            store = openFileThreadStore({ rootDir: root });
           }
 
           // 提交前破坏/替换缓存：提交路径不得读取快照授权写入。
-          await applySnapshotMutation(layout, plan.snapshotMutation, snapshotHistory, committedPrefix.length);
+          await applySnapshotMutation(support, plan.snapshotMutation, snapshotHistory, committedPrefix.length);
 
           let committedFact: EventEnvelope;
           if (plan.crashAfterPublish) {
-            const crashing = new ThreadEventStore({
+            const crashing = openFileThreadStore({
               rootDir: root,
               commitBarrier(phase) {
                 if (phase === 'after-publish') {
@@ -228,7 +215,7 @@ describe('thread-owned event store properties (WO-02)', () => {
 
           committedPrefix.push(committedFact);
           cards.push({ request: record.request, fact: committedFact });
-          expect(await listEventFiles(layout)).toHaveLength(committedPrefix.length);
+          expect(await support.listEventFileNames(THREAD_A)).toHaveLength(committedPrefix.length);
           expect(await store.readCommittedPrefix(THREAD_A)).toEqual(committedPrefix);
 
           if (plan.retryDuplicate) {
@@ -238,20 +225,20 @@ describe('thread-owned event store properties (WO-02)', () => {
               eventId: `${card.request.eventId}-retry-${index}`,
               expectedPosition: 1,
             } as ThreadEventCommitRequest;
-            const beforeFiles = await listEventFiles(layout);
+            const beforeFiles = await support.listEventFileNames(THREAD_A);
             const retried = await store.commit(retryRequest);
             expect(retried.status).toBe('duplicate');
             if (retried.status === 'duplicate') {
               expect(retried.fact).toEqual(card.fact);
               expect(retried.projection).toEqual(oracleProjection(committedPrefix));
             }
-            expect(await listEventFiles(layout)).toEqual(beforeFiles);
+            expect(await support.listEventFileNames(THREAD_A)).toEqual(beforeFiles);
             reached.duplicates += 1;
           }
 
           // 提交后再施加一次快照变更，覆盖读取侧快照命中/滞后/失效回退。
           const staleApplied = await applySnapshotMutation(
-            layout,
+            support,
             plan.snapshotMutation,
             snapshotHistory,
             committedPrefix.length,
@@ -298,12 +285,12 @@ describe('thread-owned event store properties (WO-02)', () => {
             expect(recovered.snapshotStatus).toBe('invalid');
           }
 
-          const snapshotText = await readFile(layout.snapshotFile, 'utf8').catch(() => null);
+          const snapshotText = await support.readSnapshotText(THREAD_A);
           if (snapshotText !== null) snapshotHistory.push(snapshotText);
         }
 
         expect(await store.readCommittedPrefix(THREAD_A)).toEqual(run.prefix);
-        expect(await listEventFiles(layout)).toEqual(
+        expect(await support.listEventFileNames(THREAD_A)).toEqual(
           run.prefix.map((_, index) => `${index + 1}.json`),
         );
         expect(await store.readProjection(THREAD_A)).toEqual(oracleProjection(run.prefix));

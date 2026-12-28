@@ -22,7 +22,8 @@
     "check:versions": "node scripts/check-versions.mjs",
     "check:deps": "node scripts/dep-audit.mjs",
     "check:core-deps": "node scripts/assert-core-deps.mjs",
-    "build-and-pack-features": "node scripts/build-and-pack-features.mjs"
+    "build-and-pack-features": "node scripts/build-and-pack-features.mjs",
+    "bench:thread-owned": "tsx scripts/benchmark-thread-owned-store.ts"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

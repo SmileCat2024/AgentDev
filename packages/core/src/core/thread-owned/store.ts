@@ -1,27 +1,19 @@
 /**
- * Thread-Owned Persistence 0.3.0 可重启事实存储（WO-02 / WO-03 / WO-04）。
+ * Thread-Owned Persistence 0.3.0 逻辑事实存储（WO-02 / WO-03 / WO-04 / WO-12）。
  *
- * 存储形态：per-thread 目录下按 position 命名的不可变事实文件
- * （`events/<position>.json`）。一次提交先把规范化事实写入临时文件并 fflush，
- * 再用原子硬链接发布到目标位置：链接成功即已提交，链接 EEXIST 表示同一位置
- * 已有胜者。该原语在 POSIX 与 Windows 上均由文件系统保证原子性，不需要跨进程
- * 锁，也不会留下半行或半提交事实。
+ * 本模块只定义逻辑 Thread Store 及其物理 Adapter 契约（`ThreadStoreAdapter`）：
+ * 有序提交、幂等、Thread 归属、已提交前缀与游标切片、投影恢复与投影缓存权威
+ * 关系。物理布局、文件原子发布、同步屏障、临时文件、快照文件编码与存储根格式
+ * 代际拒绝规则都在 Adapter 内（当前唯一实现见 `file-store-adapter.ts`）。
  *
- * 投影快照 `projection.json` 只是缓存：它带格式版本（当前 4）、Thread 绑定、
- * 覆盖位置摘要与内容摘要。读取时只有在摘要和事实前缀都匹配时才用“快照 +
- * 尾部重放”，否则从已提交事实前缀从零重建并修复缓存。提交路径从不读取快照，
- * 幂等、顺序、世代 fence 与归档判定全部来自已提交事实前缀。账本损坏（非法
- * JSON、缺号、越序、重复键、跨线程内容等）显式抛出 ThreadOwnedStoreError，
- * 不静默截断或回退到缓存。工具三态读取面不进入快照缓存，始终从权威前缀重建。
- *
- * 存储根格式代际（WO-09）：存储根下的 `storage-root.json` 只表达目录/文件
- * 布局格式，当前代际为 1。空根首次打开时幂等创建标记；未知代际、非法标记、
- * 无标记但已有数据的根显式拒绝，且拒绝路径不改写事件或快照。
+ * 投影快照只是缓存：逻辑层只有在快照覆盖位置、事实前缀摘要与前缀折叠状态
+ * 全部与权威事实匹配时才采用“快照 + 尾部重放”，否则从已提交事实前缀从零重建
+ * 并尽力修复缓存；提交路径从不读取快照。账本损坏（越序、重复键、跨线程内容等）
+ * 显式抛出 ThreadOwnedStoreError，不静默截断或回退到缓存。工具三态读取面不进入
+ * 快照缓存，始终从权威前缀重建。
  */
 
-import { createHash, randomUUID } from 'crypto';
-import { copyFile, link, mkdir, open, readFile, readdir, rename, unlink, writeFile } from 'fs/promises';
-import { join } from 'path';
+import { createHash } from 'crypto';
 
 import {
   ThreadOwnedValidationError,
@@ -62,7 +54,6 @@ import type {
   ThreadBranchProjection,
   ThreadEventCommitRequest,
   ThreadEventCommitResult,
-  ThreadEventKind,
   ThreadEventRejectionReason,
   ThreadFactSlice,
   ThreadId,
@@ -76,25 +67,6 @@ export interface ThreadEventCommitBarrierContext {
   readonly fact: EventEnvelope;
 }
 
-export interface ThreadEventStoreOptions {
-  readonly rootDir: string;
-  /**
-   * 可选确定性提交阶段屏障：仅供宿主观测或故障注入（如父进程在指定阶段终止
-   * 子进程）。默认无操作；回调抛错会向上传播，已发布事实不回滚。
-   */
-  readonly commitBarrier?: (
-    phase: ThreadEventCommitPhase,
-    context: ThreadEventCommitBarrierContext,
-  ) => void | Promise<void>;
-}
-
-export interface ThreadEventStoreLayout {
-  readonly threadDir: string;
-  readonly eventsDir: string;
-  readonly tmpDir: string;
-  readonly snapshotFile: string;
-}
-
 export type ThreadOwnedStoreErrorCode =
   | 'invalid_root_dir'
   | 'corrupted_ledger'
@@ -102,14 +74,6 @@ export type ThreadOwnedStoreErrorCode =
   | 'unsupported_storage_generation'
   | 'unversioned_storage_root'
   | 'storage_root_io_error';
-
-/** 存储根格式标记文件名（位于存储根，不进入任何 Thread 目录）。 */
-export const THREAD_STORE_ROOT_MARKER_FILE = 'storage-root.json';
-/** 当前 Thread-Owned 存储根格式代际。 */
-export const THREAD_STORE_ROOT_FORMAT_GENERATION = 1;
-const ROOT_MARKER_KEYS = ['formatGeneration'] as const;
-const ROOT_MARKER_KEY_PATTERN = /"formatGeneration"\s*:/g;
-const ROOT_MARKER_TMP_PATTERN = /^\.storage-root\.json\.[0-9]+-[0-9a-f-]+\.tmp$/;
 
 /** 存储层显式失败：损坏账本等非正常事件拒绝路径。 */
 export class ThreadOwnedStoreError extends Error {
@@ -144,136 +108,20 @@ export interface ThreadProjectionRecovery {
   readonly snapshotThrough: number | null;
 }
 
-const SNAPSHOT_FORMAT_VERSION = 4;
-const EVENT_FILE_PATTERN = /^([1-9][0-9]*)\.json$/;
-const DIGEST_PATTERN = /^sha256:[0-9a-f]{64}$/;
-const FACT_KEYS = [
-  'threadId',
-  'position',
-  'eventId',
-  'idempotencyKey',
-  'cause',
-  'kind',
-  'payload',
-] as const;
-const PAYLOAD_KEYS: Record<ThreadEventKind, readonly string[]> = {
-  'thread.created': ['initialSessionId', 'generation'],
-  'input.accepted': ['inputId'],
-  'input.consumed': ['inputId', 'sessionId'],
-  'succession.requested': ['successionId', 'candidateSessionId'],
-  'session.successor.prepared': ['successionId', 'candidateSessionId'],
-  'session.successor.ready': ['successionId', 'candidateSessionId'],
-  'thread.head.advanced': ['successionId', 'fromSessionId', 'toSessionId'],
-  'succession.failed': ['successionId', 'candidateSessionId', 'reason'],
-  'runtime.stopped': ['generation', 'reason'],
-  'runtime.recovered': ['fromGeneration', 'generation'],
-  'tool.call.started': ['callId', 'generation', 'sessionId', 'toolName'],
-  'tool.result.stored': ['callId', 'generation', 'sessionId', 'resultDigest'],
-  'tool.result.delivered': ['callId', 'generation', 'sessionId'],
-  'tool.outcome.reconciled': ['callId', 'generation', 'sessionId', 'outcome', 'resultDigest'],
-  'binding.created': ['bindingId', 'capability', 'externalId', 'recipient', 'sessionId', 'generation'],
-  'binding.result.received': ['bindingId', 'recipient', 'resultDigest', 'generation'],
-  'binding.result.delivered': ['bindingId', 'recipient', 'resultDigest', 'sessionId', 'generation'],
-  'binding.reconciled': [
-    'bindingId',
-    'outcome',
-    'resultDigest',
-    'reconcileRef',
-    'sessionId',
-    'generation',
-  ],
-  'feature.state.captured': [
-    'featureId',
-    'scope',
-    'version',
-    'parentVersion',
-    'source',
-    'restoreReason',
-    'snapshot',
-  ],
-  'feature.state.restored': [
-    'featureId',
-    'scope',
-    'version',
-    'source',
-    'restoreReason',
-    'status',
-    'detail',
-    'sessionId',
-    'generation',
-  ],
-  'composition.revision.staged': [
-    'revision',
-    'digest',
-    'declaredVersions',
-    'implementationIdentity',
-    'behaviorIdentity',
-    'axSurface',
-    'sessionId',
-    'generation',
-  ],
-  'composition.revision.committed': [
-    'revision',
-    'digest',
-    'declaredVersions',
-    'implementationIdentity',
-    'behaviorIdentity',
-    'axSurface',
-    'sessionId',
-    'generation',
-  ],
-  'composition.revision.rolled_back': ['revision', 'digest', 'reason', 'sessionId', 'generation'],
-  'decision.recorded': [
-    'decisionId',
-    'sessionId',
-    'generation',
-    'compositionRevision',
-    'featureStateRefs',
-    'contextPrefix',
-  ],
-  'hook.effect.recorded': [
-    'hookName',
-    'effect',
-    'target',
-    'compositionRevision',
-    'detail',
-    'sessionId',
-    'generation',
-  ],
-  'block.committed': ['blockId', 'sourceSessionId', 'producer', 'kind', 'derivedFrom'],
-  'block.retired': ['blockId', 'status'],
-  'thread.archived': [],
-};
-const SNAPSHOT_KEYS = ['formatVersion', 'threadId', 'through', 'prefixDigest', 'state', 'digest'] as const;
-const SNAPSHOT_STATE_KEYS = [
-  'headSessionId',
-  'generation',
-  'runtimeStatus',
-  'archived',
-  'succession',
-  'usedSuccessionIds',
-  'historicalSessionIds',
-  'pendingInputIds',
-  'acceptedInputIds',
-  'eventIds',
-  'idempotencyKeys',
-] as const;
-const SNAPSHOT_SUCCESSION_KEYS = ['successionId', 'candidateSessionId', 'phase'] as const;
-const SUCCESSION_PHASES: readonly SuccessionPhase[] = ['preparing', 'prepared', 'ready'];
-const RUNTIME_STATUSES: readonly RuntimeStatus[] = ['running', 'stopped'];
-
-interface SnapshotSuccessionFields {
+/** 投影缓存载荷中的接续候选字段（逻辑折叠状态的可序列化视图）。 */
+export interface ThreadProjectionSnapshotSuccession {
   readonly successionId: string;
   readonly candidateSessionId: SessionId;
   readonly phase: SuccessionPhase;
 }
 
-interface SnapshotStateFields {
+/** 投影缓存载荷：控制投影所需折叠状态的可序列化视图。 */
+export interface ThreadProjectionSnapshotState {
   readonly headSessionId: SessionId;
   readonly generation: number;
   readonly runtimeStatus: RuntimeStatus;
   readonly archived: boolean;
-  readonly succession: SnapshotSuccessionFields | null;
+  readonly succession: ThreadProjectionSnapshotSuccession | null;
   readonly usedSuccessionIds: readonly string[];
   readonly historicalSessionIds: readonly string[];
   readonly pendingInputIds: readonly string[];
@@ -282,39 +130,96 @@ interface SnapshotStateFields {
   readonly idempotencyKeys: readonly string[];
 }
 
-interface SnapshotFields {
-  readonly formatVersion: 4;
+/** 投影缓存载荷：由逻辑层构建，Adapter 只负责物理编码与读取。 */
+export interface ThreadProjectionSnapshot {
   readonly threadId: ThreadId;
   readonly through: number;
   readonly prefixDigest: string;
-  readonly state: SnapshotStateFields;
+  readonly state: ThreadProjectionSnapshotState;
 }
 
-interface SnapshotFile extends SnapshotFields {
-  readonly digest: string;
+/** Adapter 对自身缓存格式/摘要完整性的判定；与事实的一致性仍由逻辑层复核。 */
+export type ThreadProjectionSnapshotLoad =
+  | { readonly status: 'missing' }
+  | { readonly status: 'invalid'; readonly reason?: string }
+  | { readonly status: 'valid'; readonly snapshot: ThreadProjectionSnapshot };
+
+/**
+ * 物理 Thread Store Adapter 契约（小而深，只暴露逻辑存储需要的语义操作）。
+ *
+ * 职责边界：
+ * - Adapter 负责存储根格式代际检查与初始化、Thread 底层存储的惰性初始化、
+ *   事实读取与原子追加、投影缓存载荷的持久化与自身完整性校验、物理损坏到
+ *   `ThreadOwnedStoreError('corrupted_ledger')` 的映射；
+ * - 逻辑层负责提交契约、事实前缀语义校验、投影构建与缓存权威判定。
+ *
+ * 不要求 Adapter 暴露目录路径、事件文件名、快照文件名、临时文件或硬链接。
+ * Thread 存储由首次 `appendCommittedFact` 惰性初始化；`ensureStorageReady`
+ * 覆盖存储根格式检查与空根初始化。
+ */
+export interface ThreadStoreAdapter {
+  /** 校验存储根格式；空根幂等初始化。拒绝路径不改写任何已存事实或缓存。 */
+  ensureStorageReady(): Promise<void>;
+  /**
+   * 读取 Thread 的全部已提交事实（position 升序）。缺 Thread 返回空数组；
+   * 物理编码损坏或位置不连续抛 `ThreadOwnedStoreError('corrupted_ledger')`。
+   * 返回的每个事实必须是独立值（调用方修改不能影响后续读取）。
+   */
+  readCommittedFacts(threadId: ThreadId): Promise<readonly EventEnvelope[]>;
+  /**
+   * 原子追加一条事实到其 position 对应位置。返回 true 表示本次发布成为该位置
+   * 的唯一事实；返回 false 表示该位置已被其他写者占据（竞争失败，由逻辑层重新
+   * 读取并重新判定）。
+   */
+  appendCommittedFact(threadId: ThreadId, fact: EventEnvelope): Promise<boolean>;
+  /** 读取投影缓存；只判定缓存自身的编码/摘要/Thread 绑定，不验证与事实一致。 */
+  readProjectionSnapshot(threadId: ThreadId): Promise<ThreadProjectionSnapshotLoad>;
+  /** 写入投影缓存载荷；失败可抛错，由逻辑层按“缓存尽力而为”处理。 */
+  writeProjectionSnapshot(threadId: ThreadId, snapshot: ThreadProjectionSnapshot): Promise<void>;
 }
 
-interface EventFileEntry {
-  readonly position: number;
-  readonly name: string;
-  readonly filePath: string;
+export interface ThreadEventStoreOptions {
+  readonly adapter: ThreadStoreAdapter;
+  /**
+   * 可选确定性提交阶段屏障：仅供宿主观测或故障注入（如父进程在指定阶段终止
+   * 子进程）。默认无操作；回调抛错会向上传播，已发布事实不回滚。
+   */
+  readonly commitBarrier?: (
+    phase: ThreadEventCommitPhase,
+    context: ThreadEventCommitBarrierContext,
+  ) => void | Promise<void>;
 }
+
+const DIGEST_PATTERN = /^sha256:[0-9a-f]{64}$/;
+const RUNTIME_STATUSES: readonly RuntimeStatus[] = ['running', 'stopped'];
+const SUCCESSION_PHASES: readonly SuccessionPhase[] = ['preparing', 'prepared', 'ready'];
 
 interface LoadedJournal {
-  readonly entries: readonly EventFileEntry[];
-  readonly rawBuffers: readonly Buffer[];
   readonly facts: readonly EventEnvelope[];
   readonly state: ThreadEventFoldState | null;
   readonly projection: FrameworkControlProjection | null;
 }
 
-type SnapshotLoadResult =
-  | { readonly status: 'missing' }
-  | { readonly status: 'invalid'; readonly reason: string }
-  | { readonly status: 'valid'; readonly snapshot: SnapshotFile };
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+function isPositiveSafeInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1;
+}
+
+function isDigestString(value: unknown): value is string {
+  return typeof value === 'string' && DIGEST_PATTERN.test(value);
+}
+
+function assertThreadId(threadId: ThreadId): void {
+  if (!isNonEmptyString(threadId)) {
+    throw new ThreadOwnedValidationError('missing_thread', 'threadId must be a non-empty string');
+  }
 }
 
 /**
@@ -349,165 +254,16 @@ function captureCommitRequest(request: unknown): unknown {
   };
 }
 
-function isNonEmptyString(value: unknown): value is string {
-  return typeof value === 'string' && value.trim().length > 0;
-}
-
-function isPositiveSafeInteger(value: unknown): value is number {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1;
-}
-
-function isDigestString(value: unknown): value is string {
-  return typeof value === 'string' && DIGEST_PATTERN.test(value);
-}
-
-function hasExactKeys(value: Record<string, unknown>, expected: readonly string[]): boolean {
-  const actual = Object.keys(value);
-  return (
-    actual.length === expected.length
-    && expected.every((key) => Object.prototype.hasOwnProperty.call(value, key))
-  );
-}
-
-function errorCode(error: unknown): string | undefined {
-  return typeof error === 'object' && error !== null && 'code' in error
-    ? String((error as { code?: unknown }).code)
-    : undefined;
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
-type StorageRootMarkerEvaluation =
-  | { readonly status: 'current' }
-  | { readonly status: 'missing' }
-  | { readonly status: 'invalid'; readonly message: string }
-  | { readonly status: 'unsupported'; readonly message: string };
-
-async function readStorageRootMarker(markerPath: string): Promise<StorageRootMarkerEvaluation> {
-  let content: string;
-  try {
-    content = await readFile(markerPath, 'utf8');
-  } catch (error) {
-    const code = errorCode(error);
-    if (code === 'ENOENT') return { status: 'missing' };
-    if (code === 'EISDIR') {
-      return { status: 'invalid', message: 'storage root marker must be a regular file' };
-    }
-    throw new ThreadOwnedStoreError(
-      'storage_root_io_error',
-      `storage root marker could not be read: ${errorMessage(error)}`,
-    );
-  }
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(content);
-  } catch (error) {
-    return {
-      status: 'invalid',
-      message: `storage root marker is not valid JSON (${errorMessage(error)})`,
-    };
-  }
-  if (
-    !isRecord(parsed)
-    || !hasExactKeys(parsed, ROOT_MARKER_KEYS)
-    || content.match(ROOT_MARKER_KEY_PATTERN)?.length !== 1
-  ) {
-    return {
-      status: 'invalid',
-      message: 'storage root marker has unexpected, duplicate or missing fields',
-    };
-  }
-  const generation = parsed.formatGeneration;
-  if (typeof generation !== 'number' || !Number.isSafeInteger(generation) || generation < 1) {
-    return {
-      status: 'invalid',
-      message: 'storage root marker formatGeneration must be a positive safe integer',
-    };
-  }
-  if (generation !== THREAD_STORE_ROOT_FORMAT_GENERATION) {
-    return {
-      status: 'unsupported',
-      message: `storage root format generation ${generation} is not supported (current is ${
-        THREAD_STORE_ROOT_FORMAT_GENERATION
-      })`,
-    };
-  }
-  return { status: 'current' };
-}
-
-function judgeStorageRootMarker(
-  evaluation: StorageRootMarkerEvaluation,
-): 'current' | 'missing' {
-  if (evaluation.status === 'current') return 'current';
-  if (evaluation.status === 'missing') return 'missing';
-  if (evaluation.status === 'unsupported') {
-    throw new ThreadOwnedStoreError('unsupported_storage_generation', evaluation.message);
-  }
-  throw new ThreadOwnedStoreError('invalid_storage_marker', evaluation.message);
-}
-
-async function listStorageRootEntries(rootDir: string): Promise<string[]> {
-  try {
-    return await readdir(rootDir);
-  } catch (error) {
-    if (errorCode(error) === 'ENOENT') return [];
-    throw new ThreadOwnedStoreError(
-      'storage_root_io_error',
-      `storage root "${rootDir}" could not be inspected: ${errorMessage(error)}`,
-    );
-  }
-}
-
 /**
- * 幂等发布根格式标记：完整内容写入同目录临时文件并 sync，再用原子硬链接
- * 发布到最终路径。链接 EEXIST 表示另一实例已发布胜者标记，由调用方重新读取
- * 并按最终标记判定。
+ * 事实前缀摘要：逐条对规范 JSON 字节做长度前缀哈希。
+ *
+ * 与文件 Adapter 写入事件文件的 `JSON.stringify(fact)` 字节一致，因此既有
+ * 投影缓存格式可以原样保留；缓存只用于加速，摘要失配即回退重建。
  */
-async function initializeStorageRootMarker(rootDir: string, markerPath: string): Promise<void> {
-  const bytes = Buffer.from(
-    JSON.stringify({ formatGeneration: THREAD_STORE_ROOT_FORMAT_GENERATION }),
-    'utf8',
-  );
-  const tmp = join(rootDir, `.${THREAD_STORE_ROOT_MARKER_FILE}.${process.pid}-${randomUUID()}.tmp`);
-  let handle: Awaited<ReturnType<typeof open>> | null = null;
-  try {
-    await mkdir(rootDir, { recursive: true });
-    handle = await open(tmp, 'wx');
-    await handle.writeFile(bytes);
-    await handle.sync();
-    await handle.close();
-    handle = null;
-    try {
-      await link(tmp, markerPath);
-    } catch (error) {
-      if (errorCode(error) !== 'EEXIST') throw error;
-    }
-  } catch (error) {
-    if (error instanceof ThreadOwnedStoreError) throw error;
-    throw new ThreadOwnedStoreError(
-      'storage_root_io_error',
-      `storage root marker could not be initialized: ${errorMessage(error)}`,
-    );
-  } finally {
-    if (handle !== null) {
-      await handle.close().catch(() => {});
-    }
-    await unlink(tmp).catch(() => {});
-  }
-}
-
-function assertThreadId(threadId: ThreadId): void {
-  if (!isNonEmptyString(threadId)) {
-    throw new ThreadOwnedValidationError('missing_thread', 'threadId must be a non-empty string');
-  }
-}
-
-function prefixDigestOf(buffers: readonly Buffer[]): string {
+function prefixDigestOfFacts(facts: readonly EventEnvelope[]): string {
   const hash = createHash('sha256');
-  for (const buffer of buffers) {
+  for (const fact of facts) {
+    const buffer = Buffer.from(JSON.stringify(fact), 'utf8');
     hash.update(String(buffer.length));
     hash.update(':');
     hash.update(buffer);
@@ -516,34 +272,39 @@ function prefixDigestOf(buffers: readonly Buffer[]): string {
   return `sha256:${hash.digest('hex')}`;
 }
 
-function snapshotDigestOf(fields: SnapshotFields): string {
-  const hash = createHash('sha256');
-  hash.update(
-    JSON.stringify([
-      fields.formatVersion,
-      fields.threadId,
-      fields.through,
-      fields.prefixDigest,
-      fields.state.headSessionId,
-      fields.state.generation,
-      fields.state.runtimeStatus,
-      fields.state.archived,
-      fields.state.succession === null
-        ? null
-        : [
-            fields.state.succession.successionId,
-            fields.state.succession.candidateSessionId,
-            fields.state.succession.phase,
-          ],
-      fields.state.usedSuccessionIds,
-      fields.state.historicalSessionIds,
-      fields.state.pendingInputIds,
-      fields.state.acceptedInputIds,
-      fields.state.eventIds,
-      fields.state.idempotencyKeys,
-    ]),
-  );
-  return `sha256:${hash.digest('hex')}`;
+function snapshotStateOf(state: ThreadEventFoldState): ThreadProjectionSnapshotState {
+  return {
+    headSessionId: state.headSessionId,
+    generation: state.generation,
+    runtimeStatus: state.runtimeStatus,
+    archived: state.archived,
+    succession: state.succession === null
+      ? null
+      : {
+          successionId: state.succession.successionId,
+          candidateSessionId: state.succession.candidateSessionId,
+          phase: state.succession.phase,
+        },
+    usedSuccessionIds: [...state.usedSuccessionIds],
+    historicalSessionIds: [...state.historicalSessionIds],
+    pendingInputIds: [...state.pendingInputIds],
+    acceptedInputIds: [...state.acceptedInputIds],
+    eventIds: [...state.eventIds],
+    idempotencyKeys: [...state.idempotencyKeys],
+  };
+}
+
+function buildProjectionSnapshot(
+  threadId: ThreadId,
+  facts: readonly EventEnvelope[],
+  state: ThreadEventFoldState,
+): ThreadProjectionSnapshot {
+  return {
+    threadId,
+    through: facts.length,
+    prefixDigest: prefixDigestOfFacts(facts),
+    state: snapshotStateOf(state),
+  };
 }
 
 function readStringArray(value: unknown): string[] | null {
@@ -558,172 +319,6 @@ function readStringArray(value: unknown): string[] | null {
 
 function isUnique(items: readonly string[]): boolean {
   return new Set(items).size === items.length;
-}
-
-function validateSnapshot(raw: unknown, threadId: ThreadId): SnapshotFile | string {
-  if (!isRecord(raw)) return 'snapshot must be an object';
-  if (!hasExactKeys(raw, SNAPSHOT_KEYS)) return 'snapshot has unexpected or missing fields';
-  if (raw.formatVersion !== SNAPSHOT_FORMAT_VERSION) return 'snapshot formatVersion is unsupported';
-  if (!isNonEmptyString(raw.threadId) || raw.threadId !== threadId) {
-    return 'snapshot threadId does not match requested thread';
-  }
-  if (!isPositiveSafeInteger(raw.through)) return 'snapshot through must be a positive safe integer';
-  if (!isDigestString(raw.prefixDigest)) return 'snapshot prefixDigest is invalid';
-  if (!isDigestString(raw.digest)) return 'snapshot digest is invalid';
-  if (!isRecord(raw.state) || !hasExactKeys(raw.state, SNAPSHOT_STATE_KEYS)) {
-    return 'snapshot state has unexpected or missing fields';
-  }
-
-  const stateRaw = raw.state;
-  if (!isNonEmptyString(stateRaw.headSessionId)) return 'snapshot headSessionId is invalid';
-  if (!isPositiveSafeInteger(stateRaw.generation)) return 'snapshot generation is invalid';
-  if (
-    typeof stateRaw.runtimeStatus !== 'string'
-    || !RUNTIME_STATUSES.includes(stateRaw.runtimeStatus as RuntimeStatus)
-  ) {
-    return 'snapshot runtimeStatus is invalid';
-  }
-  if (typeof stateRaw.archived !== 'boolean') return 'snapshot archived flag is invalid';
-
-  let succession: SnapshotSuccessionFields | null = null;
-  if (stateRaw.succession !== null) {
-    if (!isRecord(stateRaw.succession) || !hasExactKeys(stateRaw.succession, SNAPSHOT_SUCCESSION_KEYS)) {
-      return 'snapshot succession has unexpected or missing fields';
-    }
-    const candidate = stateRaw.succession;
-    if (!isNonEmptyString(candidate.successionId)) return 'snapshot successionId is invalid';
-    if (!isNonEmptyString(candidate.candidateSessionId)) {
-      return 'snapshot candidateSessionId is invalid';
-    }
-    if (
-      typeof candidate.phase !== 'string'
-      || !SUCCESSION_PHASES.includes(candidate.phase as SuccessionPhase)
-    ) {
-      return 'snapshot succession phase is invalid';
-    }
-    succession = {
-      successionId: candidate.successionId,
-      candidateSessionId: candidate.candidateSessionId,
-      phase: candidate.phase as SuccessionPhase,
-    };
-  }
-  if (succession !== null && stateRaw.archived) {
-    return 'snapshot archived thread cannot have a pending succession';
-  }
-
-  const usedSuccessionIds = readStringArray(stateRaw.usedSuccessionIds);
-  const historicalSessionIds = readStringArray(stateRaw.historicalSessionIds);
-  const pendingInputIds = readStringArray(stateRaw.pendingInputIds);
-  const acceptedInputIds = readStringArray(stateRaw.acceptedInputIds);
-  const eventIds = readStringArray(stateRaw.eventIds);
-  const idempotencyKeys = readStringArray(stateRaw.idempotencyKeys);
-  if (
-    usedSuccessionIds === null
-    || historicalSessionIds === null
-    || pendingInputIds === null
-    || acceptedInputIds === null
-    || eventIds === null
-    || idempotencyKeys === null
-  ) {
-    return 'snapshot state sets must be arrays of non-empty strings';
-  }
-  if (
-    !isUnique(usedSuccessionIds)
-    || !isUnique(historicalSessionIds)
-    || !isUnique(pendingInputIds)
-    || !isUnique(acceptedInputIds)
-    || !isUnique(eventIds)
-    || !isUnique(idempotencyKeys)
-  ) {
-    return 'snapshot state sets must not contain duplicates';
-  }
-  if (succession !== null && !usedSuccessionIds.includes(succession.successionId)) {
-    return 'snapshot active succession must be a used succession id';
-  }
-  if (historicalSessionIds.includes(stateRaw.headSessionId)) {
-    return 'snapshot historical sessions cannot contain the head';
-  }
-  if (succession !== null) {
-    if (succession.candidateSessionId === stateRaw.headSessionId) {
-      return 'snapshot candidate cannot be the head';
-    }
-    if (historicalSessionIds.includes(succession.candidateSessionId)) {
-      return 'snapshot candidate cannot be a historical head';
-    }
-  }
-  const acceptedSet = new Set(acceptedInputIds);
-  if (!pendingInputIds.every((inputId) => acceptedSet.has(inputId))) {
-    return 'snapshot pending inputs must be accepted inputs';
-  }
-  const through = raw.through as number;
-  if (eventIds.length !== through || idempotencyKeys.length !== through) {
-    return 'snapshot state sets must match through position';
-  }
-  if (acceptedInputIds.length > through - 1) {
-    return 'snapshot accepted input count exceeds committed positions';
-  }
-  if (historicalSessionIds.length > through - 1) {
-    return 'snapshot historical session count exceeds committed positions';
-  }
-  if (usedSuccessionIds.length > through - 1) {
-    return 'snapshot used succession id count exceeds committed positions';
-  }
-
-  const fields: SnapshotFields = {
-    formatVersion: SNAPSHOT_FORMAT_VERSION,
-    threadId,
-    through,
-    prefixDigest: raw.prefixDigest,
-    state: {
-      headSessionId: stateRaw.headSessionId,
-      generation: stateRaw.generation,
-      runtimeStatus: stateRaw.runtimeStatus as RuntimeStatus,
-      archived: stateRaw.archived,
-      succession,
-      usedSuccessionIds,
-      historicalSessionIds,
-      pendingInputIds,
-      acceptedInputIds,
-      eventIds,
-      idempotencyKeys,
-    },
-  };
-  const digest = snapshotDigestOf(fields);
-  if (digest !== raw.digest) return 'snapshot digest mismatch';
-  return { ...fields, digest };
-}
-
-function buildSnapshot(
-  threadId: ThreadId,
-  state: ThreadEventFoldState,
-  rawBuffers: readonly Buffer[],
-): SnapshotFile {
-  const fields: SnapshotFields = {
-    formatVersion: SNAPSHOT_FORMAT_VERSION,
-    threadId,
-    through: rawBuffers.length,
-    prefixDigest: prefixDigestOf(rawBuffers),
-    state: {
-      headSessionId: state.headSessionId,
-      generation: state.generation,
-      runtimeStatus: state.runtimeStatus,
-      archived: state.archived,
-      succession: state.succession === null
-        ? null
-        : {
-            successionId: state.succession.successionId,
-            candidateSessionId: state.succession.candidateSessionId,
-            phase: state.succession.phase,
-          },
-      usedSuccessionIds: [...state.usedSuccessionIds],
-      historicalSessionIds: [...state.historicalSessionIds],
-      pendingInputIds: [...state.pendingInputIds],
-      acceptedInputIds: [...state.acceptedInputIds],
-      eventIds: [...state.eventIds],
-      idempotencyKeys: [...state.idempotencyKeys],
-    },
-  };
-  return { ...fields, digest: snapshotDigestOf(fields) };
 }
 
 function sameStringSet(actual: ReadonlySet<string>, expected: readonly string[]): boolean {
@@ -743,7 +338,7 @@ function sameStringSet(actual: ReadonlySet<string>, expected: readonly string[])
  */
 function snapshotStateMatches(
   state: ThreadEventFoldState,
-  snapshotState: SnapshotStateFields,
+  snapshotState: ThreadProjectionSnapshotState,
 ): boolean {
   if (state.headSessionId !== snapshotState.headSessionId) return false;
   if (state.generation !== snapshotState.generation) return false;
@@ -777,208 +372,135 @@ function snapshotStateMatches(
   );
 }
 
-const THREAD_CREATED_BRANCH_KEYS = ['initialSessionId', 'generation', 'branchOf'] as const;
+/**
+ * Adapter 返回的缓存载荷格式复核：确认字段形状、Thread 绑定与集合结构合法，
+ * 避免损坏缓存伪装成有效载荷参与权威判定。
+ */
+function normalizeSnapshotPayload(
+  raw: unknown,
+  threadId: ThreadId,
+): ThreadProjectionSnapshot | null {
+  if (!isRecord(raw)) return null;
+  if (raw.threadId !== threadId) return null;
+  if (!isPositiveSafeInteger(raw.through)) return null;
+  if (!isDigestString(raw.prefixDigest)) return null;
+  if (!isRecord(raw.state)) return null;
+  const stateRaw = raw.state;
+  if (!isNonEmptyString(stateRaw.headSessionId)) return null;
+  if (!isPositiveSafeInteger(stateRaw.generation)) return null;
+  if (
+    typeof stateRaw.runtimeStatus !== 'string'
+    || !RUNTIME_STATUSES.includes(stateRaw.runtimeStatus as RuntimeStatus)
+  ) {
+    return null;
+  }
+  if (typeof stateRaw.archived !== 'boolean') return null;
 
-function storedPayloadShapeError(kind: ThreadEventKind, payload: Record<string, unknown>): string | null {
-  if (kind === 'thread.created') {
+  let succession: ThreadProjectionSnapshotSuccession | null = null;
+  if (stateRaw.succession !== null) {
+    if (!isRecord(stateRaw.succession)) return null;
+    const candidate = stateRaw.succession;
+    if (!isNonEmptyString(candidate.successionId)) return null;
+    if (!isNonEmptyString(candidate.candidateSessionId)) return null;
     if (
-      hasExactKeys(payload, PAYLOAD_KEYS['thread.created'])
-      || hasExactKeys(payload, THREAD_CREATED_BRANCH_KEYS)
+      typeof candidate.phase !== 'string'
+      || !SUCCESSION_PHASES.includes(candidate.phase as SuccessionPhase)
     ) {
       return null;
     }
-    return 'stored payload for thread.created has unexpected or missing fields';
-  }
-  if (!hasExactKeys(payload, PAYLOAD_KEYS[kind])) {
-    return `stored payload for ${kind} has unexpected or missing fields`;
-  }
-  return null;
-}
-
-function storedFactShapeError(raw: unknown): string | null {
-  if (!isRecord(raw)) return 'stored fact must be an object';
-  if (!hasExactKeys(raw, FACT_KEYS)) return 'stored fact has unexpected or missing fields';
-  if (!isRecord(raw.payload)) return 'stored fact payload must be an object';
-  if (typeof raw.kind === 'string' && raw.kind in PAYLOAD_KEYS) {
-    return storedPayloadShapeError(raw.kind as ThreadEventKind, raw.payload);
-  }
-  return null;
-}
-
-function parseStoredFact(
-  buffer: Buffer,
-  threadId: ThreadId,
-  where: string,
-): Record<string, unknown> {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(buffer.toString('utf8'));
-  } catch (error) {
-    throw new ThreadOwnedStoreError(
-      'corrupted_ledger',
-      `${where}: invalid JSON (${errorMessage(error)})`,
-      { threadId, reason: 'invalid_event' },
-    );
-  }
-  const shapeError = storedFactShapeError(parsed);
-  if (shapeError !== null) {
-    throw new ThreadOwnedStoreError('corrupted_ledger', `${where}: ${shapeError}`, {
-      threadId,
-      reason: 'invalid_event',
-    });
-  }
-  return parsed as Record<string, unknown>;
-}
-
-async function listEventEntries(
-  threadId: ThreadId,
-  layout: ThreadEventStoreLayout,
-): Promise<EventFileEntry[]> {
-  let entries;
-  try {
-    entries = await readdir(layout.eventsDir, { withFileTypes: true });
-  } catch (error) {
-    if (errorCode(error) === 'ENOENT') return [];
-    throw error;
+    succession = {
+      successionId: candidate.successionId,
+      candidateSessionId: candidate.candidateSessionId,
+      phase: candidate.phase as SuccessionPhase,
+    };
   }
 
-  const parsed: EventFileEntry[] = [];
-  for (const entry of entries) {
-    if (!entry.isFile()) {
-      throw new ThreadOwnedStoreError(
-        'corrupted_ledger',
-        `thread "${threadId}" events directory contains non-file entry "${entry.name}"`,
-        { threadId, reason: 'invalid_event' },
-      );
-    }
-    const match = EVENT_FILE_PATTERN.exec(entry.name);
-    if (!match) {
-      throw new ThreadOwnedStoreError(
-        'corrupted_ledger',
-        `thread "${threadId}" events directory contains unexpected entry "${entry.name}"`,
-        { threadId, reason: 'invalid_event' },
-      );
-    }
-    const position = Number(match[1]);
-    if (!isPositiveSafeInteger(position)) {
-      throw new ThreadOwnedStoreError(
-        'corrupted_ledger',
-        `thread "${threadId}" event file "${entry.name}" has an invalid position`,
-        { threadId, reason: 'invalid_event' },
-      );
-    }
-    parsed.push({
-      position,
-      name: entry.name,
-      filePath: join(layout.eventsDir, entry.name),
-    });
+  const usedSuccessionIds = readStringArray(stateRaw.usedSuccessionIds);
+  const historicalSessionIds = readStringArray(stateRaw.historicalSessionIds);
+  const pendingInputIds = readStringArray(stateRaw.pendingInputIds);
+  const acceptedInputIds = readStringArray(stateRaw.acceptedInputIds);
+  const eventIds = readStringArray(stateRaw.eventIds);
+  const idempotencyKeys = readStringArray(stateRaw.idempotencyKeys);
+  if (
+    usedSuccessionIds === null
+    || historicalSessionIds === null
+    || pendingInputIds === null
+    || acceptedInputIds === null
+    || eventIds === null
+    || idempotencyKeys === null
+  ) {
+    return null;
   }
+  if (
+    !isUnique(usedSuccessionIds)
+    || !isUnique(historicalSessionIds)
+    || !isUnique(pendingInputIds)
+    || !isUnique(acceptedInputIds)
+    || !isUnique(eventIds)
+    || !isUnique(idempotencyKeys)
+  ) {
+    return null;
+  }
+  if (succession !== null && !usedSuccessionIds.includes(succession.successionId)) return null;
+  if (historicalSessionIds.includes(stateRaw.headSessionId)) return null;
+  if (succession !== null) {
+    if (succession.candidateSessionId === stateRaw.headSessionId) return null;
+    if (historicalSessionIds.includes(succession.candidateSessionId)) return null;
+  }
+  const acceptedSet = new Set(acceptedInputIds);
+  if (!pendingInputIds.every((inputId) => acceptedSet.has(inputId))) return null;
+  const through = raw.through;
+  if (eventIds.length !== through || idempotencyKeys.length !== through) return null;
+  if (acceptedInputIds.length > through - 1) return null;
+  if (historicalSessionIds.length > through - 1) return null;
+  if (usedSuccessionIds.length > through - 1) return null;
 
-  parsed.sort((left, right) => left.position - right.position);
-  for (let index = 0; index < parsed.length; index++) {
-    if (parsed[index].position !== index + 1) {
-      throw new ThreadOwnedStoreError(
-        'corrupted_ledger',
-        `thread "${threadId}" event ledger is not contiguous: expected position ${index + 1}, found ${
-          parsed[index].position
-        }`,
-        { threadId, reason: 'out_of_order' },
-      );
-    }
-  }
-  return parsed;
-}
-
-async function publishEventFile(
-  layout: ThreadEventStoreLayout,
-  position: number,
-  bytes: Buffer,
-): Promise<boolean> {
-  await mkdir(layout.eventsDir, { recursive: true });
-  await mkdir(layout.tmpDir, { recursive: true });
-  const target = join(layout.eventsDir, `${position}.json`);
-  const tmp = join(layout.tmpDir, `event-${position}-${process.pid}-${randomUUID()}.tmp`);
-  let handle: Awaited<ReturnType<typeof open>> | null = null;
-  try {
-    handle = await open(tmp, 'wx');
-    await handle.writeFile(bytes);
-    // 先落盘临时文件内容，再以原子硬链接发布；进程在任一时刻终止都不会让
-    // 不完整内容出现在 events 目录。
-    await handle.sync();
-    await handle.close();
-    handle = null;
-    try {
-      await link(tmp, target);
-      return true;
-    } catch (error) {
-      if (errorCode(error) === 'EEXIST') return false;
-      throw error;
-    }
-  } finally {
-    if (handle !== null) {
-      await handle.close().catch(() => {});
-    }
-    await unlink(tmp).catch(() => {});
-  }
-}
-
-async function atomicWriteFile(tmpDir: string, target: string, content: string): Promise<void> {
-  await mkdir(tmpDir, { recursive: true });
-  const tmp = join(tmpDir, `snapshot-${process.pid}-${randomUUID()}.tmp`);
-  try {
-    await writeFile(tmp, content, 'utf8');
-    try {
-      await rename(tmp, target);
-    } catch (error) {
-      const code = errorCode(error);
-      if (code === 'EPERM' || code === 'EACCES' || code === 'EEXIST') {
-        await unlink(target).catch(() => {});
-        await rename(tmp, target);
-      } else if (code === 'EXDEV') {
-        await copyFile(tmp, target);
-        await unlink(tmp).catch(() => {});
-      } else {
-        throw error;
-      }
-    }
-  } finally {
-    await unlink(tmp).catch(() => {});
-  }
+  return {
+    threadId,
+    through,
+    prefixDigest: raw.prefixDigest,
+    state: {
+      headSessionId: stateRaw.headSessionId,
+      generation: stateRaw.generation,
+      runtimeStatus: stateRaw.runtimeStatus as RuntimeStatus,
+      archived: stateRaw.archived,
+      succession,
+      usedSuccessionIds,
+      historicalSessionIds,
+      pendingInputIds,
+      acceptedInputIds,
+      eventIds,
+      idempotencyKeys,
+    },
+  };
 }
 
 export class ThreadEventStore {
-  readonly rootDir: string;
+  private readonly adapter: ThreadStoreAdapter;
   private readonly commitBarrier: ThreadEventStoreOptions['commitBarrier'];
 
   constructor(options: ThreadEventStoreOptions) {
-    const rootDir = options?.rootDir;
-    if (typeof rootDir !== 'string' || rootDir.trim().length === 0) {
-      throw new ThreadOwnedStoreError(
-        'invalid_root_dir',
-        'ThreadEventStore requires a non-empty rootDir',
-      );
+    const adapter = options?.adapter;
+    if (
+      typeof adapter !== 'object'
+      || adapter === null
+      || typeof adapter.ensureStorageReady !== 'function'
+      || typeof adapter.readCommittedFacts !== 'function'
+      || typeof adapter.appendCommittedFact !== 'function'
+      || typeof adapter.readProjectionSnapshot !== 'function'
+      || typeof adapter.writeProjectionSnapshot !== 'function'
+    ) {
+      throw new TypeError('ThreadEventStore requires a ThreadStoreAdapter');
     }
-    this.rootDir = rootDir;
+    this.adapter = adapter;
     this.commitBarrier = options.commitBarrier;
-  }
-
-  layoutFor(threadId: ThreadId): ThreadEventStoreLayout {
-    assertThreadId(threadId);
-    const hash = createHash('sha256').update(threadId, 'utf8').digest('hex');
-    const threadDir = join(this.rootDir, 'threads', `thread-${hash}`);
-    return {
-      threadDir,
-      eventsDir: join(threadDir, 'events'),
-      tmpDir: join(threadDir, 'tmp'),
-      snapshotFile: join(threadDir, 'projection.json'),
-    };
   }
 
   /**
    * 提交一条事件；判定完全基于已提交事实前缀，绝不读取投影快照。
    *
-   * 同一位置竞争由不可变事实文件的原子硬链接裁决：链接成功者为唯一胜者，
-   * 失败者重新读取已提交前缀并重新判定（可能成为 duplicate、冲突或拒绝）。
+   * 同一位置竞争由 Adapter 的原子追加裁决：成功者为唯一胜者，失败者重新读取
+   * 已提交前缀并重新判定（可能成为 duplicate、冲突或拒绝）。
    */
   async commit(request: ThreadEventCommitRequest): Promise<ThreadEventCommitResult> {
     // 必须在任何 await 之前同步取值快照；调用方持有的原请求对象不冻结。
@@ -987,13 +509,12 @@ export class ThreadEventStore {
       return commitThreadEvent([], requestSnapshot as ThreadEventCommitRequest);
     }
     const threadId = requestSnapshot.threadId;
-    const layout = this.layoutFor(threadId);
     const snapshotRequest = requestSnapshot as ThreadEventCommitRequest;
-    await this.ensureRootFormat();
+    await this.adapter.ensureStorageReady();
     let beforePublishCalled = false;
 
     for (;;) {
-      const journal = await this.loadJournalValidated(threadId, layout);
+      const journal = await this.loadJournalValidated(threadId);
       const result = commitThreadEvent(journal.facts, snapshotRequest);
       if (result.status !== 'committed') {
         return result;
@@ -1004,8 +525,7 @@ export class ThreadEventStore {
         await this.callCommitBarrier('before-publish', { threadId, fact: result.fact });
       }
 
-      const factBytes = Buffer.from(JSON.stringify(result.fact), 'utf8');
-      const published = await publishEventFile(layout, result.fact.position, factBytes);
+      const published = await this.adapter.appendCommittedFact(threadId, result.fact);
       if (!published) {
         continue;
       }
@@ -1014,12 +534,10 @@ export class ThreadEventStore {
 
       // 投影快照是缓存：更新失败不能让已提交事实看起来未提交。
       try {
-        const next = scanCommittedPrefix([...journal.facts, result.fact]);
+        const nextFacts = [...journal.facts, result.fact];
+        const next = scanCommittedPrefix(nextFacts);
         if (next.ok) {
-          await this.writeSnapshotBestEffort(layout, threadId, next.state, [
-            ...journal.rawBuffers,
-            factBytes,
-          ]);
+          await this.writeSnapshotBestEffort(threadId, nextFacts, next.state);
         }
       } catch {
         // 忽略缓存错误；后续读取会从权威事实前缀重建。
@@ -1033,9 +551,8 @@ export class ThreadEventStore {
   /** 读取并完整校验已提交事实前缀；缺 Thread 时返回空数组，损坏账本显式失败。 */
   async readCommittedPrefix(threadId: ThreadId): Promise<readonly EventEnvelope[]> {
     assertThreadId(threadId);
-    const layout = this.layoutFor(threadId);
-    await this.ensureRootFormat();
-    const journal = await this.loadJournalValidated(threadId, layout);
+    await this.adapter.ensureStorageReady();
+    const journal = await this.loadJournalValidated(threadId);
     return Object.freeze([...journal.facts]);
   }
 
@@ -1171,38 +688,28 @@ export class ThreadEventStore {
 
   async recoverProjection(threadId: ThreadId): Promise<ThreadProjectionRecovery> {
     assertThreadId(threadId);
-    const layout = this.layoutFor(threadId);
-    await this.ensureRootFormat();
-    const entries = await listEventEntries(threadId, layout);
-    if (entries.length === 0) {
+    await this.adapter.ensureStorageReady();
+    const rawFacts = await this.adapter.readCommittedFacts(threadId);
+    if (rawFacts.length === 0) {
       throw new ThreadOwnedValidationError(
         'missing_thread',
         `thread "${threadId}" has no committed thread.created fact`,
       );
     }
 
-    const snapshotLoad = await this.loadSnapshot(threadId, layout);
+    const snapshotLoad = await this.adapter.readProjectionSnapshot(threadId);
     let snapshotStatus: ThreadProjectionSnapshotStatus = snapshotLoad.status === 'valid'
       ? 'invalid'
       : snapshotLoad.status;
 
     if (snapshotLoad.status === 'valid') {
-      const snapshot = snapshotLoad.snapshot;
-      if (snapshot.through <= entries.length) {
-        const prefixBuffers: Buffer[] = [];
-        for (let index = 0; index < snapshot.through; index++) {
-          prefixBuffers.push(await readFile(entries[index].filePath));
-        }
-        if (prefixDigestOf(prefixBuffers) === snapshot.prefixDigest) {
+      const snapshot = normalizeSnapshotPayload(snapshotLoad.snapshot, threadId);
+      if (snapshot !== null && snapshot.through <= rawFacts.length) {
+        const prefixFacts = rawFacts.slice(0, snapshot.through);
+        if (prefixDigestOfFacts(prefixFacts) === snapshot.prefixDigest) {
           // 快照摘要自洽还不够：用权威前缀事实独立折叠一份状态做对照。
           // 代价是每次快照读取仍要解析并折叠前缀（不做无验证加速）。
-          const prefixRaw: unknown[] = [];
-          for (let index = 0; index < prefixBuffers.length; index++) {
-            prefixRaw.push(
-              parseStoredFact(prefixBuffers[index], threadId, `events/${entries[index].name}`),
-            );
-          }
-          const prefixScan = scanCommittedPrefix(prefixRaw as EventEnvelope[]);
+          const prefixScan = scanCommittedPrefix(prefixFacts);
           if (!prefixScan.ok) {
             throw new ThreadOwnedStoreError(
               'corrupted_ledger',
@@ -1219,18 +726,13 @@ export class ThreadEventStore {
           }
           if (snapshotStateMatches(prefixScan.state, snapshot.state)) {
             const state = prefixScan.state;
-            const tailBuffers: Buffer[] = [];
-            for (let index = snapshot.through; index < entries.length; index++) {
-              const entry = entries[index];
-              const buffer = await readFile(entry.filePath);
-              tailBuffers.push(buffer);
-              const raw = parseStoredFact(buffer, threadId, `events/${entry.name}`);
+            for (let index = snapshot.through; index < rawFacts.length; index++) {
               const applied = applyCommittedFactToState(
                 state,
-                raw,
-                entry.position,
+                rawFacts[index],
+                index + 1,
                 threadId,
-                `facts[${entry.position - 1}]`,
+                `facts[${index}]`,
               );
               if (!applied.ok) {
                 throw new ThreadOwnedStoreError(
@@ -1240,12 +742,9 @@ export class ThreadEventStore {
                 );
               }
             }
-            const projection = projectThreadEventFoldState(state, entries.length);
-            if (tailBuffers.length > 0) {
-              await this.writeSnapshotBestEffort(layout, threadId, state, [
-                ...prefixBuffers,
-                ...tailBuffers,
-              ]);
+            const projection = projectThreadEventFoldState(state, rawFacts.length);
+            if (rawFacts.length > snapshot.through) {
+              await this.writeSnapshotBestEffort(threadId, rawFacts, state);
             }
             return {
               threadId,
@@ -1262,14 +761,14 @@ export class ThreadEventStore {
       }
     }
 
-    const journal = await this.loadJournalValidated(threadId, layout);
+    const journal = await this.loadJournalFromRaw(threadId, rawFacts);
     if (journal.facts.length === 0 || journal.state === null || journal.projection === null) {
       throw new ThreadOwnedValidationError(
         'missing_thread',
         `thread "${threadId}" has no committed thread.created fact`,
       );
     }
-    await this.writeSnapshotBestEffort(layout, threadId, journal.state, journal.rawBuffers);
+    await this.writeSnapshotBestEffort(threadId, rawFacts, journal.state);
     return {
       threadId,
       projection: journal.projection,
@@ -1277,37 +776,6 @@ export class ThreadEventStore {
       snapshotStatus,
       snapshotThrough: null,
     };
-  }
-
-  /**
-   * 确保存储根带有当前代际标记：已有当前标记直接通过；空根幂等初始化；
-   * 未知代际、非法标记、无标记但已有数据均显式拒绝。拒绝路径不读取、创建、
-   * 删除或改写任何 Thread 事件与快照。
-   */
-  private async ensureRootFormat(): Promise<void> {
-    const markerPath = join(this.rootDir, THREAD_STORE_ROOT_MARKER_FILE);
-    const initial = judgeStorageRootMarker(await readStorageRootMarker(markerPath));
-    if (initial === 'current') return;
-
-    const entries = await listStorageRootEntries(this.rootDir);
-    const nonMarkerEntries = entries.filter((name) => !ROOT_MARKER_TMP_PATTERN.test(name));
-    if (nonMarkerEntries.length > 0) {
-      // 并发初始化时标记可能在检查空目录前已由另一实例发布：重新读取按最终标记判定。
-      const recheck = judgeStorageRootMarker(await readStorageRootMarker(markerPath));
-      if (recheck === 'current') return;
-      throw new ThreadOwnedStoreError(
-        'unversioned_storage_root',
-        `storage root "${this.rootDir}" contains existing entries but no storage root marker`,
-      );
-    }
-
-    await initializeStorageRootMarker(this.rootDir, markerPath);
-    const final = judgeStorageRootMarker(await readStorageRootMarker(markerPath));
-    if (final === 'current') return;
-    throw new ThreadOwnedStoreError(
-      'storage_root_io_error',
-      `storage root "${this.rootDir}" marker could not be confirmed after initialization`,
-    );
   }
 
   private async callCommitBarrier(
@@ -1318,25 +786,19 @@ export class ThreadEventStore {
     await this.commitBarrier(phase, context);
   }
 
-  private async loadJournalValidated(
+  private async loadJournalValidated(threadId: ThreadId): Promise<LoadedJournal> {
+    const rawFacts = await this.adapter.readCommittedFacts(threadId);
+    return this.loadJournalFromRaw(threadId, rawFacts);
+  }
+
+  private loadJournalFromRaw(
     threadId: ThreadId,
-    layout: ThreadEventStoreLayout,
-  ): Promise<LoadedJournal> {
-    const entries = await listEventEntries(threadId, layout);
-    const rawBuffers: Buffer[] = [];
-    const rawFacts: unknown[] = [];
-
-    for (const entry of entries) {
-      const buffer = await readFile(entry.filePath);
-      rawBuffers.push(buffer);
-      rawFacts.push(parseStoredFact(buffer, threadId, `events/${entry.name}`));
+    rawFacts: readonly EventEnvelope[],
+  ): LoadedJournal {
+    if (rawFacts.length === 0) {
+      return { facts: [], state: null, projection: null };
     }
-
-    if (entries.length === 0) {
-      return { entries, rawBuffers, facts: [], state: null, projection: null };
-    }
-
-    const scan = scanCommittedPrefix(rawFacts as EventEnvelope[]);
+    const scan = scanCommittedPrefix(rawFacts);
     if (!scan.ok) {
       throw new ThreadOwnedStoreError(
         'corrupted_ledger',
@@ -1352,49 +814,22 @@ export class ThreadEventStore {
       );
     }
     return {
-      entries,
-      rawBuffers,
       facts: scan.facts,
       state: scan.state,
       projection: scan.projection,
     };
   }
 
-  private async loadSnapshot(
-    threadId: ThreadId,
-    layout: ThreadEventStoreLayout,
-  ): Promise<SnapshotLoadResult> {
-    let content: string;
-    try {
-      content = await readFile(layout.snapshotFile, 'utf8');
-    } catch (error) {
-      if (errorCode(error) === 'ENOENT') return { status: 'missing' };
-      return { status: 'invalid', reason: `snapshot read failed: ${errorMessage(error)}` };
-    }
-
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(content);
-    } catch (error) {
-      return { status: 'invalid', reason: `snapshot JSON is invalid: ${errorMessage(error)}` };
-    }
-
-    const validated = validateSnapshot(parsed, threadId);
-    if (typeof validated === 'string') {
-      return { status: 'invalid', reason: validated };
-    }
-    return { status: 'valid', snapshot: validated };
-  }
-
   private async writeSnapshotBestEffort(
-    layout: ThreadEventStoreLayout,
     threadId: ThreadId,
+    facts: readonly EventEnvelope[],
     state: ThreadEventFoldState,
-    rawBuffers: readonly Buffer[],
   ): Promise<void> {
     try {
-      const snapshot = buildSnapshot(threadId, state, rawBuffers);
-      await atomicWriteFile(layout.tmpDir, layout.snapshotFile, JSON.stringify(snapshot, null, 2));
+      await this.adapter.writeProjectionSnapshot(
+        threadId,
+        buildProjectionSnapshot(threadId, facts, state),
+      );
     } catch {
       // 缓存写入失败不影响权威事实与读取正确性；下次读取会重建。
     }

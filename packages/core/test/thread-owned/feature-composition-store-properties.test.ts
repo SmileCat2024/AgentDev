@@ -13,6 +13,7 @@ import { join } from 'node:path';
 
 import {
   ThreadEventStore,
+  openFileThreadStore,
   ThreadFeatureComposition,
   projectComposition,
   projectDecisions,
@@ -288,7 +289,7 @@ describe('thread-owned feature state and composition store properties (WO-05)', 
         async (initialSeed, steps) => {
           const root = await mkdtemp(join(tmpdir(), 'agentdev-feature-prop-'));
           roots.push(root);
-          let store = new ThreadEventStore({ rootDir: root });
+          let store = openFileThreadStore({ rootDir: root });
           let committed = await store.commit(
             threadCreated({
               expectedPosition: 1,
@@ -836,7 +837,7 @@ describe('thread-owned feature state and composition store properties (WO-05)', 
                 break;
               }
               case 'restart': {
-                store = new ThreadEventStore({ rootDir: root });
+                store = openFileThreadStore({ rootDir: root });
                 api = new ThreadFeatureComposition({
                   store,
                   threadId: THREAD_A,
@@ -865,7 +866,7 @@ describe('thread-owned feature state and composition store properties (WO-05)', 
           }
 
           // 终态重新打开存储验证持久化与零起点重建。
-          const reopened = new ThreadEventStore({ rootDir: root });
+          const reopened = openFileThreadStore({ rootDir: root });
           const finalPrefix = await reopened.readCommittedPrefix(THREAD_A);
           await assertStoreProjections(reopened, oracle, finalPrefix);
           expect(await reopened.readProjection(THREAD_A)).toMatchObject({

@@ -21,6 +21,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
   ThreadEventStore,
+  openFileThreadStore,
   branchThread,
   projectThreadBranch,
   threadPrefixDigest,
@@ -228,7 +229,7 @@ async function createSourceThread(rootDir: string): Promise<{
   readonly sourcePrefixLength: number;
   readonly ancestorDigest: string;
 }> {
-  const store = new ThreadEventStore({ rootDir });
+  const store = openFileThreadStore({ rootDir });
   const created = await store.commit(
     threadCreated({
       threadId: THREAD_A,
@@ -357,7 +358,7 @@ describe('WO-06 分支首事实进程屏障与并发', () => {
     expect(afterBarrier).toMatchObject({ type: 'barrier', phase: 'after-publish', position: 1 });
     await afterWorker.kill();
 
-    const reopened = new ThreadEventStore({ rootDir: root });
+    const reopened = openFileThreadStore({ rootDir: root });
     const sourcePrefixAfterReopen = await reopened.readCommittedPrefix(THREAD_A);
     const afterPrefixDigest = threadPrefixDigest(sourcePrefixAfterReopen.slice(0, 1));
     const afterPrefix = await reopened.readCommittedPrefix('thread-branch-after-publish');

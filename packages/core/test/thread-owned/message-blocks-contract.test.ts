@@ -10,6 +10,7 @@ import { join } from 'node:path';
 
 import {
   ThreadEventStore,
+  openFileThreadStore,
   commitThreadEvent,
   projectContextBlocks,
   projectDecisions,
@@ -349,7 +350,7 @@ describe('message block contract (WO-10)', () => {
 
   it('rejects cross-thread block sources through isolated thread ledgers', async () => {
     const root = await freshRoot();
-    const store = new ThreadEventStore({ rootDir: root });
+    const store = openFileThreadStore({ rootDir: root });
 
     const createA = await store.commit(
       threadCreated({
@@ -663,7 +664,7 @@ describe('message block contract (WO-10)', () => {
 
   it('preserves block identity, derivedFrom and surface across store restart', async () => {
     const root = await freshRoot();
-    let store = new ThreadEventStore({ rootDir: root });
+    let store = openFileThreadStore({ rootDir: root });
 
     expect(
       await store.commit(
@@ -721,7 +722,7 @@ describe('message block contract (WO-10)', () => {
     const blocksBefore = await store.readContextBlocks(THREAD_A);
     const surfaceBefore = await store.readSessionSurface(THREAD_A);
 
-    store = new ThreadEventStore({ rootDir: root });
+    store = openFileThreadStore({ rootDir: root });
     const prefixAfter = await store.readCommittedPrefix(THREAD_A);
     expect(prefixAfter).toEqual(prefixBefore);
     expect(await store.readContextBlocks(THREAD_A)).toEqual(blocksBefore);

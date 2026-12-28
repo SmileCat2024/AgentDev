@@ -4,7 +4,7 @@
 - 适用范围：AgentDev Core、官方运行包和 AgentDev 仓库内的验证资产
 - 上位决策：AgentDevClaw-0.3.0 `docs/adr/0079-thread-owned-persistence-agentdev-030.md`
 - 事实基线：`docs/investigations/2026-12-27-agentdev-030-core-fact-survey.md`
-- 计划状态：WO-01 至 WO-11 已实现并完成 AgentDev Core 既定范围；Feature 状态、装配历史、Binding、工具三态与消息块逻辑闭环已完成。真实供应商适配、物理后端 seam 和 Claw Thread-Owned 接入仍是后续阶段。
+- 计划状态：WO-01 至 WO-12 已实现并完成 AgentDev Core 既定范围；Feature 状态、装配历史、Binding、工具三态、消息块逻辑闭环及逻辑存储 seam 与当前文件 Adapter 物理基准已完成（见 [WO-12 验收报告](../reference/agentdev-030-wo12-acceptance-report.md)）。物理后端替换与 Feature 状态正文外置仍未决定；真实供应商适配、物理后端选择和 Claw Thread-Owned 接入仍是后续阶段。
 
 ## 1. 文档分工
 
@@ -143,7 +143,7 @@ Observation = {committedPrefix, control, decisions, externalEffectCounts, receip
 
 出口：消息块身份和 Session surface 可从已提交事实确定性重建；来源关系、顺序和可见性在接续/恢复/分支后保持；缺失、乱序、跨 Thread 引用和循环来源有明确拒绝或降级语义；模型请求失败不篡改消息块事实；独立性质测试、故障测试和长链路测试通过。
 
-V7 的 AgentDev Core 逻辑阶段已完成。它证明了消息块账本、Session surface、接续/精简/恢复/分支和编译失败不篡改事实；不等于真实供应商适配或 Claw Thread-Owned 实际接入完成。物理存储 seam 可按实际数据规模单独安排，不得用它替代 Core 逻辑契约。
+V7 的 AgentDev Core 逻辑阶段已完成。它证明了消息块账本、Session surface、接续/精简/恢复/分支和编译失败不篡改事实；不等于真实供应商适配或 Claw Thread-Owned 实际接入完成。物理存储 seam 可按实际数据规模单独安排，不得用它替代 Core 逻辑契约。WO-12 已完成逻辑存储 seam 与当前文件 Adapter 物理基准（见 [WO-12 验收报告](../reference/agentdev-030-wo12-acceptance-report.md)），物理后端替换与 Feature 状态正文外置仍未决定。
 
 ## 4. 失败分类
 

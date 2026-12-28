@@ -1,7 +1,7 @@
 # AgentDev 0.3.0 逻辑存储与物理后端收敛计划
 
 - 日期：2026-12-28
-- 状态：设计完成，待实现
+- 状态：WO-12 已实施并完成验收（逻辑存储 seam、当前文件 Adapter 与物理基准见 [WO-12 验收报告](../reference/agentdev-030-wo12-acceptance-report.md)）；物理后端替换与 Feature 状态正文外置仍未决定
 - 前置调查：[逻辑存储与物理存储边界调查](../investigations/2026-12-28-agentdev-030-logical-physical-storage-gap.md)
 - 关联 ADR：[ADR-0002](../adr/0002-thread-owned-persistence-agentdev-030.md)
 
@@ -106,7 +106,7 @@
 
 1. WO-10：消息块逻辑契约与 Session surface；
 2. WO-11：消息块与接续/精简/恢复/分支长链路；
-3. WO-12：逻辑 Thread 存储接口与当前文件 Adapter 解耦，并按真实数据规模做物理基准；
+3. WO-12：逻辑 Thread 存储接口与当前文件 Adapter 解耦，并按真实数据规模做物理基准（已完成，见 [WO-12 验收报告](../reference/agentdev-030-wo12-acceptance-report.md)）；
 4. WO-13：Claw 隔离 API 探针。
 
 WO-10/WO-11 完成前不派发 WO-13。WO-12 是否实施后端替换或 Feature 状态正文外置，必须以实际基准和接入需求为依据；不应改变已经确认的 Thread 所有权、消息块逻辑契约和生命周期不变量。

@@ -10,12 +10,13 @@
 
 import { afterAll, describe, expect, it } from 'vitest';
 import fc from 'fast-check';
-import { mkdtemp, rm, unlink } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import {
   ThreadEventStore,
+  openFileThreadStore,
   ThreadRuntime,
   commitThreadEvent,
   projectToolOutcomes,
@@ -40,6 +41,7 @@ import type {
   ToolSideEffectAdapter,
 } from '../../src/core/thread-owned/index.js';
 import { THREAD_A, oracleProjection, threadCreated } from './helpers.js';
+import { createFileStoreTestSupport } from './file-store-test-support.js';
 
 const SESSIONS = ['s0', 's1', 's2'] as const;
 const INPUTS = ['in-0', 'in-1', 'in-2'] as const;
@@ -1174,7 +1176,7 @@ describe('thread-owned runtime and tool outcome properties (WO-04)', () => {
           calls: new Map(),
           effects: new Map(),
         };
-        let store = new ThreadEventStore({ rootDir: root });
+        let store = openFileThreadStore({ rootDir: root });
         let activeCrash: string | null = null;
         const barrier = async (phase: string): Promise<void> => {
           if (activeCrash !== null && phase === activeCrash) {
@@ -1484,14 +1486,14 @@ describe('thread-owned runtime and tool outcome properties (WO-04)', () => {
             }
             case 'restart': {
               const previousProjection = await store.readProjection(THREAD_A);
-              store = new ThreadEventStore({ rootDir: root });
+              store = openFileThreadStore({ rootDir: root });
               runtime = makeRuntime();
               expect(await store.readProjection(THREAD_A)).toEqual(previousProjection);
               reached.restarts += 1;
               return;
             }
             case 'delete-snapshot': {
-              await unlink(store.layoutFor(THREAD_A).snapshotFile).catch(() => {});
+              await createFileStoreTestSupport(root).deleteSnapshot(THREAD_A);
               const recovery = await store.recoverProjection(THREAD_A);
               expect(recovery.source).toBe('rebuild');
               expect(recovery.snapshotStatus).toBe('missing');

@@ -4,12 +4,13 @@
 
 import { afterAll, describe, expect, it } from 'vitest';
 import { createHash } from 'node:crypto';
-import { mkdtemp, readFile, readdir, rm, unlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import {
   ThreadEventStore,
+  openFileThreadStore,
   ThreadOwnedStoreError,
   ThreadOwnedValidationError,
   createInputReceipt,
@@ -35,6 +36,7 @@ import {
   threadArchived,
   threadCreated,
 } from './helpers.js';
+import { createFileStoreTestSupport } from './file-store-test-support.js';
 
 const roots: string[] = [];
 
@@ -62,19 +64,6 @@ function duplicate(result: ThreadEventCommitResult) {
     throw new Error(`expected duplicate, got ${result.status}`);
   }
   return result;
-}
-
-function eventFile(layout: ReturnType<ThreadEventStore['layoutFor']>, position: number): string {
-  return join(layout.eventsDir, `${position}.json`);
-}
-
-async function listEventFiles(layout: ReturnType<ThreadEventStore['layoutFor']>): Promise<string[]> {
-  try {
-    return (await readdir(layout.eventsDir)).sort();
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
-    throw error;
-  }
 }
 
 async function expectCorrupted(
@@ -156,7 +145,7 @@ async function commitSuccession(
 }
 
 async function history(root: string, threadId = THREAD_A) {
-  const store = new ThreadEventStore({ rootDir: root });
+  const store = openFileThreadStore({ rootDir: root });
   const created = committed(
     await store.commit(
       threadCreated({
@@ -271,7 +260,7 @@ function deferred(): { readonly promise: Promise<void>; readonly resolve: () => 
 describe('thread-owned event store (WO-02)', () => {
   it('persists committed facts across store instances and handles duplicate, conflict and order checks', async () => {
     const root = await freshRoot();
-    const store = new ThreadEventStore({ rootDir: root });
+    const store = openFileThreadStore({ rootDir: root });
 
     expect(await store.readCommittedPrefix(THREAD_A)).toEqual([]);
     await expect(store.readProjection(THREAD_A)).rejects.toBeInstanceOf(ThreadOwnedValidationError);
@@ -302,10 +291,10 @@ describe('thread-owned event store (WO-02)', () => {
       eventId: 'e-in',
     });
 
-    const layout = store.layoutFor(THREAD_A);
-    expect(await listEventFiles(layout)).toEqual(['1.json', '2.json']);
+    const support = createFileStoreTestSupport(root);
+    expect(await support.listEventFileNames(THREAD_A)).toEqual(['1.json', '2.json']);
 
-    const reopened = new ThreadEventStore({ rootDir: root });
+    const reopened = openFileThreadStore({ rootDir: root });
     const recovered = await reopened.recoverProjection(THREAD_A);
     expect(recovered.source).toBe('snapshot-tail');
     expect(recovered.snapshotStatus).toBe('hit');
@@ -340,7 +329,7 @@ describe('thread-owned event store (WO-02)', () => {
     expect(replayed.projection).toEqual(
       oracleProjection([created.fact, accepted.fact, ...succession.facts]),
     );
-    expect(await listEventFiles(layout)).toEqual([
+    expect(await support.listEventFileNames(THREAD_A)).toEqual([
       '1.json',
       '2.json',
       '3.json',
@@ -392,7 +381,7 @@ describe('thread-owned event store (WO-02)', () => {
       ),
     ).toMatchObject({ status: 'rejected', reason: 'thread_archived' });
 
-    const afterRestart = new ThreadEventStore({ rootDir: root });
+    const afterRestart = openFileThreadStore({ rootDir: root });
     const finalPrefix = await afterRestart.readCommittedPrefix(THREAD_A);
     expect(finalPrefix).toHaveLength(6);
     expect(await afterRestart.readProjection(THREAD_A)).toEqual(oracleProjection(finalPrefix));
@@ -403,7 +392,7 @@ describe('thread-owned event store (WO-02)', () => {
 
   it('isolates threads sharing the same positions, event ids and idempotency keys', async () => {
     const root = await freshRoot();
-    const store = new ThreadEventStore({ rootDir: root });
+    const store = openFileThreadStore({ rootDir: root });
     const shared = {
       expectedPosition: 1,
       idempotencyKey: 'shared-key',
@@ -461,13 +450,12 @@ describe('thread-owned event store (WO-02)', () => {
     expect(acceptedA.projection.pendingInputIds).toEqual(['input-a']);
     expect((await store.readProjection(THREAD_B)).pendingInputIds).toEqual(['input-b']);
 
-    const layoutA = store.layoutFor(THREAD_A);
-    const layoutB = store.layoutFor(THREAD_B);
-    expect(layoutA.threadDir).not.toBe(layoutB.threadDir);
-    expect(await listEventFiles(layoutA)).toEqual(['1.json', '2.json']);
+    const support = createFileStoreTestSupport(root);
+    expect(await support.listEventFileNames(THREAD_A)).toEqual(['1.json', '2.json']);
+    expect(await support.listEventFileNames(THREAD_B)).toEqual(['1.json', '2.json']);
 
     // 破坏 A 的账本不影响 B。
-    await writeFile(eventFile(layoutA, 2), '{broken', 'utf8');
+    await support.writeEventText(THREAD_A, 2, '{broken');
     await expectCorrupted(store.readCommittedPrefix(THREAD_A));
     const prefixB = await store.readCommittedPrefix(THREAD_B);
     expect(prefixB).toHaveLength(2);
@@ -484,7 +472,7 @@ describe('thread-owned event store (WO-02)', () => {
 
   it('replays order-sensitive head facts through a stale snapshot plus tail', async () => {
     const root = await freshRoot();
-    const writer = new ThreadEventStore({ rootDir: root });
+    const writer = openFileThreadStore({ rootDir: root });
     const created = committed(
       await writer.commit(
         threadCreated({
@@ -503,7 +491,8 @@ describe('thread-owned event store (WO-02)', () => {
       startPosition: 2,
       tag: 'order-1',
     });
-    const snapshotAtFour = await readFile(writer.layoutFor(THREAD_A).snapshotFile, 'utf8');
+    const support = createFileStoreTestSupport(root);
+    const snapshotAtFour = (await support.readSnapshotText(THREAD_A)) as string;
     expect(first.advanced.projection.headSessionId).toBe('s1');
 
     const requested2 = committed(
@@ -533,7 +522,7 @@ describe('thread-owned event store (WO-02)', () => {
       ),
     );
 
-    const blocking = new ThreadEventStore({
+    const blocking = openFileThreadStore({
       rootDir: root,
       commitBarrier(phase) {
         if (phase === 'after-publish') {
@@ -553,7 +542,7 @@ describe('thread-owned event store (WO-02)', () => {
     });
     await expect(blocking.commit(head2Request)).rejects.toThrow('injected after-publish stop');
 
-    const reopened = new ThreadEventStore({ rootDir: root });
+    const reopened = openFileThreadStore({ rootDir: root });
     const prefix = await reopened.readCommittedPrefix(THREAD_A);
     expect(prefix).toHaveLength(7);
     expect(prefix[0].payload).toEqual({ initialSessionId: 's0', generation: 1 });
@@ -571,11 +560,7 @@ describe('thread-owned event store (WO-02)', () => {
     expect(recovered.projection).toEqual(rebuildFrameworkControlProjection(prefix));
 
     // 手工回退到更早的合法快照：前缀摘要仍匹配，尾部重放必须给出与零起点相同结果。
-    await writeFile(
-      reopened.layoutFor(THREAD_A).snapshotFile,
-      snapshotAtFour,
-      'utf8',
-    );
+    await support.writeSnapshotText(THREAD_A, snapshotAtFour);
     const stale = await reopened.recoverProjection(THREAD_A);
     expect(stale.source).toBe('snapshot-tail');
     expect(stale.snapshotThrough).toBe(4);
@@ -583,7 +568,7 @@ describe('thread-owned event store (WO-02)', () => {
     expect(stale.projection.historicalSessionIds).toEqual(['s0', 's1']);
 
     // 反向 head 顺序的另一条 Thread 必须得到不同 head。
-    const other = new ThreadEventStore({ rootDir: root });
+    const other = openFileThreadStore({ rootDir: root });
     committed(
       await other.commit(
         threadCreated({
@@ -619,9 +604,9 @@ describe('thread-owned event store (WO-02)', () => {
   it('falls back to zero-based rebuild for missing, corrupt, forged, wrong-thread and oversized snapshots', async () => {
     const root = await freshRoot();
     const { store, prefix } = await history(root);
-    const layout = store.layoutFor(THREAD_A);
+    const support = createFileStoreTestSupport(root);
     const expected = oracleProjection(prefix);
-    const originalSnapshot = await readFile(layout.snapshotFile, 'utf8');
+    const originalSnapshot = (await support.readSnapshotText(THREAD_A)) as string;
 
     const scenarios: Array<{
       readonly name: string;
@@ -632,21 +617,21 @@ describe('thread-owned event store (WO-02)', () => {
         name: 'missing snapshot',
         status: 'missing',
         mutate: async () => {
-          await unlink(layout.snapshotFile);
+          await support.deleteSnapshot(THREAD_A);
         },
       },
       {
         name: 'invalid JSON',
         status: 'invalid',
         mutate: async () => {
-          await writeFile(layout.snapshotFile, '{"broken":', 'utf8');
+          await support.writeSnapshotText(THREAD_A, '{"broken":');
         },
       },
       {
         name: 'non-object JSON',
         status: 'invalid',
         mutate: async () => {
-          await writeFile(layout.snapshotFile, '[]', 'utf8');
+          await support.writeSnapshotText(THREAD_A, '[]');
         },
       },
       {
@@ -657,7 +642,7 @@ describe('thread-owned event store (WO-02)', () => {
             state: { headSessionId: string };
           };
           parsed.state.headSessionId = 'forged-head';
-          await writeFile(layout.snapshotFile, JSON.stringify(parsed), 'utf8');
+          await support.writeSnapshotText(THREAD_A, JSON.stringify(parsed));
         },
       },
       {
@@ -666,7 +651,7 @@ describe('thread-owned event store (WO-02)', () => {
         mutate: async () => {
           const parsed = JSON.parse(originalSnapshot) as { digest: string };
           parsed.digest = `sha256:${'0'.repeat(64)}`;
-          await writeFile(layout.snapshotFile, JSON.stringify(parsed), 'utf8');
+          await support.writeSnapshotText(THREAD_A, JSON.stringify(parsed));
         },
       },
       {
@@ -675,7 +660,7 @@ describe('thread-owned event store (WO-02)', () => {
         mutate: async () => {
           const parsed = JSON.parse(originalSnapshot) as { threadId: string };
           parsed.threadId = THREAD_B;
-          await writeFile(layout.snapshotFile, JSON.stringify(parsed), 'utf8');
+          await support.writeSnapshotText(THREAD_A, JSON.stringify(parsed));
         },
       },
       {
@@ -684,7 +669,7 @@ describe('thread-owned event store (WO-02)', () => {
         mutate: async () => {
           const parsed = JSON.parse(originalSnapshot) as { through: number };
           parsed.through = 99;
-          await writeFile(layout.snapshotFile, JSON.stringify(parsed), 'utf8');
+          await support.writeSnapshotText(THREAD_A, JSON.stringify(parsed));
         },
       },
       {
@@ -695,7 +680,7 @@ describe('thread-owned event store (WO-02)', () => {
             state: { pendingInputIds: string[] };
           };
           parsed.state.pendingInputIds = [];
-          await writeFile(layout.snapshotFile, JSON.stringify(parsed), 'utf8');
+          await support.writeSnapshotText(THREAD_A, JSON.stringify(parsed));
         },
       },
       {
@@ -704,15 +689,15 @@ describe('thread-owned event store (WO-02)', () => {
         mutate: async () => {
           const parsed = JSON.parse(originalSnapshot) as Record<string, unknown>;
           parsed.extra = true;
-          await writeFile(layout.snapshotFile, JSON.stringify(parsed), 'utf8');
+          await support.writeSnapshotText(THREAD_A, JSON.stringify(parsed));
         },
       },
     ];
 
     for (const scenario of scenarios) {
-      await writeFile(layout.snapshotFile, originalSnapshot, 'utf8');
+      await support.writeSnapshotText(THREAD_A, originalSnapshot);
       await scenario.mutate();
-      const recovered = await new ThreadEventStore({ rootDir: root }).recoverProjection(THREAD_A);
+      const recovered = await openFileThreadStore({ rootDir: root }).recoverProjection(THREAD_A);
       expect(recovered.source, scenario.name).toBe('rebuild');
       expect(recovered.snapshotStatus, scenario.name).toBe(scenario.status);
       expect(recovered.snapshotThrough, scenario.name).toBeNull();
@@ -720,7 +705,7 @@ describe('thread-owned event store (WO-02)', () => {
       expect(recovered.projection, scenario.name).toEqual(rebuildFrameworkControlProjection(prefix));
 
       // 回退后缓存被修复，下一次读取可以走快照命中路径。
-      const repaired = await new ThreadEventStore({ rootDir: root }).recoverProjection(THREAD_A);
+      const repaired = await openFileThreadStore({ rootDir: root }).recoverProjection(THREAD_A);
       expect(repaired.source, `${scenario.name} after repair`).toBe('snapshot-tail');
       expect(repaired.snapshotStatus, `${scenario.name} after repair`).toBe('hit');
       expectProjectionEqual(repaired.projection, expected);
@@ -729,8 +714,8 @@ describe('thread-owned event store (WO-02)', () => {
 
   it('never lets a forged or corrupted projection snapshot authorize writes', async () => {
     const root = await freshRoot();
-    const store = new ThreadEventStore({ rootDir: root });
-    const layout = store.layoutFor(THREAD_A);
+    const store = openFileThreadStore({ rootDir: root });
+    const support = createFileStoreTestSupport(root);
     const created = committed(
       await store.commit(
         threadCreated({
@@ -771,12 +756,12 @@ describe('thread-owned event store (WO-02)', () => {
       },
       digest: `sha256:${'b'.repeat(64)}`,
     };
-    await writeFile(layout.snapshotFile, JSON.stringify(forged), 'utf8');
+    await support.writeSnapshotText(THREAD_A, JSON.stringify(forged));
 
     // 重放已存在幂等键仍是 duplicate，不追加第二份事实。
     const replay = duplicate(await store.commit({ ...acceptRequest, eventId: 'e-retry' } as ThreadEventCommitRequest));
     expect(replay.fact).toEqual(accepted.fact);
-    expect(await listEventFiles(layout)).toEqual(['1.json', '2.json']);
+    expect(await support.listEventFileNames(THREAD_A)).toEqual(['1.json', '2.json']);
 
     // 伪造快照中的 ghost input 不能授权 input.consumed。
     expect(
@@ -791,7 +776,7 @@ describe('thread-owned event store (WO-02)', () => {
         }),
       ),
     ).toMatchObject({ status: 'rejected', reason: 'input_not_pending' });
-    expect(await listEventFiles(layout)).toEqual(['1.json', '2.json']);
+    expect(await support.listEventFileNames(THREAD_A)).toEqual(['1.json', '2.json']);
 
     // 伪造的 through=99 不能授权在 position 100 写入。
     expect(
@@ -805,7 +790,7 @@ describe('thread-owned event store (WO-02)', () => {
         }),
       ),
     ).toMatchObject({ status: 'rejected', reason: 'out_of_order' });
-    expect(await listEventFiles(layout)).toEqual(['1.json', '2.json']);
+    expect(await support.listEventFileNames(THREAD_A)).toEqual(['1.json', '2.json']);
 
     // 真实位置仍按账本判定并产生来自事实前缀的投影。
     const succession = await commitSuccession(store, {
@@ -828,7 +813,7 @@ describe('thread-owned event store (WO-02)', () => {
       prefixDigest: `sha256:${'c'.repeat(64)}`,
       digest: `sha256:${'d'.repeat(64)}`,
     };
-    await writeFile(layout.snapshotFile, JSON.stringify(forgedAgain), 'utf8');
+    await support.writeSnapshotText(THREAD_A, JSON.stringify(forgedAgain));
     const recovered = await store.recoverProjection(THREAD_A);
     expect(recovered.source).toBe('rebuild');
     expect(recovered.snapshotStatus).toBe('invalid');
@@ -840,10 +825,10 @@ describe('thread-owned event store (WO-02)', () => {
   it('fails explicitly on a corrupted ledger and never lets a valid snapshot mask it', async () => {
     const root = await freshRoot();
     const { store, prefix } = await history(root);
-    const layout = store.layoutFor(THREAD_A);
+    const support = createFileStoreTestSupport(root);
 
     // 合法快照存在时破坏前缀事实：摘要失配 → 回退重建 → 显式损坏失败。
-    await writeFile(eventFile(layout, 2), '{"truncated":', 'utf8');
+    await support.writeEventText(THREAD_A, 2, '{"truncated":');
     await expectCorrupted(store.readCommittedPrefix(THREAD_A), 'invalid_event');
     await expectCorrupted(store.readProjection(THREAD_A));
     await expectCorrupted(
@@ -860,47 +845,47 @@ describe('thread-owned event store (WO-02)', () => {
     );
 
     // 缺号。
-    await writeFile(eventFile(layout, 2), JSON.stringify(prefix[1]), 'utf8');
-    await unlink(eventFile(layout, 2));
+    await support.writeEventText(THREAD_A, 2, JSON.stringify(prefix[1]));
+    await support.deleteEvent(THREAD_A, 2);
     await expectCorrupted(store.readCommittedPrefix(THREAD_A), 'out_of_order');
     await expectCorrupted(store.readProjection(THREAD_A), 'out_of_order');
 
     // 恢复后验证语义损坏：位置越序。
-    await writeFile(eventFile(layout, 2), JSON.stringify(prefix[1]), 'utf8');
+    await support.writeEventText(THREAD_A, 2, JSON.stringify(prefix[1]));
     const badPosition = structuredClone(prefix[1]) as Record<string, unknown>;
     badPosition.position = 9;
-    await writeFile(eventFile(layout, 2), JSON.stringify(badPosition), 'utf8');
+    await support.writeEventText(THREAD_A, 2, JSON.stringify(badPosition));
     await expectCorrupted(store.readCommittedPrefix(THREAD_A), 'out_of_order');
     await expectCorrupted(store.readProjection(THREAD_A), 'out_of_order');
 
     // 恢复后验证重复幂等键。
-    await writeFile(eventFile(layout, 2), JSON.stringify(prefix[1]), 'utf8');
+    await support.writeEventText(THREAD_A, 2, JSON.stringify(prefix[1]));
     const duplicateKey = structuredClone(prefix[2]) as Record<string, unknown>;
     duplicateKey.idempotencyKey = prefix[0].idempotencyKey;
-    await writeFile(eventFile(layout, 3), JSON.stringify(duplicateKey), 'utf8');
+    await support.writeEventText(THREAD_A, 3, JSON.stringify(duplicateKey));
     await expectCorrupted(store.readCommittedPrefix(THREAD_A), 'idempotency_conflict');
 
     // 恢复后验证跨线程内容。
-    await writeFile(eventFile(layout, 3), JSON.stringify(prefix[2]), 'utf8');
+    await support.writeEventText(THREAD_A, 3, JSON.stringify(prefix[2]));
     const crossThread = structuredClone(prefix[2]) as Record<string, unknown>;
     crossThread.threadId = THREAD_B;
-    await writeFile(eventFile(layout, 3), JSON.stringify(crossThread), 'utf8');
+    await support.writeEventText(THREAD_A, 3, JSON.stringify(crossThread));
     await expectCorrupted(store.readCommittedPrefix(THREAD_A), 'thread_mismatch');
 
     // 恢复后验证意外字段与意外文件。
-    await writeFile(eventFile(layout, 3), JSON.stringify(prefix[2]), 'utf8');
+    await support.writeEventText(THREAD_A, 3, JSON.stringify(prefix[2]));
     const extraField = { ...structuredClone(prefix[2]), extra: 'nope' };
-    await writeFile(eventFile(layout, 3), JSON.stringify(extraField), 'utf8');
+    await support.writeEventText(THREAD_A, 3, JSON.stringify(extraField));
     await expectCorrupted(store.readCommittedPrefix(THREAD_A), 'invalid_event');
 
-    await writeFile(eventFile(layout, 3), JSON.stringify(prefix[2]), 'utf8');
-    await writeFile(join(layout.eventsDir, 'notes.txt'), 'unexpected', 'utf8');
+    await support.writeEventText(THREAD_A, 3, JSON.stringify(prefix[2]));
+    await support.writeUnexpectedEventEntry(THREAD_A, 'notes.txt', 'unexpected');
     await expectCorrupted(store.readCommittedPrefix(THREAD_A), 'invalid_event');
-    await unlink(join(layout.eventsDir, 'notes.txt'));
+    await support.deleteUnexpectedEventEntry(THREAD_A, 'notes.txt');
 
     // 尾部损坏也显式失败：先制造滞后快照，再破坏尾部事实。
     const staleRoot = await freshRoot();
-    const writer = new ThreadEventStore({ rootDir: staleRoot });
+    const writer = openFileThreadStore({ rootDir: staleRoot });
     const c = committed(
       await writer.commit(
         threadCreated({
@@ -938,7 +923,7 @@ describe('thread-owned event store (WO-02)', () => {
         }),
       ),
     );
-    const blocking = new ThreadEventStore({
+    const blocking = openFileThreadStore({
       rootDir: staleRoot,
       commitBarrier(phase) {
         if (phase === 'after-publish') throw new Error('stop after publish');
@@ -958,9 +943,10 @@ describe('thread-owned event store (WO-02)', () => {
         }),
       ),
     ).rejects.toThrow('stop after publish');
-    await writeFile(eventFile(writer.layoutFor(THREAD_A), 4), '{tail-broken', 'utf8');
+    const staleSupport = createFileStoreTestSupport(staleRoot);
+    await staleSupport.writeEventText(THREAD_A, 4, '{tail-broken');
     await expectCorrupted(
-      new ThreadEventStore({ rootDir: staleRoot }).recoverProjection(THREAD_A),
+      openFileThreadStore({ rootDir: staleRoot }).recoverProjection(THREAD_A),
       'invalid_event',
     );
     expect(c.fact.position).toBe(1);
@@ -968,7 +954,7 @@ describe('thread-owned event store (WO-02)', () => {
 
   it('captures one request value snapshot before the first await and reuses it across retries', async () => {
     const root = await freshRoot();
-    const store = new ThreadEventStore({ rootDir: root });
+    const store = openFileThreadStore({ rootDir: root });
     const createRequest = threadCreated({
       threadId: THREAD_A,
       expectedPosition: 1,
@@ -1027,7 +1013,7 @@ describe('thread-owned event store (WO-02)', () => {
     };
     const entered = deferred();
     const release = deferred();
-    const mutatingStore = new ThreadEventStore({
+    const mutatingStore = openFileThreadStore({
       rootDir: root,
       async commitBarrier(phase) {
         if (phase === 'before-publish') {
@@ -1069,7 +1055,7 @@ describe('thread-owned event store (WO-02)', () => {
 
     // 竞争败者重新判定时也使用原请求快照，而不是已被修改的请求对象。
     const raceRoot = await freshRoot();
-    const seed = new ThreadEventStore({ rootDir: raceRoot });
+    const seed = openFileThreadStore({ rootDir: raceRoot });
     committed(
       await seed.commit(
         threadCreated({
@@ -1087,7 +1073,7 @@ describe('thread-owned event store (WO-02)', () => {
     const gateA = deferred();
     const gateB = deferred();
     const racingStore = (gate: { readonly promise: Promise<void> }) =>
-      new ThreadEventStore({
+      openFileThreadStore({
         rootDir: raceRoot,
         async commitBarrier(phase) {
           if (phase === 'before-publish') {
@@ -1141,8 +1127,8 @@ describe('thread-owned event store (WO-02)', () => {
   it('rejects self-consistent snapshots whose state disagrees with the authoritative facts', async () => {
     const root = await freshRoot();
     const { store, prefix } = await history(root);
-    const layout = store.layoutFor(THREAD_A);
-    const originalText = await readFile(layout.snapshotFile, 'utf8');
+    const support = createFileStoreTestSupport(root);
+    const originalText = (await support.readSnapshotText(THREAD_A)) as string;
     const expected = oracleProjection(prefix);
 
     const mutations: Array<{ readonly name: string; readonly mutate: (snapshot: SnapshotJson) => void }> = [
@@ -1221,16 +1207,16 @@ describe('thread-owned event store (WO-02)', () => {
       scenario.mutate(snapshot);
       const { digest: _digest, ...fields } = snapshot;
       snapshot.digest = recomputeSnapshotDigest(fields);
-      await writeFile(layout.snapshotFile, JSON.stringify(snapshot, null, 2), 'utf8');
+      await support.writeSnapshotText(THREAD_A, JSON.stringify(snapshot, null, 2));
 
-      const recovered = await new ThreadEventStore({ rootDir: root }).recoverProjection(THREAD_A);
+      const recovered = await openFileThreadStore({ rootDir: root }).recoverProjection(THREAD_A);
       expect(recovered.source, scenario.name).toBe('rebuild');
       expect(recovered.snapshotStatus, scenario.name).toBe('invalid');
       expect(recovered.snapshotThrough, scenario.name).toBeNull();
       expect(recovered.projection, scenario.name).toEqual(expected);
       expect(recovered.projection, scenario.name).toEqual(rebuildFrameworkControlProjection(prefix));
 
-      const repaired = await new ThreadEventStore({ rootDir: root }).recoverProjection(THREAD_A);
+      const repaired = await openFileThreadStore({ rootDir: root }).recoverProjection(THREAD_A);
       expect(repaired.source, `${scenario.name} after repair`).toBe('snapshot-tail');
       expect(repaired.snapshotStatus, `${scenario.name} after repair`).toBe('hit');
       expect(repaired.projection).toEqual(expected);
@@ -1240,7 +1226,7 @@ describe('thread-owned event store (WO-02)', () => {
     const forged = JSON.parse(originalText) as SnapshotJson;
     forged.state.headSessionId = 'self-consistent-forged';
     forged.digest = recomputeSnapshotDigest(forged);
-    await writeFile(layout.snapshotFile, JSON.stringify(forged, null, 2), 'utf8');
+    await support.writeSnapshotText(THREAD_A, JSON.stringify(forged, null, 2));
     const succession = await commitSuccession(store, {
       fromSessionId: 's1',
       toSessionId: 's2',
@@ -1257,8 +1243,8 @@ describe('thread-owned event store (WO-02)', () => {
 
     // 状态集合相同但 pending 顺序错误的自洽快照也必须回退，顺序敏感。
     const orderRoot = await freshRoot();
-    const orderStore = new ThreadEventStore({ rootDir: orderRoot });
-    const orderLayout = orderStore.layoutFor(THREAD_A);
+    const orderStore = openFileThreadStore({ rootDir: orderRoot });
+    const orderSupport = createFileStoreTestSupport(orderRoot);
     const orderFacts: EventEnvelope[] = [];
     orderFacts.push(
       committed(
@@ -1299,14 +1285,12 @@ describe('thread-owned event store (WO-02)', () => {
         ),
       ).fact,
     );
-    const orderSnapshot = JSON.parse(
-      await readFile(orderLayout.snapshotFile, 'utf8'),
-    ) as SnapshotJson;
+    const orderSnapshot = (await orderSupport.readSnapshotJson(THREAD_A)) as SnapshotJson;
     expect(orderSnapshot.state.pendingInputIds).toEqual(['in-1', 'in-2']);
     orderSnapshot.state.pendingInputIds = ['in-2', 'in-1'];
     orderSnapshot.digest = recomputeSnapshotDigest(orderSnapshot);
-    await writeFile(orderLayout.snapshotFile, JSON.stringify(orderSnapshot, null, 2), 'utf8');
-    const orderRecovered = await new ThreadEventStore({ rootDir: orderRoot }).recoverProjection(
+    await orderSupport.writeSnapshotText(THREAD_A, JSON.stringify(orderSnapshot, null, 2));
+    const orderRecovered = await openFileThreadStore({ rootDir: orderRoot }).recoverProjection(
       THREAD_A,
     );
     expect(orderRecovered.source).toBe('rebuild');
@@ -1319,7 +1303,7 @@ describe('thread-owned event store (WO-02)', () => {
     for (const root of ['', '   ', undefined as unknown as string]) {
       let thrown: unknown;
       try {
-        new ThreadEventStore({ rootDir: root });
+        openFileThreadStore({ rootDir: root });
       } catch (error) {
         thrown = error;
       }

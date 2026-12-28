@@ -117,21 +117,32 @@ export type {
 } from './feature-composition.js';
 
 export {
-  THREAD_STORE_ROOT_FORMAT_GENERATION,
-  THREAD_STORE_ROOT_MARKER_FILE,
   ThreadEventStore,
   ThreadOwnedStoreError,
 } from './store.js';
 export type {
   ThreadEventCommitBarrierContext,
   ThreadEventCommitPhase,
-  ThreadEventStoreLayout,
   ThreadEventStoreOptions,
   ThreadOwnedStoreErrorCode,
   ThreadProjectionRecovery,
   ThreadProjectionRecoverySource,
+  ThreadProjectionSnapshot,
+  ThreadProjectionSnapshotLoad,
+  ThreadProjectionSnapshotState,
   ThreadProjectionSnapshotStatus,
+  ThreadProjectionSnapshotSuccession,
+  ThreadStoreAdapter,
 } from './store.js';
+
+export {
+  FileThreadStoreAdapter,
+  openFileThreadStore,
+} from './file-store-adapter.js';
+export type {
+  FileThreadStoreAdapterOptions,
+  OpenFileThreadStoreOptions,
+} from './file-store-adapter.js';
 
 export {
   planSuccessionSettlementAfterReopen,

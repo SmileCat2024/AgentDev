@@ -9,12 +9,13 @@
 
 import { afterAll, describe, expect, it } from 'vitest';
 import fc from 'fast-check';
-import { mkdtemp, readdir, rm, unlink, writeFile, mkdir } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import {
   ThreadEventStore,
+  openFileThreadStore,
   commitThreadEvent,
   rebuildFrameworkControlProjection,
   validateCommittedPrefix,
@@ -37,6 +38,7 @@ import {
   successorReady,
   threadCreated,
 } from './helpers.js';
+import { createFileStoreTestSupport } from './file-store-test-support.js';
 
 const SESSIONS = ['s0', 's1', 's2', 's3'] as const;
 const INPUTS = ['in-0', 'in-1', 'in-2', 'in-3', 'in-4'] as const;
@@ -689,8 +691,8 @@ describe('thread-owned session succession properties (WO-03)', () => {
       fc.asyncProperty(planArb, async (plan) => {
         const root = await mkdtemp(join(tmpdir(), 'agentdev-thread-succ-props-'));
         roots.push(root);
-        let store = new ThreadEventStore({ rootDir: root });
-        const layout = store.layoutFor(THREAD_A);
+        let store = openFileThreadStore({ rootDir: root });
+        const support = createFileStoreTestSupport(root);
         const candidatePool = ['s1', 's2', 's3'] as const;
         const candidateA = candidatePool[plan.candidateAIndex];
         const candidateB =
@@ -766,7 +768,7 @@ describe('thread-owned session succession properties (WO-03)', () => {
           expect(result.projection).toEqual(expectedProjection);
           expectProjection(result.projection, facts);
           expect(await store.readCommittedPrefix(THREAD_A)).toEqual(facts);
-          const files = await listEventFiles(store);
+          const files = await listEventFiles(root);
           expect(files).toHaveLength(facts.length);
         };
 
@@ -798,7 +800,7 @@ describe('thread-owned session succession properties (WO-03)', () => {
         await runStep({ type: 'consume-current', inputPick: 0 });
 
         await runStep({ type: 'request', candidatePick: ['s1', 's2', 's3'].indexOf(candidateC) + 1 });
-        store = new ThreadEventStore({ rootDir: root });
+        store = openFileThreadStore({ rootDir: root });
         reached.restarts += 1;
         await verifyRecovery();
         const settleResult = await store.settleSuccessionAfterReopen(THREAD_A, {
@@ -822,7 +824,7 @@ describe('thread-owned session succession properties (WO-03)', () => {
         await runStep({ type: 'request-used', candidatePick: 1 });
 
         // 强制一次快照失效回退，再验证缓存修复命中。
-        await rm(layout.snapshotFile, { force: true });
+        await support.deleteSnapshot(THREAD_A);
         await verifyRecovery('rebuild');
         await verifyRecovery('snapshot-tail');
 
@@ -843,7 +845,7 @@ describe('thread-owned session succession properties (WO-03)', () => {
 
         for (const step of plan.tail) {
           if (step.type === 'restart') {
-            store = new ThreadEventStore({ rootDir: root });
+            store = openFileThreadStore({ rootDir: root });
             reached.restarts += 1;
             await verifyRecovery();
             continue;
@@ -854,14 +856,12 @@ describe('thread-owned session succession properties (WO-03)', () => {
             || step.type === 'mutate-forged'
           ) {
             if (step.type === 'mutate-delete') {
-              await unlink(layout.snapshotFile).catch(() => {});
+              await support.deleteSnapshot(THREAD_A);
             } else if (step.type === 'mutate-corrupt') {
-              await mkdir(layout.threadDir, { recursive: true });
-              await writeFile(layout.snapshotFile, '{"broken":', 'utf8');
+              await support.writeSnapshotText(THREAD_A, '{"broken":');
             } else {
-              await mkdir(layout.threadDir, { recursive: true });
-              await writeFile(
-                layout.snapshotFile,
+              await support.writeSnapshotText(
+                THREAD_A,
                 JSON.stringify({
                   formatVersion: 3,
                   threadId: THREAD_A,
@@ -881,7 +881,6 @@ describe('thread-owned session succession properties (WO-03)', () => {
                   },
                   digest: `sha256:${'b'.repeat(64)}`,
                 }),
-                'utf8',
               );
             }
             await verifyRecovery('rebuild');
@@ -911,7 +910,7 @@ describe('thread-owned session succession properties (WO-03)', () => {
         }
 
         await verifyRecovery();
-        expect(await listEventFiles(store)).toEqual(
+        expect(await listEventFiles(root)).toEqual(
           facts.map((_, index) => `${index + 1}.json`),
         );
         expect(new Set(ref.history).has(ref.headSessionId)).toBe(false);
@@ -959,15 +958,8 @@ function expectProjection(
   });
 }
 
-async function listEventFiles(store: ThreadEventStore): Promise<string[]> {
-  try {
-    return (await readdir(store.layoutFor(THREAD_A).eventsDir)).sort(
-      (left, right) => Number.parseInt(left, 10) - Number.parseInt(right, 10),
-    );
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
-    throw error;
-  }
+async function listEventFiles(rootDir: string): Promise<string[]> {
+  return await createFileStoreTestSupport(rootDir).listEventFileNames(THREAD_A);
 }
 
 // 小工具：把异步清理挂到测试文件结束，避免临时目录残留。

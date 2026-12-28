@@ -12,13 +12,14 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { createInterface } from 'node:readline';
-import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
   ThreadEventStore,
+  openFileThreadStore,
   rebuildFrameworkControlProjection,
 } from '../../src/core/thread-owned/index.js';
 import type {
@@ -38,6 +39,7 @@ import {
   successorReady,
   threadCreated,
 } from './helpers.js';
+import { createFileStoreTestSupport } from './file-store-test-support.js';
 
 const LINE_PREFIX = '@@WO03@@';
 const ENV_KEY = 'WO03_WORKER_INPUT';
@@ -219,15 +221,7 @@ function resultOf(message: WorkerMessage): ThreadEventCommitResult {
 }
 
 async function listEventFiles(rootDir: string): Promise<string[]> {
-  const store = new ThreadEventStore({ rootDir });
-  try {
-    return (await readdir(store.layoutFor(THREAD_A).eventsDir)).sort(
-      (left, right) => Number.parseInt(left, 10) - Number.parseInt(right, 10),
-    );
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
-    throw error;
-  }
+  return await createFileStoreTestSupport(rootDir).listEventFileNames(THREAD_A);
 }
 
 /**
@@ -235,7 +229,7 @@ async function listEventFiles(rootDir: string): Promise<string[]> {
  * ready -> input(in-2)。返回推进 head 所需的最后位置与请求。
  */
 async function seedReadySuccession(rootDir: string) {
-  const store = new ThreadEventStore({ rootDir });
+  const store = openFileThreadStore({ rootDir });
   const facts: EventEnvelope[] = [];
   facts.push(
     committed(
@@ -347,7 +341,7 @@ describe('thread-owned succession process barriers (WO-03)', () => {
     await worker.kill();
     await worker.waitExit();
 
-    const reopened = new ThreadEventStore({ rootDir: root });
+    const reopened = openFileThreadStore({ rootDir: root });
     const prefix = await reopened.readCommittedPrefix(THREAD_A);
     expect(prefix).toEqual(seed.facts);
     expect(await listEventFiles(root)).toEqual([
@@ -464,7 +458,7 @@ describe('thread-owned succession process barriers (WO-03)', () => {
     await worker.kill();
     await worker.waitExit();
 
-    const reopened = new ThreadEventStore({ rootDir: root });
+    const reopened = openFileThreadStore({ rootDir: root });
     const prefix = await reopened.readCommittedPrefix(THREAD_A);
     expect(prefix).toHaveLength(7);
     expect(prefix[6]).toMatchObject({
@@ -566,7 +560,7 @@ describe('thread-owned succession process barriers (WO-03)', () => {
       expect(result).toMatchObject({ status: 'rejected', reason: 'out_of_order' });
     }
 
-    const reopened = new ThreadEventStore({ rootDir: root });
+    const reopened = openFileThreadStore({ rootDir: root });
     const prefix = await reopened.readCommittedPrefix(THREAD_A);
     expect(prefix).toHaveLength(7);
     expect(prefix.slice(0, 6)).toEqual(seed.facts);

@@ -8,7 +8,7 @@
 
 import { afterAll, describe, expect, it } from 'vitest';
 import fc from 'fast-check';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -16,6 +16,7 @@ import {
   ThreadBindings,
   ThreadCursorReconciler,
   ThreadEventStore,
+  openFileThreadStore,
   branchThread,
   projectBindings,
   projectThreadBranch,
@@ -30,6 +31,7 @@ import {
   oracleProjection,
   threadCreated,
 } from './helpers.js';
+import { createFileStoreTestSupport } from './file-store-test-support.js';
 import {
   oracleBindingsProjection,
   oracleThreadBranchProjection,
@@ -207,7 +209,7 @@ describe('WO-06 真实 store 性质判据（分支交错 / 游标 / 快照重放
           const runTag = `run-${runCounter}`;
           const root = await mkdtemp(join(tmpdir(), 'agentdev-wo06-prop-'));
           roots.push(root);
-          let store = new ThreadEventStore({ rootDir: root });
+          let store = openFileThreadStore({ rootDir: root });
           let metaCounter = 0;
           const nextMeta = () => {
             metaCounter += 1;
@@ -263,7 +265,7 @@ describe('WO-06 真实 store 性质判据（分支交错 / 游标 / 快照重放
           reached.branch += 1;
 
           // 固定重开一次，确保重启后仍从已提交事实恢复。
-          store = new ThreadEventStore({ rootDir: root });
+          store = openFileThreadStore({ rootDir: root });
           reached.reopen += 1;
 
           const bindingTarget = async (target: 0 | 1 | 2) => {
@@ -317,7 +319,7 @@ describe('WO-06 真实 store 性质判据（分支交错 / 游标 / 快照重放
 
           for (const step of [...FIXED_STEPS, ...steps]) {
             if (step.type === 'reopen') {
-              store = new ThreadEventStore({ rootDir: root });
+              store = openFileThreadStore({ rootDir: root });
               reached.reopen += 1;
               await verifyAll();
               await verifyStoreReads();
@@ -509,7 +511,7 @@ describe('WO-06 真实 store 性质判据（分支交错 / 游标 / 快照重放
           if (!rootPending) throw new Error('missing root binding for snapshot tail');
           const rootPrefixBeforeTail = await store.readCommittedPrefix(THREAD_A);
           let failPosition: number | null = rootPrefixBeforeTail.length + 1;
-          const barrierStore = new ThreadEventStore({
+          const barrierStore = openFileThreadStore({
             rootDir: root,
             commitBarrier: (phase, context) => {
               if (phase === 'after-publish' && context.fact.position === failPosition) {
@@ -536,7 +538,7 @@ describe('WO-06 真实 store 性质判据（分支交错 / 游标 / 快照重放
           ).rejects.toThrow('simulated crash after publish before projection');
           failPosition = null;
 
-          store = new ThreadEventStore({ rootDir: root });
+          store = openFileThreadStore({ rootDir: root });
           const recovery = await store.recoverProjection(THREAD_A);
           expect(recovery.source).toBe('snapshot-tail');
           expect(recovery.snapshotStatus).toBe('hit');
@@ -546,8 +548,7 @@ describe('WO-06 真实 store 性质判据（分支交错 / 游标 / 快照重放
           reached.snapshotTail += 1;
 
           // 损坏一个分支快照，确认回退重建且不影响其他 Thread。
-          const branchLayout = store.layoutFor(THREAD_B);
-          await writeFile(branchLayout.snapshotFile, '{"broken":true}', 'utf8');
+          await createFileStoreTestSupport(root).writeSnapshotText(THREAD_B, '{"broken":true}');
           const rebuilt = await store.recoverProjection(THREAD_B);
           expect(rebuilt.source).toBe('rebuild');
           expect(rebuilt.snapshotStatus).toBe('invalid');

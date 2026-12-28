@@ -13,13 +13,14 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { createInterface } from 'node:readline';
-import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
   ThreadEventStore,
+  openFileThreadStore,
   ThreadRuntime,
   projectToolOutcomes,
   rebuildFrameworkControlProjection,
@@ -35,6 +36,7 @@ import {
   oracleProjection,
   threadCreated,
 } from './helpers.js';
+import { createFileStoreTestSupport } from './file-store-test-support.js';
 import {
   FileEffectAdapter,
   effectCountForCall,
@@ -238,7 +240,7 @@ function parentMeta(tag: string): RuntimeFactMeta {
 }
 
 async function seedThread(rootDir: string, generation: number): Promise<ThreadEventStore> {
-  const store = new ThreadEventStore({ rootDir });
+  const store = openFileThreadStore({ rootDir });
   const created = await store.commit(
     threadCreated({
       expectedPosition: 1,
@@ -313,15 +315,8 @@ async function recoverParent(
   });
 }
 
-async function listEventFiles(store: ThreadEventStore): Promise<string[]> {
-  try {
-    return (await readdir(store.layoutFor(THREAD_A).eventsDir)).sort(
-      (left, right) => Number.parseInt(left, 10) - Number.parseInt(right, 10),
-    );
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
-    throw error;
-  }
+async function listEventFiles(rootDir: string): Promise<string[]> {
+  return await createFileStoreTestSupport(rootDir).listEventFileNames(THREAD_A);
 }
 
 describe('thread-owned runtime recovery and tool process barriers (WO-04)', () => {
@@ -351,7 +346,7 @@ describe('thread-owned runtime recovery and tool process barriers (WO-04)', () =
         scenario.expectedInvocations,
       );
 
-      const store = new ThreadEventStore({ rootDir: root });
+      const store = openFileThreadStore({ rootDir: root });
       const beforeRecovery = await store.readCommittedPrefix(THREAD_A);
       expect(beforeRecovery).toHaveLength(3);
       expect(beforeRecovery[2]).toMatchObject({
@@ -460,7 +455,7 @@ describe('thread-owned runtime recovery and tool process barriers (WO-04)', () =
       expect(projection).toEqual(oracleProjection(prefix));
       expect(projection).toEqual(rebuildFrameworkControlProjection(prefix));
       expect(await store.readToolOutcomes(THREAD_A)).toEqual(projectToolOutcomes(prefix));
-      expect(await listEventFiles(store)).toEqual(prefix.map((_, index) => `${index + 1}.json`));
+      expect(await listEventFiles(root)).toEqual(prefix.map((_, index) => `${index + 1}.json`));
     }
   }, 30_000);
 
@@ -485,7 +480,7 @@ describe('thread-owned runtime recovery and tool process barriers (WO-04)', () =
     expect(await executeInvocationCountForCall(effectDir, 'c1')).toBe(1);
     expect(effectDigest('c1', 'controlled-tool')).toMatch(/^sha256:/);
 
-    const store = new ThreadEventStore({ rootDir: root });
+    const store = openFileThreadStore({ rootDir: root });
     const before = await store.readCommittedPrefix(THREAD_A);
     expect(before).toHaveLength(3);
     expect(before.some((fact) => fact.kind === 'tool.result.stored')).toBe(false);
@@ -573,7 +568,7 @@ describe('thread-owned runtime recovery and tool process barriers (WO-04)', () =
     expect(await totalEffectCount(effectDir)).toBe(1);
     expect(await executeInvocationCountForCall(effectDir, 'c1')).toBe(1);
 
-    const store = new ThreadEventStore({ rootDir: root });
+    const store = openFileThreadStore({ rootDir: root });
     const prefix = await store.readCommittedPrefix(THREAD_A);
     expect(prefix).toHaveLength(4);
     expect(prefix.map((fact) => fact.kind)).toEqual([
@@ -624,7 +619,7 @@ describe('thread-owned runtime recovery and tool process barriers (WO-04)', () =
 
     expect(await totalEffectCount(effectDir)).toBe(1);
     expect(await executeInvocationCountForCall(effectDir, 'c1')).toBe(1);
-    const store = new ThreadEventStore({ rootDir: root });
+    const store = openFileThreadStore({ rootDir: root });
     const prefix = await store.readCommittedPrefix(THREAD_A);
     expect(prefix).toHaveLength(5);
     expect(prefix[4]).toMatchObject({ kind: 'tool.result.delivered' });
@@ -674,7 +669,7 @@ describe('thread-owned runtime recovery and tool process barriers (WO-04)', () =
     await crashBefore.kill();
     await crashBefore.waitExit();
 
-    let store = new ThreadEventStore({ rootDir: root });
+    let store = openFileThreadStore({ rootDir: root });
     expect(await store.readCommittedPrefix(THREAD_A)).toHaveLength(2);
     expect(await store.readProjection(THREAD_A)).toMatchObject({
       runtimeGeneration: 1,
@@ -687,7 +682,7 @@ describe('thread-owned runtime recovery and tool process barriers (WO-04)', () =
       expect(firstRetry.fact.position).toBe(3);
       expect(firstRetry.generation).toBe(2);
     }
-    expect(await listEventFiles(store)).toEqual(['1.json', '2.json', '3.json']);
+    expect(await listEventFiles(root)).toEqual(['1.json', '2.json', '3.json']);
 
     // 已提交未更新投影终止：恢复事实已持久生效；重试同一幂等键仍为同一事实。
     const meta = workerMeta('recover-after-publish');
@@ -704,7 +699,7 @@ describe('thread-owned runtime recovery and tool process barriers (WO-04)', () =
     await crashAfter.kill();
     await crashAfter.waitExit();
 
-    store = new ThreadEventStore({ rootDir: root });
+    store = openFileThreadStore({ rootDir: root });
     const prefix = await store.readCommittedPrefix(THREAD_A);
     expect(prefix).toHaveLength(4);
     expect(prefix[3]).toMatchObject({
@@ -769,7 +764,7 @@ describe('thread-owned runtime recovery and tool process barriers (WO-04)', () =
       expect(result).toMatchObject({ status: 'rejected', reason: 'stale_generation' });
     }
 
-    const reopened = new ThreadEventStore({ rootDir: root });
+    const reopened = openFileThreadStore({ rootDir: root });
     const prefix = await reopened.readCommittedPrefix(THREAD_A);
     expect(prefix).toHaveLength(3);
     expect(prefix[2]).toMatchObject({
@@ -784,7 +779,7 @@ describe('thread-owned runtime recovery and tool process barriers (WO-04)', () =
       pendingInputIds: ['in-1'],
       authority: { threadId: THREAD_A, sessionId: 's0', generation: 2 },
     });
-    expect(await listEventFiles(reopened)).toEqual(['1.json', '2.json', '3.json']);
+    expect(await listEventFiles(root)).toEqual(['1.json', '2.json', '3.json']);
 
     const winnerFact = winners[0].status === 'recovered' ? winners[0].fact : null;
     const winnerMeta = metas[results.findIndex((result) => result.status === 'recovered')];

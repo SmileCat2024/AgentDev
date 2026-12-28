@@ -21,6 +21,7 @@ import {
   CoreLifecycle,
   Decision,
   ThreadEventStore,
+  openFileThreadStore,
   type AgentFeature,
   type Context,
   type ContextBoundaryV2,
@@ -38,6 +39,7 @@ import {
 } from '../../src/index.js';
 import { createTool } from '../../src/core/tool.js';
 import { threadCreated } from './helpers.js';
+import { createFileStoreTestSupport } from './file-store-test-support.js';
 
 export class TempRoots {
   private readonly roots: string[] = [];
@@ -632,18 +634,13 @@ export async function readModelRequestLog(witnessDir: string): Promise<ModelRequ
 }
 
 export async function listEventFiles(
-  store: ThreadEventStore,
+  rootDir: string,
   threadId: string,
 ): Promise<string[]> {
-  try {
-    const names = await readdir(store.layoutFor(threadId).eventsDir);
-    return names
-      .filter((name) => /^[0-9]+\.json$/.test(name))
-      .sort((left, right) => Number(left.slice(0, -5)) - Number(right.slice(0, -5)));
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
-    throw error;
-  }
+  const names = await createFileStoreTestSupport(rootDir).listEventFileNames(threadId);
+  return names
+    .filter((name) => /^[0-9]+\.json$/.test(name))
+    .sort((left, right) => Number(left.slice(0, -5)) - Number(right.slice(0, -5)));
 }
 
 export function tsxLoaderArgs(workerScript: string): string[] {

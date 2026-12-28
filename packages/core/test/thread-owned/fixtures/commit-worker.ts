@@ -10,6 +10,7 @@ import { createInterface } from 'readline';
 
 import {
   ThreadEventStore,
+  openFileThreadStore,
   type ThreadEventCommitPhase,
   type ThreadEventCommitRequest,
   type ThreadEventCommitResult,
@@ -71,7 +72,7 @@ function waitForGo(): Promise<void> {
   });
 }
 
-const store = new ThreadEventStore({
+const store = openFileThreadStore({
   rootDir: input.rootDir,
   async commitBarrier(phase, context) {
     if (usedPhases.has(phase)) return;

@@ -6,7 +6,7 @@
  */
 
 import { afterAll, describe, expect, it } from 'vitest';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -14,6 +14,7 @@ import {
   ThreadBindings,
   ThreadCursorReconciler,
   ThreadEventStore,
+  openFileThreadStore,
   ThreadFeatureComposition,
   ThreadOwnedValidationError,
   ThreadRuntime,
@@ -50,13 +51,14 @@ import {
   threadArchived,
   threadCreated,
 } from './helpers.js';
+import { createFileStoreTestSupport } from './file-store-test-support.js';
 
 const roots: string[] = [];
 
 async function makeStore(): Promise<{ root: string; store: ThreadEventStore }> {
   const root = await mkdtemp(join(tmpdir(), 'agentdev-wo06-'));
   roots.push(root);
-  return { root, store: new ThreadEventStore({ rootDir: root }) };
+  return { root, store: openFileThreadStore({ rootDir: root }) };
 }
 
 afterAll(async () => {
@@ -1517,7 +1519,7 @@ describe('WO-06 快照重放与重启', () => {
     const root = await mkdtemp(join(tmpdir(), 'agentdev-wo06-snap-'));
     roots.push(root);
     let failAfterPublishAt: number | null = null;
-    const barrierStore = new ThreadEventStore({
+    const barrierStore = openFileThreadStore({
       rootDir: root,
       commitBarrier: (phase, context) => {
         if (phase === 'after-publish' && context.fact.position === failAfterPublishAt) {
@@ -1562,7 +1564,7 @@ describe('WO-06 快照重放与重启', () => {
     expect(prefix4[3].kind).toBe('binding.result.received');
 
     // 重启到全新实例：应命中滞后快照 + 尾部重放，并与零起点重建一致。
-    const reopened = new ThreadEventStore({ rootDir: root });
+    const reopened = openFileThreadStore({ rootDir: root });
     const recovery = await reopened.recoverProjection(THREAD_A);
     expect(recovery).toMatchObject({
       source: 'snapshot-tail',
@@ -1604,8 +1606,7 @@ describe('WO-06 快照重放与重启', () => {
     expect((await reopened.readProjection(THREAD_B)).headSessionId).toBe('branch-session-0');
 
     // 损坏快照：回退零起点重建并修复缓存。
-    const layout = reopened.layoutFor(THREAD_A);
-    await writeFile(layout.snapshotFile, '{not-json', 'utf8');
+    await createFileStoreTestSupport(root).writeSnapshotText(THREAD_A, '{not-json');
     const afterCorrupt = await reopened.recoverProjection(THREAD_A);
     expect(afterCorrupt).toMatchObject({ source: 'rebuild', snapshotStatus: 'invalid' });
     const latestPrefix = await reopened.readCommittedPrefix(THREAD_A);

@@ -2,9 +2,9 @@
 
 - 适用仓库：`D:\code\AgentDev-0.3.0`
 - 上位契约：AgentDevClaw-0.3.0 `docs/adr/0079-thread-owned-persistence-agentdev-030.md`
-- 工单状态：WO-01 至 WO-11 已完成 AgentDev Core 既定范围；Feature 状态、装配历史、工具三态、Binding 和消息块逻辑闭环已有实现与验证证据。真实供应商适配、物理后端 seam 和 Claw 接入仍未完成。
-- 规则：每个工单完成后先做阶段验收，再开放依赖它的下一工单；WO-10/WO-11 已完成消息块 Core 逻辑契约与长链路，WO-12 后置为按需的物理后端 seam，WO-13 负责 Claw 隔离 API 探针；在真实供应商适配和 Claw 隔离探针完成前，不进入 Claw Thread-Owned 实际运行链路。
-- 后续路线：[消息块缺口调查](../investigations/2026-12-28-agentdev-030-message-block-gap.md) → 消息块契约与验证计划；[逻辑存储与物理后端收敛计划](../plans/2026-12-28-agentdev-030-storage-seam-and-backend-plan.md) 后置为独立工程议题
+- 工单状态：WO-01 至 WO-12 已完成 AgentDev Core 既定范围；Feature 状态、装配历史、工具三态、Binding、消息块逻辑闭环及逻辑存储 seam 与当前文件 Adapter 基准已有实现与验证证据。真实供应商适配、物理后端替换决定和 Claw 接入仍未完成。
+- 规则：每个工单完成后先做阶段验收，再开放依赖它的下一工单；WO-10/WO-11 已完成消息块 Core 逻辑契约与长链路，WO-12 已完成逻辑存储 seam 与物理基准（未决定后端替换或 Feature 状态正文外置），WO-13 负责 Claw 隔离 API 探针；在真实供应商适配和 Claw 隔离探针完成前，不进入 Claw Thread-Owned 实际运行链路。
+- 后续路线：[消息块缺口调查](../investigations/2026-12-28-agentdev-030-message-block-gap.md) → 消息块契约与验证计划；[逻辑存储与物理后端收敛计划](../plans/2026-12-28-agentdev-030-storage-seam-and-backend-plan.md) 已完成 WO-12 阶段（[WO-12 验收报告](../reference/agentdev-030-wo12-acceptance-report.md)），后端替换与 Feature 状态正文外置仍按实际证据决定
 
 ## 共用验收入口
 
@@ -22,7 +22,7 @@
 | WO-09 | 存储根格式契约测试 | 根代际初始化、未知代际拒绝和无标记数据根拒绝 |
 | WO-10 | 消息块参考模型与契约测试 | block 身份、来源关系和 Session surface 可重建；不做编辑体验 |
 | WO-11 | 消息块长链路与接续测试 | 接续、精简、恢复、分支和编译失败保持 surface 可回指 |
-| WO-12 | 逻辑存储 seam 与物理基准 | 只有实际数据规模证明必要时才改变物理后端 |
+| WO-12 | 逻辑存储 seam 与物理基准 | 已完成；证据见 [WO-12 验收报告](../reference/agentdev-030-wo12-acceptance-report.md)（基准未证明必须改变物理后端） |
 
 ## WO-10：消息块逻辑契约与 Session surface
 
@@ -81,7 +81,7 @@
 
 ## WO-12：逻辑存储 seam 与物理后端基准
 
-**状态**：待基准决定是否实施。
+**状态**：已完成并验收；逻辑存储 seam 与当前文件 Adapter 已解耦，物理基准与未覆盖边界见[WO-12 验收报告](../reference/agentdev-030-wo12-acceptance-report.md)。物理后端替换与 Feature 状态正文外置仍未决定。
 
 **目标**：将逻辑 Thread Store 与当前文件 Adapter 解耦，并基于真实数据规模决定是否需要后端替换或 Feature 状态正文外置。
 

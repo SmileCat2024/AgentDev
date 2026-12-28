@@ -6,12 +6,13 @@
  */
 
 import { afterEach, describe, expect, it } from 'vitest';
-import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import {
   ThreadEventStore,
+  openFileThreadStore,
   branchThread,
   rebuildSessionSurface,
   rebuildSurface,
@@ -36,6 +37,7 @@ import {
   successionRequested,
   threadCreated,
 } from './helpers.js';
+import { createFileStoreTestSupport } from './file-store-test-support.js';
 import {
   assertDecisionReconstructible,
   assertOriginAcyclic,
@@ -84,7 +86,7 @@ function expectCommitted(result: ThreadEventCommitResult): EventEnvelope {
 async function freshStore(): Promise<{ readonly root: string; readonly store: ThreadEventStore }> {
   const root = await mkdtemp(join(tmpdir(), 'agentdev-message-blocks-long-chain-'));
   roots.push(root);
-  return { root, store: new ThreadEventStore({ rootDir: root }) };
+  return { root, store: openFileThreadStore({ rootDir: root }) };
 }
 
 async function commitOk(
@@ -524,7 +526,7 @@ describe('message block long chains (WO-11)', () => {
     const blockIdsBefore = new Set(blocksBefore.blocks.map((block) => block.blockId));
 
     // 关闭旧实例，用同一磁盘根创建全新 store 实例模拟 Runtime 重启。
-    store = new ThreadEventStore({ rootDir: root });
+    store = openFileThreadStore({ rootDir: root });
     const prefixAfter = await store.readCommittedPrefix(THREAD_A);
     const blocksAfter = await store.readContextBlocks(THREAD_A);
     const surfaceAfter = await store.readSessionSurface(THREAD_A);
@@ -750,7 +752,7 @@ describe('message block long chains (WO-11)', () => {
   });
 
   it('编译失败：假 provider 编译函数抛错前后账本逐字节相同且读取面一致', async () => {
-    const { store } = await freshStore();
+    const { root, store } = await freshStore();
     await seedDecisionReadyThread(store, THREAD_A, 's1');
     await commitOk(
       store,
@@ -816,16 +818,13 @@ describe('message block long chains (WO-11)', () => {
     );
 
     const eventBytes = async (): Promise<readonly { readonly name: string; readonly hex: string }[]> => {
-      const eventsDir = store.layoutFor(THREAD_A).eventsDir;
-      const names = (await readdir(eventsDir)).sort(
-        (left, right) => Number.parseInt(left, 10) - Number.parseInt(right, 10),
-      );
-      const entries: { name: string; hex: string }[] = [];
-      for (const name of names) {
-        const bytes = await readFile(join(eventsDir, name));
-        entries.push({ name, hex: bytes.toString('hex') });
-      }
-      return entries;
+      const raw = await createFileStoreTestSupport(root).readEventFilesRaw(THREAD_A);
+      return Object.entries(raw)
+        .sort(([left], [right]) => Number.parseInt(left, 10) - Number.parseInt(right, 10))
+        .map(([name, base64]) => ({
+          name,
+          hex: Buffer.from(base64, 'base64').toString('hex'),
+        }));
     };
 
     const bytesBefore = await eventBytes();

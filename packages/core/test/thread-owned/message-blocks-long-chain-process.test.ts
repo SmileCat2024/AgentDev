@@ -8,13 +8,14 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { createInterface } from 'node:readline';
-import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
   ThreadEventStore,
+  openFileThreadStore,
   rebuildSessionSurface,
   rebuildSurface,
 } from '../../src/core/thread-owned/index.js';
@@ -29,6 +30,7 @@ import {
   blockCommitted,
   threadCreated,
 } from './helpers.js';
+import { createFileStoreTestSupport } from './file-store-test-support.js';
 import {
   assertDecisionReconstructible,
   assertOriginAcyclic,
@@ -196,7 +198,7 @@ function expectCommitted(result: ThreadEventCommitResult): EventEnvelope {
 }
 
 async function seedRoot(rootDir: string): Promise<readonly EventEnvelope[]> {
-  const store = new ThreadEventStore({ rootDir });
+  const store = openFileThreadStore({ rootDir });
   const facts: EventEnvelope[] = [];
   facts.push(
     expectCommitted(
@@ -252,15 +254,7 @@ function blockCommitRequest(input: {
 }
 
 async function listEventFiles(rootDir: string): Promise<string[]> {
-  const store = new ThreadEventStore({ rootDir });
-  try {
-    return (await readdir(store.layoutFor(THREAD_A).eventsDir)).sort(
-      (left, right) => Number.parseInt(left, 10) - Number.parseInt(right, 10),
-    );
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
-    throw error;
-  }
+  return await createFileStoreTestSupport(rootDir).listEventFileNames(THREAD_A);
 }
 
 describe('message block long chain process fault (WO-11)', () => {
@@ -272,7 +266,7 @@ describe('message block long chain process fault (WO-11)', () => {
     await worker.kill();
     await worker.waitExit();
 
-    const reopened = new ThreadEventStore({ rootDir: root });
+    const reopened = openFileThreadStore({ rootDir: root });
     const prefix = await reopened.readCommittedPrefix(THREAD_A);
     expect(prefix).toEqual(seedFacts);
     expect(await listEventFiles(root)).toEqual(['1.json', '2.json']);
@@ -314,7 +308,7 @@ describe('message block long chain process fault (WO-11)', () => {
     await worker.kill();
     await worker.waitExit();
 
-    const reopened = new ThreadEventStore({ rootDir: root });
+    const reopened = openFileThreadStore({ rootDir: root });
     const prefix = await reopened.readCommittedPrefix(THREAD_A);
     expect(prefix).toHaveLength(3);
     expect(prefix.slice(0, 2)).toEqual(seedFacts);

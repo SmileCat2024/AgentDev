@@ -3,7 +3,8 @@
 - 日期：2026-12-27
 - 基线：`ff79cab`（WO-07 完成提交）
 - 状态：WO-08 已执行并在返修后复验；V6 九组长链路、逐包 build/严格 typecheck/契约测试与受控并发通过；TLC 已由派发方本轮全量复跑（退出码 0，六模型八对照通过）；额外全仓回归由派发方负责
-- 范围：`packages/core/src/core/thread-owned/` 公共宿主必要修正、`packages/core/test/thread-owned/` 长链路与故障资产、`scripts/verify-wo08-long-chain.mjs` 可重复入口、文档收口；不包含 ContextBlock 身份、来源关系或 Session context surface
+- 范围：`packages/core/src/core/thread-owned/` 公共宿主必要修正、`packages/core/test/thread-owned/` 长链路与故障资产、`scripts/verify-wo08-long-chain.mjs` 可重复入口、文档收口；不包含 ContextBlock 身份、来源关系或 Session context surface。
+- 历史边界：本文保留 WO-08 当时的宿主内存上下文语义。V8/WO-15 改为账本驱动请求后，Hook 不能删除已提交工具结果，重启恢复会重放真实结果块；对应测试预期已按 [WO-15 验收报告](agentdev-030-wo15-acceptance-report.md)更新，其余控制面结论仍有效。
 - 依据：本仓库 [ADR-0002](../adr/0002-thread-owned-persistence-agentdev-030.md)；AgentDevClaw-0.3.0 `docs/adr/0079-thread-owned-persistence-agentdev-030.md`；[验证与派发计划](../plans/2026-12-27-agentdev-030-verification-and-dispatch-plan.md) V6；[不变量目录](agentdev-030-invariant-catalog.md)；[行为变化登记册](agentdev-030-behavior-change-register.md)；[WO-08 工单](../dispatch/agentdev-030-work-order-bundle.md)
 - 提交：`f2a45e6`（首轮实现、测试与验证入口）、`8987370`（首轮文档收口）、`3a9e06d`（工具交付证据时序返修）、`bd93c6c`（全仓隔离入口与跨平台夹具修复）；返修已完成验收，未推送远程
 

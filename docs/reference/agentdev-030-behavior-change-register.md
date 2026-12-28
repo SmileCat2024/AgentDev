@@ -1,7 +1,7 @@
 # AgentDev 0.3.0 行为变化登记册
 
 - 适用范围：AgentDev Core、官方运行包和 Core 公共契约直接影响的宿主适配
-- 状态：WO-01 至 WO-09 已实现并完成既定范围验收；WO-10/11 的旧消息块与全局过滤验收已被 V8 替代。WO-14 已实现不可变正文、Session 内只追加及代间编排，BC-009 为 `implemented`；宿主实发与恢复证据待 WO-15。物理后端 seam 保持不变。
+- 状态：WO-01 至 WO-09 已实现并完成既定范围验收；WO-10/11 的旧消息块与全局过滤验收已被 V8 替代。WO-14/15 已实现不可变正文、Session 内只追加、代间编排及真实宿主请求闭环，BC-009 标为 `verified`；Claw 产品接入未开始。物理后端 seam 保持不变。
 - 上位依据：AgentDevClaw-0.3.0 ADR-0079；本仓库 ADR-0002
 
 ## 使用规则
@@ -127,9 +127,9 @@
 - **新行为**：Thread 保存不可变块正文与来源；每个 Session 保存一次初始有序引用和同代追加，旧代不被后续改写；接续策略在换代时选择、重排、省略或新建块，新块和编排与 head 原子生效；摘要、折叠和替代用 `derivedFrom` 追溯来源，不把来源关系当成位置；决策可回指请求时实际使用的有序正文。
 - **原因**：没有消息块事实，系统只能观察一次模型请求，不能从 Thread 账本还原模型实际看到了什么；把精简实现为 Thread 全局隐藏会强迫下一代继承旧选择，并让同一 Session 发生非追加改写。
 - **依据**：AgentDevClaw ADR-0079 D3、D11；AgentDev-0.3.0 消息块缺口调查；INV-016 至 INV-019；[Session 编排契约](agentdev-030-session-arrangement.md)。
-- **状态**：implemented（Core 持久化与编排）；宿主实发请求、恢复和 Hook 偏离证据待 WO-15，尚不标 `verified`
-- **验证证据**：V8 TLA 模型基线与八条故障对照；WO-14 固定契约、生成式参考模型、真实存储多代/历史、子进程发布前后终止和竞争测试；`message-blocks-oracle.ts` 独立比较每代及每个请求切点的有序正文和来源。V7 的旧验收对应全局可见性，已被本契约替代。
-- **后续入口**：[WO-14 验收报告](agentdev-030-wo14-acceptance-report.md)与 [WO-15 工单](../dispatch/agentdev-030-session-arrangement.md)。物理存储后端、旧根自动迁移、块编辑体验、便捷共享 API 和产品 UI 仍不在本阶段。
+- **状态**：verified
+- **验证证据**：V8 TLA 模型基线与九条故障对照；WO-14 Core 持久化与编排、WO-15 ThreadHost 实际请求、决策请求原点、恢复与 Hook 边界测试；`message-blocks-oracle.ts` 独立比较每代及每个请求切点的有序正文和来源。WO-15 修复了输入块先落盘、后继显式省略后新代消费丢失输入的边界，新增 `block.appended` 与双向恢复回归；V7 的旧验收对应全局可见性，已被本契约替代。
+- **后续入口**：[WO-14 验收报告](agentdev-030-wo14-acceptance-report.md)与 [WO-15 验收报告](agentdev-030-wo15-acceptance-report.md)。物理存储后端、旧根自动迁移、块编辑体验、便捷共享 API 和产品 UI 仍不在本阶段。
 
 ## 维护记录
 
@@ -147,4 +147,5 @@
 | 2026-12-27 | WO-08 执行 V6 九组长链路、逐包 19/19 复验与受控并发；修复交接输入补齐与工具交付前上下文写入顺序两处缺陷并补回归；BC-001 至 BC-008 逐一补齐实现/性质/长链路证据与提交引用并标 verified；记录限制、未执行项与 Claw 尝试接入步骤/判据 | [WO-08 验收报告](agentdev-030-wo08-acceptance-report.md)、`f2a45e6` |
 | 2026-12-27 | WO-08 返修：工具 `delivered` 仅在含目标结果的下一次实际模型请求取得响应后确认；补真实进程 `before-next-model-request`/下一请求失败/正向与 Hook 删除、跳过、无下一次请求、旧代拒绝不重做回归；更新契约与报告；修复本分支 lint 错误；派发方全量复跑 TLC 退出 0、六模型八对照通过 | [WO-08 验收报告](agentdev-030-wo08-acceptance-report.md) |
 | 2026-12-28 | WO-10 消息块逻辑契约与 Session surface（`c8b4196`）及 WO-11 五条长链路与真实子进程故障证据；V7 语义后被 V8 取代 | `c8b4196`、旧 V7 报告 |
-| 2026-12-28 | V8 改为 Session 内只追加、代间自由编排；WO-14 实现不可变正文、独立编排、原子接续、删除全局退役及根代际 2；BC-009 更新为 `implemented`，宿主实发证据待 WO-15 | `a48944a`、[WO-14 验收报告](agentdev-030-wo14-acceptance-report.md) |
+| 2026-12-28 | V8 改为 Session 内只追加、代间自由编排；WO-14 实现不可变正文、独立编排、原子接续、删除全局退役及根代际 2；BC-009 更新为 `implemented` | `a48944a`、[WO-14 验收报告](agentdev-030-wo14-acceptance-report.md) |
+| 2026-12-28 | WO-15 完成宿主真实请求、输入正文与工具结果持久、请求原点回指、Hook 前缀保护和恢复；修复新 Session 显式省略已提交输入块时的丢失窗口，新增 `block.appended` 与反向恢复；BC-009 标 `verified` | `a334a32`、[WO-15 验收报告](agentdev-030-wo15-acceptance-report.md) |

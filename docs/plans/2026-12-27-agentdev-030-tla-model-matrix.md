@@ -2,7 +2,7 @@
 
 2026-12-27 · [ADR-0002](../adr/0002-thread-owned-persistence-agentdev-030.md) · [性质目录](../reference/agentdev-030-invariant-catalog.md) · [实现验收计划](2026-12-27-agentdev-030-verification-and-dispatch-plan.md)
 
-**消息块模型按 Session 内只追加、代间编排的 V8 重写；基线 3,379 个不同状态，性质对照已单独复跑。** 旧全局过滤模型及其测试只作历史证据，不再证明 INV-017～019。其余生命周期切片沿用原结论；真实宿主和供应商适配不在模型范围。
+**消息块模型按 Session 内只追加、代间编排的 V8 重写，并加入同一代追加引用既有遗漏块的动作；基线 4,165 个不同状态，九条性质对照均检出。** 旧全局过滤模型及其测试只作历史证据，不再证明 INV-017～019。其余生命周期切片沿用原结论；真实宿主和供应商适配不在模型范围。
 
 ## 1. 复现与判定
 
@@ -16,7 +16,7 @@
 | EventProjection | `d0461a8bdba6` | 2254 | 654 | 7 | 0 | 0 |
 | FeatureReferences | `4e1ba0b56d9b` | 266 | 114 | 7 | 0 | 0 |
 | ThreadOwnedPersistence | `ee84c61e1dfd` | 7517 | 1830 | 16 | 0 | 0 |
-| MessageBlocks（V8 编排） | `2c0b20d797bd` | 7727 | 3379 | 9 | 0 | 0 |
+| MessageBlocks（V8 编排与引用追加） | `4682bba61e4e` | 9554 | 4165 | 9 | 0 | 0 |
 
 各行独立检查，不同模型的状态不可相加作为业务覆盖率。原模型要求自然退出、明确无错误且队列为空。解析失败、环境缺失、人工中止、队列未空和非预期反例均阻断验收。模型只检查安全性质；允许终态、等待或重建自环，不承诺最终能交付、恢复或完成核对。
 
@@ -30,7 +30,7 @@
 | [EventProjection](../../specs/tla/EventProjection.tla)：最多 5 条事件，首条创建、两种后继、输入、消费、归档；提交与推进游标分开 | `AppendOnly` 检查旧前缀不变；`PrefixEquivalent` 按游标核对增量、丢弃与正序回放。独立判据从最后一次 head 变更位置、输入与消费计数差及归档事实直接求值，不调用增量函数 | 只生成合法前缀，归档后不追加；重复命令、损坏快照、输入身份、文件事务和通知丢失另测。五条不是产品限制 |
 | [FeatureReferences](../../specs/tla/FeatureReferences.tla)：1 个有状态 Feature、2 个版本、2 个装配 revision、最多 2 次决策 | `ViewSource` 检查来源和父版本，未证明恢复时不暴露连续视图；`HistoricalDecision` 检查旧记录不变，新决策指向当时生效的 revision 与视图 | 固定来源 Session 和 Runtime；版本引用不代表迁移正确。无视图时不作决策是模型选域，不规定产品降级方式；未模拟四维装配内容及 Hook |
 | [ThreadOwnedPersistence](../../specs/tla/ThreadOwnedPersistence.tla)：根与一条分支，每条至多 1 次成功接续、1 个输入、1 次恢复 | `Ownership` 按线程区分版本、收件和执行权；`Isolation` 比较非目标线程全记录；`Lifecycle` 交错提交、失败、崩溃、重启与消费，限制换代、换 head 的时点和输入消失 | 选择从已提交 head 恢复、丢弃未提交候选的路径。分支起点抽象为新身份，不验证内容继承。联合模型不包含完整工具、投影、装配或 Binding 状态机 |
-| [MessageBlocks](../../specs/tla/MessageBlocks.tla)：1 个 Thread、3 代、3 个固定正文符号；每代可追加、提交新块和编排，至多 1 次请求 | `ReplayExact` 比较可丢弃 live 与纯日志回放；`Arrangement` 检查旧前缀、同代只追加、换代整份替换；`DecisionReconstructible` 按请求前固定的位置回放完整顺序，与请求入口实收的测试观察比较；`RequestCut` 检查在途输入不扩大已发前缀。`StableIdentity` 和 `OriginAcyclic` 检查内容身份及来源 | 策略由外部任意选择抽象成合法候选；不校验供应商字段、工具配对、物理事务与并发锁；故障终止与新根迁移由实现和进程测试覆盖 |
+| [MessageBlocks](../../specs/tla/MessageBlocks.tla)：1 个 Thread、3 代、3 个固定正文符号；每代可追加新块或引用被省略的旧块、提交新块和编排，至多 1 次请求 | `ReplayExact` 比较可丢弃 live 与纯日志回放；`NoDuplicateSessionBlocks` 限制同代引用不重复；`Arrangement` 检查旧前缀、同代只追加、换代整份替换；`DecisionReconstructible` 按请求前固定的位置回放完整顺序，与请求入口实收的测试观察比较；`RequestCut` 检查在途输入不扩大已发前缀。`StableIdentity` 和 `OriginAcyclic` 检查内容身份及来源 | 无块正文内容语义；策略仍抽象成固定有限候选；工具结构、输入消费边界、物理事务和真实宿主错误由实现/进程测试覆盖 |
 
 ## 3. 故障对照
 
@@ -45,14 +45,15 @@
 | `220bbc2e6cc5` | 逆序回放 | 创建 → 提交 s1 → 重建；游标 2 却回到 s0 | PrefixEquivalent / 12 |
 | `01d1974c8584` | 无证据仍恢复视图 | 未证明恢复 → 仍暴露版本 1 | ViewSource / 12 |
 | `556bbe5591de` | 固定写入旧 revision | 准备 → 发布版本 2 → 决策；记录版本 1 | HistoricalDecision / 13 |
-| `13c9b441d32a` | 新块复用已有身份 | 首次新块即可在已提交库重名 | StableIdentity / 12 |
-| `46559e397df4` | 新块来源不存在 | 折叠块的来源 X 不在库中 | OriginAcyclic / 12 |
-| `0438f47fcee9` | 重排回放 | 扇出应为 `[A,D,C]`，却读成 `[A,C,D]` | ReplayExact / 12 |
-| `12301cdf9c94` | 提交新 head，沿用旧编排 | `[A,D,C]` 换代后仍是 `[A,B,C]` | Arrangement / 13 |
-| `5a0094a2dc00` | 用最终日志回放旧决策 | 请求后追加或换代，已知请求被污染 | DecisionReconstructible / 12 |
-| `82e972ccdba0` | 把请求后的输入算进其前缀 | 请求在途接纳输入，回执位置被偏移 | RequestCut / 13 |
-| `496c77e33cf6` | 追加位置错误 | 追加序列首元素被换成 Z | ReplayExact / 12 |
-| `e8e82a7d5848` | 取消候选却暴露半成品 | 准备中变更 live，未提交内容提前可见 | ReplayExact / 12 |
+| `6537d6cae71d` | 新块复用已有身份 | 首次新块即可在已提交库重名 | StableIdentity / 12 |
+| `5a10685067bc` | 新块来源不存在 | 折叠块的来源 X 不在库中 | OriginAcyclic / 12 |
+| `40532f8aec9c` | 重排回放 | 应回放为 `[A,D,C]`，却读成 `[A,C,D]` | ReplayExact / 12 |
+| `8b9792e6cf8b` | 提交新 head，沿用旧编排 | 换代后 live 仍是旧编排 | Arrangement / 13 |
+| `aba72666cff3` | 用最终日志回放旧决策 | 请求后追加或换代，已知请求被污染 | DecisionReconstructible / 12 |
+| `947dd6ed5b4e` | 把请求后的输入算进其前缀 | 请求在途接纳输入，回执位置被偏移 | RequestCut / 13 |
+| `9495672007bc` | 追加块内容错误 | 追加旧块 B 却错误写入新块 E | ReplayExact / 12 |
+| `7d68a2b06035` | 同一 Session 重复引用 | 已有块被再次追加到当前编排 | NoDuplicateSessionBlocks / 12 |
+| `69c1d49883cb` | 取消候选却暴露半成品 | 准备中变更 live，未提交内容提前可见 | ReplayExact / 12 |
 
 ## 4. 失败分类与复验条件
 

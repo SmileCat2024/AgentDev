@@ -165,7 +165,7 @@
 
 ## WO-21：ThreadHost 宿主兼容补齐（PH 装配前置）
 
-**状态**：待执行。来源：Claw 侧 M6（`programming-helper` 完整接入）调查发现的三处宿主能力缺口；旧 Agent 有对应行为，属于框架补义务，不改变 Thread 语义。
+**状态**：已完成并验收；证据见 [WO-21 验收报告](../reference/agentdev-030-wo21-acceptance-report.md)。来源：Claw 侧 M6（`programming-helper` 完整接入）调查发现的三处宿主能力缺口；旧 Agent 有对应行为，属于框架补义务，不改变 Thread 语义。
 
 **目标**：让 `ThreadHost` 具备旧 `Agent` 已被产品 Feature 依赖的宿主能力：系统提示词模板解析（含占位符与 Feature 注册的数据源）、面向 Feature 的 facade 兼容方法、以及运行中打断当前轮。
 

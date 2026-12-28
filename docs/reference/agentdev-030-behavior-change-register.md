@@ -141,7 +141,7 @@
 - **依据**：[ThreadHost 观测面对标计划](../plans/2026-12-28-agentdev-030-thread-observation-alignment-plan.md)；[缺口调查](../investigations/2026-12-28-agentdev-030-thread-observation-gap.md)；ADR-0079 D12。
 - **状态**：verified
 - **验证证据**：WO-17（O1，`62d1672`）、WO-18（O2，`6cae0a8`）、WO-19（O3，`83931f1`）、WO-20（O4，`ad2b02c`）；WO-20 用同一确定性场景驱动旧 Agent 与 ThreadHost，场景 1–7 归一化后一致、8–9 新侧通过，已知差异（`llm.requesting` 额外投递、`steps` 口径、模型失败错误码、失败工具 error 文案、`model.providerStopReason` 超集）记录在 [WO-20 验收报告](agentdev-030-wo20-acceptance-report.md)。
-- **后续入口**：Claw 侧仍需把 observer 接入 UI/SSE/用量通道（Claw 接入计划 C3/C5）；TurnAuthority 撤销模型未引入，`TurnInterrupted` 仅由 AbortSignal 触发。
+- **后续入口**：Claw 侧仍需把 observer 接入 UI/SSE/用量通道（Claw 接入计划 C3/C5）；TurnAuthority 撤销模型未引入。WO-21 起 `TurnInterrupted` 也可由 `ThreadHost.interrupt(cause)` 触发并透传 `cause` 与 outcome `interruptedBy`（见 [WO-21 验收报告](agentdev-030-wo21-acceptance-report.md)）。
 
 ## 维护记录
 
@@ -162,3 +162,4 @@
 | 2026-12-28 | V8 改为 Session 内只追加、代间自由编排；WO-14 实现不可变正文、独立编排、原子接续、删除全局退役及根代际 2；BC-009 更新为 `implemented` | `a48944a`、[WO-14 验收报告](agentdev-030-wo14-acceptance-report.md) |
 | 2026-12-28 | WO-15 完成宿主真实请求、输入正文与工具结果持久、请求原点回指、Hook 前缀保护和恢复；修复新 Session 显式省略已提交输入块时的丢失窗口，新增 `block.appended` 与反向恢复；BC-009 标 `verified` | `a334a32`、[WO-15 验收报告](agentdev-030-wo15-acceptance-report.md) |
 | 2026-12-28 | WO-17–WO-20 观测面对齐：observer 接口与通知通道、会话事件/outcome/usage、PreCallStart/TurnInterrupted Hook 补齐与逐字段对照、旧 Agent 与 ThreadHost 对等性 harness；新增 BC-010 并标 `verified` | `62d1672`、`6cae0a8`、`83931f1`、`ad2b02c`、[WO-20 验收报告](agentdev-030-wo20-acceptance-report.md) |
+| 2026-12-28 | WO-21 宿主兼容补齐：ThreadHost 系统提示词模板渲染与 `systemContext`、facade `llm`/`getContext`/`_callIndex`/`interrupt`、`ThreadHost.interrupt(cause)` 与 outcome `interruptedBy`；供 Claw PH (M6.1) 装配 | [WO-21 验收报告](agentdev-030-wo21-acceptance-report.md) |

@@ -26,6 +26,10 @@ import type {
 import { Context, withMessageSource, type ToolExecResult } from '../context.js';
 import { ToolRegistry } from '../tool.js';
 import { DataSourceRegistry } from '../../template/data-source.js';
+import { TemplateComposer } from '../../template/composer.js';
+import { TemplateLoader } from '../../template/loader.js';
+import { PlaceholderResolver } from '../../template/resolver.js';
+import type { PlaceholderContext, TemplateSource } from '../../template/types.js';
 import {
   HooksRegistry,
   orderHooks,
@@ -188,6 +192,7 @@ interface ThreadHostOutcomeExtras {
   readonly pendingWakeups?: PendingWakeup[];
   readonly source?: string;
   readonly sourceRef?: string;
+  readonly interruptedBy?: string;
 }
 
 /** ThreadHostCallOutcome / CallOutcome 共同承受的对齐字段；缺省的不写键。 */
@@ -196,6 +201,7 @@ function pickOutcomeExtras(input: {
   readonly pendingWakeups?: readonly PendingWakeup[];
   readonly source?: string;
   readonly sourceRef?: string;
+  readonly interruptedBy?: string;
 }): ThreadHostOutcomeExtras {
   return {
     ...(input.model !== undefined ? { model: input.model } : {}),
@@ -204,6 +210,7 @@ function pickOutcomeExtras(input: {
       : {}),
     ...(input.source !== undefined ? { source: input.source } : {}),
     ...(input.sourceRef !== undefined ? { sourceRef: input.sourceRef } : {}),
+    ...(input.interruptedBy !== undefined ? { interruptedBy: input.interruptedBy } : {}),
   };
 }
 
@@ -518,7 +525,9 @@ export interface ThreadHostOptions {
   readonly agentId?: string;
   readonly config?: Partial<AgentConfig>;
   readonly featureConfigs?: Readonly<Record<string, unknown>>;
-  readonly systemMessage?: string;
+  readonly systemMessage?: TemplateSource;
+  /** 系统提示词占位符上下文；按对象引用在渲染时读取当前值（不深拷贝）。 */
+  readonly systemContext?: PlaceholderContext;
   readonly maxSteps?: number;
   readonly runtimeBarrier?: RuntimeBarrier;
   readonly toolResultArchive?: ThreadHostToolResultArchive;
@@ -568,6 +577,26 @@ export class ThreadHostAgentFacade {
 
   getFeature<T extends AgentFeature>(name: string): T | undefined {
     return this.host.getFeature<T>(name);
+  }
+
+  /** 宿主当前上下文（同旧 `Agent.getContext()`）。 */
+  getContext(): Context {
+    return this.host.getContext();
+  }
+
+  /** 宿主当前 LLMClient（同旧 `Agent.llm`，供 context-guard 包装 `llm.chat`）。 */
+  get llm(): LLMClient | undefined {
+    return this.host.getLLM();
+  }
+
+  /** 旧语义 call 序号：初始 -1，首个 call 为 0 并在该 call 内保持，结束后保留最近值。 */
+  get _callIndex(): number {
+    return this.host.getCallIndex();
+  }
+
+  /** 中断当前正在运行的轮次（空闲时无操作返回 false）。 */
+  interrupt(cause?: string): boolean {
+    return this.host.interrupt(cause);
   }
 
   getUserInput(): string {
@@ -681,6 +710,11 @@ export class ThreadHost {
   private readonly configValue: AgentConfig;
   private readonly runtimeInstanceId: string;
   private readonly executionStatus: ExecutionStatusTracker;
+  private readonly templateLoader = new TemplateLoader();
+  /** 当前轮合并后的 AbortController（interrupt() 与 options.signal 共用）。 */
+  private activeTurnController: AbortController | null = null;
+  /** 当前轮外部打断申报原因；无申报或经 AbortSignal 取消时为 null。 */
+  private activeTurnCause: string | null = null;
   private readonly initializedFeatures: AgentFeature[] = [];
   private readonly facade: ThreadHostAgentFacade;
   private readonly usageStats = new UsageStats();
@@ -798,6 +832,30 @@ export class ThreadHost {
 
   getConfig(): AgentConfig {
     return this.configValue;
+  }
+
+  /** 当前 LLMClient（与旧 `Agent.llm` 对齐的查询口）。 */
+  getLLM(): LLMClient | undefined {
+    return this.llm;
+  }
+
+  /** 旧语义 call 序号：初始 -1，首个 call 为 0，结束后保留最近值。 */
+  getCallIndex(): number {
+    return this.callCounter - 1;
+  }
+
+  /**
+   * 中断当前正在运行的轮次。
+   *
+   * 轮进行中时中止当前轮并返回 true；空闲（或当前轮已中止）返回 false 且不写事实。
+   * `cause` 随 TurnInterrupted 与 Cancelled outcome 的 `interruptedBy` 透传。
+   */
+  interrupt(cause?: string): boolean {
+    const controller = this.activeTurnController;
+    if (!controller || controller.signal.aborted) return false;
+    this.activeTurnCause = typeof cause === 'string' && cause.length > 0 ? cause : null;
+    controller.abort(new Error(this.activeTurnCause ?? 'Interrupted'));
+    return true;
   }
 
   getAgentFacade(): ThreadHostAgentFacade {
@@ -1203,26 +1261,72 @@ export class ThreadHost {
         this.deliverObserverNotification(notification);
       }
     };
-    const outcome = await runWithNotificationScope(
-      this.agentId,
-      () =>
-        this.runInputScoped({
-          inputId,
-          pending,
-          options,
-          startedAt,
-          prefix,
-          facts,
-          decisionIds,
-          toolCallIds,
-          callIndex,
-          observation,
-        }),
-      observe,
-    );
-    this.usageStats.endCall(callIndex);
-    this.lastCallOutcome = outcome;
-    return outcome;
+    const turnAbort = this.beginTurnAbort(options.signal);
+    const effectiveOptions: ThreadHostRunOptions = {
+      ...options,
+      signal: turnAbort.controller.signal,
+    };
+    try {
+      const outcome = await runWithNotificationScope(
+        this.agentId,
+        () =>
+          this.runInputScoped({
+            inputId,
+            pending,
+            options: effectiveOptions,
+            startedAt,
+            prefix,
+            facts,
+            decisionIds,
+            toolCallIds,
+            callIndex,
+            observation,
+          }),
+        observe,
+      );
+      this.usageStats.endCall(callIndex);
+      this.lastCallOutcome = outcome;
+      return outcome;
+    } finally {
+      this.endTurnAbort(turnAbort);
+    }
+  }
+
+  /** 创建当前轮 AbortController，并把外部 options.signal 合并进来。 */
+  private beginTurnAbort(externalSignal?: AbortSignal): {
+    readonly controller: AbortController;
+    readonly detach: () => void;
+  } {
+    const controller = new AbortController();
+    let detach: () => void = () => undefined;
+    if (externalSignal) {
+      const signal = externalSignal;
+      if (signal.aborted) {
+        controller.abort(signal.reason);
+      } else {
+        const onAbort = (): void => {
+          controller.abort(signal.reason);
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        detach = () => {
+          signal.removeEventListener('abort', onAbort);
+        };
+      }
+    }
+    this.activeTurnController = controller;
+    this.activeTurnCause = null;
+    return { controller, detach };
+  }
+
+  private endTurnAbort(turnAbort: {
+    readonly controller: AbortController;
+    readonly detach: () => void;
+  }): void {
+    turnAbort.detach();
+    if (this.activeTurnController === turnAbort.controller) {
+      this.activeTurnController = null;
+      this.activeTurnCause = null;
+    }
   }
 
   private async runInputScoped(input: {
@@ -1737,12 +1841,55 @@ export class ThreadHost {
     if (repaired) await this.syncWorkingContext();
   }
 
+  /**
+   * 按当前 Feature 数据源注册表与 `systemContext` 渲染系统提示词。
+   *
+   * 语义对齐旧 `TemplateResolver.resolve()`：字符串与 `{ file }` 走
+   * `PlaceholderResolver.resolve`，`TemplateComposer` 直接 `render`；
+   * 裸数据源 / 条件模板交给等价 composer 渲染。`systemContext` 按对象引用在
+   * 每次渲染时读取当前值，不在装配阶段快照。
+   */
+  private async renderSystemMessage(): Promise<string> {
+    const systemMessage = this.configValue.systemMessage;
+    if (systemMessage === undefined) return '';
+    const context: PlaceholderContext = { ...(this.options.systemContext ?? {}) };
+    if (typeof systemMessage === 'string') {
+      return systemMessage.trim().length > 0
+        ? PlaceholderResolver.resolve(systemMessage, context)
+        : '';
+    }
+    if (systemMessage instanceof TemplateComposer) {
+      systemMessage.setDataSourceRegistry(this.dataSourceRegistry);
+      return (await systemMessage.render(context)).content;
+    }
+    const sourceRecord = isRecord(systemMessage)
+      ? (systemMessage as unknown as Record<string, unknown>)
+      : undefined;
+    if (sourceRecord && typeof sourceRecord.file === 'string') {
+      const content = await this.templateLoader.load(sourceRecord.file);
+      return PlaceholderResolver.resolve(content, context);
+    }
+    const composer = new TemplateComposer(this.templateLoader);
+    composer.setDataSourceRegistry(this.dataSourceRegistry);
+    composer.add(systemMessage as TemplateSource);
+    return (await composer.render(context)).content;
+  }
+
   private async ensureBaseContext(facts: EventEnvelope[]): Promise<void> {
     if (this.contextConstructed) return;
     await this.syncWorkingContext();
     this.pendingContributions = [];
-    const systemMessage = this.configValue.systemMessage;
-    if (typeof systemMessage === 'string' && systemMessage.trim().length > 0) {
+    let systemMessage: string;
+    try {
+      systemMessage = await this.renderSystemMessage();
+    } catch (error) {
+      throw new ThreadHostError(
+        'context_compile_failed',
+        `system prompt could not be rendered: ${errorMessage(error)}`,
+        { stage: 'system-prompt', reason: 'system_prompt_render_failed' },
+      );
+    }
+    if (systemMessage.trim().length > 0) {
       this.pendingContributions.push({ role: 'system', content: systemMessage });
       this.restoreWorkingContext([...this.committedSurfaceMessages, ...this.pendingContributions]);
     }
@@ -2190,6 +2337,7 @@ export class ThreadHost {
     let lastResponse = '';
     let steps = 0;
     let providerStopReason: string | null | undefined;
+    const cancelCause = (): string | undefined => this.activeTurnCause ?? undefined;
     const currentModel = (): ModelRequestOutcome | undefined =>
       providerStopReason !== undefined ? { providerStopReason } : undefined;
     const buildExtras = (pendingWakeups: readonly PendingWakeup[]): ThreadHostOutcomeExtras =>
@@ -2203,7 +2351,11 @@ export class ThreadHost {
     try {
       for (let step = 0; step < maxSteps; step += 1) {
         if (options.signal?.aborted) {
-          await this.dispatchTurnInterrupted({ observation, turnId });
+          await this.dispatchTurnInterrupted({
+            observation,
+            turnId,
+            cause: this.activeTurnCause,
+          });
           this.currentTurnId = null;
           return this.finishCall({
             status: 'cancelled',
@@ -2222,6 +2374,7 @@ export class ThreadHost {
             ...(source !== undefined ? { source } : {}),
             ...(sourceRef !== undefined ? { sourceRef } : {}),
             ...(currentModel() !== undefined ? { model: currentModel() } : {}),
+            ...(cancelCause() !== undefined ? { interruptedBy: cancelCause()! } : {}),
           });
         }
         await this.syncWorkingContext();
@@ -2280,6 +2433,33 @@ export class ThreadHost {
               ),
           );
         } catch (error) {
+          if (options.signal?.aborted) {
+            await this.dispatchTurnInterrupted({
+              observation,
+              turnId,
+              cause: this.activeTurnCause,
+            });
+            this.currentTurnId = null;
+            return this.finishCall({
+              status: 'cancelled',
+              reason: 'cancelled',
+              inputId: pending.inputId,
+              response: lastResponse,
+              steps,
+              facts,
+              decisionIds,
+              toolCallIds,
+              startedAt,
+              input: effectiveInput,
+              callIndex,
+              turnId,
+              observation,
+              ...(source !== undefined ? { source } : {}),
+              ...(sourceRef !== undefined ? { sourceRef } : {}),
+              ...(currentModel() !== undefined ? { model: currentModel() } : {}),
+              ...(cancelCause() !== undefined ? { interruptedBy: cancelCause()! } : {}),
+            });
+          }
           const message = errorMessage(error);
           return this.finishCall({
             status: 'error',
@@ -2407,6 +2587,8 @@ export class ThreadHost {
         }
 
         for (let index = 0; index < toolCalls.length; index += 1) {
+          // 中止后不再发起新的工具调用；已开始的工具由执行上下文 signal 自行收尾。
+          if (options.signal?.aborted) break;
           const toolCall = toolCalls[index];
           const ledgerCallId = `${decisionId}:${index}:${toolCall.id || 'call'}`;
           await this.executeSingleTool({
@@ -2580,6 +2762,7 @@ export class ThreadHost {
     readonly source?: string;
     readonly sourceRef?: string;
     readonly model?: ModelRequestOutcome;
+    readonly interruptedBy?: string;
   }): Promise<ThreadHostCallOutcome> {
     const finishedAt = this.now();
     const executionStatus: ExecutionStatus =
@@ -2610,6 +2793,7 @@ export class ThreadHost {
       ...(input.source !== undefined ? { source: input.source } : {}),
       ...(input.sourceRef !== undefined ? { sourceRef: input.sourceRef } : {}),
       ...(input.model !== undefined ? { model: input.model } : {}),
+      ...(input.interruptedBy !== undefined ? { interruptedBy: input.interruptedBy } : {}),
     });
     const outcome: CallOutcome = {
       status: executionStatus,
@@ -3054,20 +3238,21 @@ export class ThreadHost {
   // ========== 内部：Hooks ==========
 
   /**
-   * AbortSignal 导致回合进入取消终态时派发 TurnInterrupted（每轮至多一次）。
+   * 回合因 AbortSignal / interrupt() 进入取消终态时派发 TurnInterrupted（每轮至多一次）。
    * 上下文对齐旧 `TurnInterruptedContext`；ThreadHost 没有 TurnAuthority 撤销模型，
-   * 因此 `cause` 恒为 null、`callActive` 按触发时仍在执行填 true。
+   * 因此 `callActive` 按触发时仍在执行填 true，`cause` 取打断方申报值（缺省 null）。
    */
   private async dispatchTurnInterrupted(input: {
     readonly observation: RunObservationState;
     readonly turnId: string;
+    readonly cause?: string | null;
   }): Promise<void> {
     if (input.observation.turnInterrupted) return;
     input.observation.turnInterrupted = true;
     await this.dispatchObserveHooks(CoreLifecycle.TurnInterrupted, {
       turnId: input.turnId,
       runtimeInstanceId: `${this.threadId}:${this.sessionId}:${this.generation}`,
-      cause: null,
+      cause: input.cause ?? null,
       revokedAt: this.now(),
       callActive: true,
       agent: this.facade as unknown as TurnInterruptedContext['agent'],

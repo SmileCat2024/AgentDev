@@ -163,6 +163,28 @@
 
 **退出证据**：逐场景对照结果与差异说明、回归结果、文档更新。
 
+## WO-21：ThreadHost 宿主兼容补齐（PH 装配前置）
+
+**状态**：待执行。来源：Claw 侧 M6（`programming-helper` 完整接入）调查发现的三处宿主能力缺口；旧 Agent 有对应行为，属于框架补义务，不改变 Thread 语义。
+
+**目标**：让 `ThreadHost` 具备旧 `Agent` 已被产品 Feature 依赖的宿主能力：系统提示词模板解析（含占位符与 Feature 注册的数据源）、面向 Feature 的 facade 兼容方法、以及运行中打断当前轮。
+
+**范围**：
+
+1. `ThreadHostOptions.systemMessage` 接受 `TemplateSource`（`string`、`{ file }`、数据源/条件模板、`TemplateComposer`），新增 `ThreadHostOptions.systemContext?: PlaceholderContext`；`ensureBaseContext` 在提交基座 system 块之前按当前 `dataSourceRegistry`（Feature `onInitiate` 已注册的数据源，如 `skills`）和 `systemContext` 渲染，与旧 `TemplateResolver.resolve()` 同语义（`TemplateComposer.render` / `TemplateLoader` + `PlaceholderResolver.resolve`）。渲染失败按 `context_compile_failed` 报错，不写任何事实。`systemContext` 按对象引用在渲染时读取当前值（不深拷贝；调用方可在模型切换时更新占位符）。渲染结果沿用现有 `base:0:<hash>` 块身份：内容相同不重复落块，内容变化成为新块。
+2. `ThreadHostAgentFacade` 补：`getContext()`（返回宿主当前 `Context`，同旧 `Agent.getContext()`）、`get llm()`（返回宿主当前 `LLMClient`，同旧 `Agent.llm`，供 `context-guard` 的 `llm.chat` 观察包装）、`get _callIndex()`（旧语义：初始 `-1`，首个 call 从 `0` 开始并在该 call 内保持，每个新 call 递增，结束后保留最近值；跨 Session 新 host 重新从 `-1` 开始）、`interrupt(cause?: string): boolean`（见下）。
+3. `ThreadHost.interrupt(cause?: string): boolean` 与 `ThreadHost.getLLM()`：创建/持有的当前轮 `AbortController` 与 `options.signal` 合并使用；`interrupt()` 在轮进行中时中止当前轮并返回 `true`，空闲时无操作返回 `false`。取消终态与 `AbortSignal` 取消一致（`status: 'cancelled'`），中止后不再发起新的模型/工具调用；`TurnInterrupted` 的 `cause` 取传入 cause（缺省 `null`）；outcome 在 cause 非空时带 `interruptedBy: cause`（WO-18 已声明的字段开始产生）。`run()/runInput()` 结束时清理控制器，后续新轮不受上次中断影响。
+4. 不改账本、事件契约、TLA+ 模型、旧 `Agent` 运行路径；不改 Claw 仓库；不提交代码。
+
+**必须验证**：
+
+- 模板：`TemplateComposer` 含 `{ file }` + 数据源（测试 Feature 在 `onInitiate` 用 `ctx.dataSourceRegistry.register`）+ 占位符能渲染进 system 块；`{ file }` 与字符串模板；渲染失败无事实；再装配相同内容不重复块、内容变化新块。
+- facade：`_callIndex` 跨两轮取值（0 → 1，新 host 从 0 重新开始）；`llm` 与 options 传入同一实例；`getContext()` 返回当前上下文。
+- 中断：脚本 LLM 等待期间调用 `interrupt('context_guard')` → `cancelled`、`TurnInterrupted` 恰好一次且 `cause='context_guard'`、outcome `interruptedBy='context_guard'`、后续无模型/工具调用；无 cause 的中断 `TurnInterrupted.cause=null` 且无 `interruptedBy`；空闲 `interrupt()` 返回 false 不写事实；中断后再跑下一轮正常。
+- 回归：wo17–wo20 观测对等测试、既有 host/ledger 契约测试不退化。
+
+**退出证据**：新增定向测试及结果、`THREAD_OWNED_MAX_WORKERS=4 npm run test:thread-owned:controlled`、`npm run typecheck -w @agentdevjs/core`、`npm run build -w @agentdevjs/core` 的实际结果与未验证项。
+
 ## WO-01：建立 Core 事实模型和事件边界
 
 **目标**：在不改旧运行路径的前提下，建立 0.3.0 新内核的最小类型和模块边界。

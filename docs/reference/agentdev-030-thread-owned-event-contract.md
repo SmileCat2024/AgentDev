@@ -88,27 +88,26 @@ WO-01 的类型与纯函数位于 `packages/core/src/core/thread-owned/`，不�
 
 ### 可重启事件存储与快照恢复（WO-02）
 
-`ThreadEventStore({ rootDir })` 以 per-thread 目录保存不可变事实与可选投影快照：
+`openJsonlThreadStore({ rootDir })` 以 per-thread 目录保存不可变事实与可选投影快照（逻辑层通过 `ThreadStoreAdapter` 调用物理实现）：
 
 ```text
 <rootDir>/
-  storage-root.json           # 根格式代际标记（WO-09，详见下文）
+  storage-root.json           # 根格式代际标记（WO-09，详见下文；当前代际 5）
   threads/thread-<sha256(threadId)>/
-    events/<position>.json    # 已提交事实，按 position 命名的不可变文件
-    tmp/                      # 临时发布文件；崩溃遗留物不被读取
+    events.jsonl              # 仅追加 JSONL 日志；每行一条已提交事实，position 升序
     projection.json           # 投影快照缓存，不是事实
 ```
 
-- **事实层与原子发布**：每条事实先把规范化 JSON 写入 `tmp/` 下唯一临时文件并 `sync`，再用 `fs.link` 原子发布到 `events/<position>.json`。链接成功是唯一提交点；链接 `EEXIST` 表示同一位置已有胜者。不会出现半行、半提交文件或需要恢复的过期锁。`events/` 中只接受匹配 `^[1-9][0-9]*\.json$` 的普通文件，位置必须从 1 连续递增。
+- **事实层与原子发布**：每行格式为 `JSON.stringify(fact) + "\n"`，无 header 行；`position` 必须从 1 连续递增。日志不存在时首次物化在写锁内写同目录临时文件并 `fsync`，再用 `fs.link` 不覆盖地原子发布到 `events.jsonl`（`EEXIST` 表示并发物化已有胜者）。文件已存在时在写锁内核对尾部 `position`，整行写入并 `fsync`；写入或同步失败时截断回追加前字节长度并 `fsync` 再抛错。跨进程写锁是内核持有的命名对象（Windows 命名管道 / Linux abstract Unix socket，无过期、进程退出自动释放，读者不参与），只覆盖单次 append 临界区。末尾没有换行符的残片视为未提交的 torn tail：读取时忽略，写路径取得锁后先截断再追加。完整行中的非法 JSON、字段非法、缺号、跨线程等按 `corrupted_ledger` 拒绝。
 - **请求快照**：`commit(request)` 在任何 `await` 之前同步捕获一次请求值（`threadId`、`expectedPosition`、`idempotencyKey`、`eventId`、`cause`、`kind` 与 payload 浅拷贝，不冻结调用方）。目录布局、契约判定、并发失败后的重判都只使用这一快照；调用方随后修改原对象、替换/修改 payload 或改 `threadId` 不影响本次调用，也不会把 B 线程事实写进 A 账本。
-- **提交与判定**：`commit` 先读取并完整校验已提交事实前缀，再调用 WO-01 `commitThreadEvent`；`duplicate` / 拒绝不写入任何事实文件。投影快照不参与判定。并发同位置竞争由原子链接裁决：唯一胜者发布事实；失败者重新读取前缀，并用同一请求快照再次判定（可能得到 `duplicate`、`out_of_order`、冲突或其它拒绝）。
-- **快照格式与有效性**：`projection.json` 保存 `formatVersion: 4`（WO-04 追加 `runtimeStatus`；历史 v3 快照按失效回退）、`threadId`、`through`、`prefixDigest`（前 `through` 个事实文件原始字节的长度前缀 SHA-256）、折叠状态字段（`headSessionId`、`generation`、`runtimeStatus`、`archived`、`succession`（`null` 或 `{ successionId, candidateSessionId, phase }`）、有序 `usedSuccessionIds`、有序 `historicalSessionIds`、有序 `pendingInputIds`、`acceptedInputIds`、`eventIds`、`idempotencyKeys`）与 `digest`（上述字段的规范数组 SHA-256）。读取时先校验结构/类型/唯一性/数量、候选与 head/历史/归档/已用 ID 约束（活动候选的 `successionId` 必须已在 `usedSuccessionIds` 中）、`digest`、`through <= 已提交事实数` 与 `prefixDigest`；随后**独立**用权威事实前缀重新折叠，逐字段对照快照状态（含 succession、已用 `successionId` 集合、历史顺序、pending 顺序与各集合内容）。只有全部吻合才执行“快照 + 尾部重放”；否则快照判为失效/缺失，从零重建并尽力修复缓存（`formatVersion` 不为 4 的旧快照同样按失效回退）。因此摘要自洽但状态错写的缓存不会成为第二真相。提交路径从不读取快照，缓存写入失败也不影响已提交结果。工具三态读取面不进入快照缓存，始终从已提交前缀重建（见 [Runtime 恢复与工具三态契约](agentdev-030-runtime-tool-contract.md)）。
-- **损坏账本**：非法 JSON、意外/缺失/非连续事件文件名、存储记录或 payload 多余/缺失字段、越序、跨线程、重复幂等键/事件 ID、非法输入迁移等都会抛出 `ThreadOwnedStoreError`（`code = 'corrupted_ledger'`，可带稳定 `reason`），不会静默截断、跳过或让快照掩盖损坏。读取不存在的 Thread 的投影与 WO-01 一致抛 `ThreadOwnedValidationError('missing_thread')`；`readCommittedPrefix` 对无事实 Thread 返回空数组。
-- **隔离与重启**：Thread 目录名使用 `threadId` 的 SHA-256，目录内事实仍校验 `threadId` 归属；不同 Thread 的同位置、同 `eventId`、同 `idempotencyKey` 互不影响。新实例只从已提交事实文件恢复，不依赖旧进程内存或旧 JSON index。
+- **提交与判定**：`commit` 先读取并完整校验已提交事实前缀，再调用 WO-01 `commitThreadEvent`；`duplicate` / 拒绝不写入任何事实。投影快照不参与判定。并发同位置竞争由 Adapter 的跨进程写锁串行化：锁内核对日志尾位置，目标位置被占用或不衔接则返回 `false`，逻辑层重新读取前缀并用同一请求快照再次判定（可能得到 `duplicate`、`out_of_order`、冲突或其它拒绝）；唯一胜者写入并 `fsync`。
+- **快照格式与有效性**：`projection.json` 保存 `formatVersion: 4`（WO-04 追加 `runtimeStatus`；历史 v3 快照按失效回退）、`threadId`、`through`、`prefixDigest`（前 `through` 个事实规范 JSON 字节的长度前缀 SHA-256）、折叠状态字段（`headSessionId`、`generation`、`runtimeStatus`、`archived`、`succession`（`null` 或 `{ successionId, candidateSessionId, phase }`）、有序 `usedSuccessionIds`、有序 `historicalSessionIds`、有序 `pendingInputIds`、`acceptedInputIds`、`eventIds`、`idempotencyKeys`）与 `digest`（上述字段的规范数组 SHA-256）。读取时先校验结构/类型/唯一性/数量、候选与 head/历史/归档/已用 ID 约束（活动候选的 `successionId` 必须已在 `usedSuccessionIds` 中）、`digest`、`through <= 已提交事实数` 与 `prefixDigest`；随后**独立**用权威事实前缀重新折叠，逐字段对照快照状态（含 succession、已用 `successionId` 集合、历史顺序、pending 顺序与各集合内容）。只有全部吻合才执行“快照 + 尾部重放”；否则快照判为失效/缺失，从零重建并尽力修复缓存（`formatVersion` 不为 4 的旧快照同样按失效回退）。因此摘要自洽但状态错写的缓存不会成为第二真相。提交路径从不读取快照，缓存写入失败也不影响已提交结果。工具三态读取面不进入快照缓存，始终从已提交前缀重建（见 [Runtime 恢复与工具三态契约](agentdev-030-runtime-tool-contract.md)）。
+- **损坏账本**：已换行完整行中的非法 JSON、存储记录或 payload 多余/缺失字段、缺号/越序、跨线程、重复幂等键/事件 ID、非法输入迁移等都会抛出 `ThreadOwnedStoreError`（`code = 'corrupted_ledger'`，可带稳定 `reason`），不会静默截断、跳过或让快照掩盖损坏。末尾没有换行符的残片按 torn tail 处理而不是损坏。读取不存在的 Thread 的投影与 WO-01 一致抛 `ThreadOwnedValidationError('missing_thread')`；`readCommittedPrefix` 对无事实 Thread 返回空数组。
+- **隔离与重启**：Thread 目录名使用 `threadId` 的 SHA-256，日志内事实仍校验 `threadId` 归属；不同 Thread 的同位置、同 `eventId`、同 `idempotencyKey` 互不影响。新实例只从已提交 JSONL 日志恢复，不依赖旧进程内存或旧 JSON index。
 
-**进阶代价与可信边界**（WO-02 明确取舍）：
+**进阶代价与可信边界**（WO-02 / WO-16 明确取舍）：
 
-- **等价不可变事实层替代单一 NDJSON journal + 锁**：跨进程同位置唯一胜者由文件系统原子 `link` 保证，无需进程锁/过期锁处理；代价是每条事件一个文件、读取需列目录、无压缩与清理。临时文件区在崩溃后可能遗留孤儿，当前不自动清扫；只 `sync` 临时文件，不承诺断电级目录同步。
+- **每 Thread 一个 JSONL 日志 + 内核写锁（采用 DeepSeek Harness `session-persistence-jsonl` 做法）**：文件数不再随事实数增长；跨进程同位置唯一胜者由每 Thread 内核写锁串行化，锁无过期、持有进程崩溃由内核立即释放。读者不加锁，可能读到正在追加的半行，按 torn tail 忽略。追加临界区需要读取日志核对尾位置，读取与提交仍是 O(N)。无压缩、无格式迁移链、无批处理/显式 flush 屏障；日志不自动清理。当前仅支持 Windows 与 Linux 的锁实现，其他平台写入显式失败而不退化为残留锁文件。
 - **快照独立校验的代价**：每次读取（即使命中快照）都会解析并折叠前缀事实来核对快照状态；WO-02 优先保证“快照不成为第二真相”，不承诺快照带来的读取加速。若未来需要无重放加速，必须先决定受信任检查点或签名机制，不能削弱当前校验。
 - **存储可信边界**：事件文件本身没有签名；若攻击者能同时改写事实文件并把整段历史改成另一段语义合法历史，或同时伪造与事实一致的全部校验值，本切片无法区分（属于存储完整性/认证范围，未在 WO-02 决策）。当前校验覆盖缓存篡改、滞后、损坏、自洽但状态错误、跨线程内容，以及事件账本的结构与契约损坏。删除最高位置事实文件且未产生缺号时，账本会表现为一段更短的有效历史；要检测尾删需要另行裁决受信任的账本清单/指针，快照不作为该权威。
 
@@ -122,12 +121,12 @@ WO-01 的类型与纯函数位于 `packages/core/src/core/thread-owned/`，不�
   threads/thread-<sha256(threadId)>/...
 ```
 
-- **标记契约**：`storage-root.json` 内容为严格单字段 JSON `{"formatGeneration":1}`；`formatGeneration` 必须是正安全整数，且当前仅接受 `1`（`THREAD_STORE_ROOT_FORMAT_GENERATION`）。多余/缺失字段、非法 JSON、类型错误、零/负数/小数均为非法标记。标记文件名与代际由 `THREAD_STORE_ROOT_MARKER_FILE` / `THREAD_STORE_ROOT_FORMAT_GENERATION` 导出。
+- **标记契约**：`storage-root.json` 内容为严格单字段 JSON `{"formatGeneration":5}`；`formatGeneration` 必须是正安全整数，且当前仅接受 `5`（`THREAD_STORE_ROOT_FORMAT_GENERATION`；WO-16 由 JSONL 布局替换旧目录文件后端）。多余/缺失字段、非法 JSON、类型错误、零/负数/小数均为非法标记。标记文件名与代际由 `THREAD_STORE_ROOT_MARKER_FILE` / `THREAD_STORE_ROOT_FORMAT_GENERATION` 导出。
 - **首次打开与幂等初始化**：`commit`、`readCommittedPrefix`、`recoverProjection` 及其派生的所有读写入口在访问数据前先确保根格式。`rootDir` 不存在、存在但为空，或仅含进行中的标记临时文件（`.storage-root.json.<pid>-<uuid>.tmp`）时视为空根：创建根目录，把标记完整内容写入根目录内唯一临时文件并 `sync`，再用原子硬链接发布到 `storage-root.json`。初始化只创建根标记，不创建 Thread 目录、不写事件事实。已有当前代际标记直接通过，不重复写入。
 - **并发初始化**：原子硬链接保证同一根至多一个发布胜者；`EEXIST` 的实例不覆盖标记，而是重新读取最终标记并按代际判定。若检查空目录期间另一实例已发布标记或已开始写数据，同样重新读取最终标记；标记已为当前代际则通过，否则按未知代际/非法标记/无标记非空根拒绝。
 - **正常读写不回归**：当前代际根的提交、重启恢复、投影快照/重建与 Thread 隔离行为不变；加入根标记不改变事件账本、快照或投影结果。
 - **显式拒绝（稳定错误码）**：`ThreadOwnedStoreError.code` 新增：
-  - `unsupported_storage_generation`：标记结构合法但代际不是 `1`（如 `2`、`99`）；
+  - `unsupported_storage_generation`：标记结构合法但代际不是 `5`（如旧代际 `4` 或 `99`）；
   - `invalid_storage_marker`：标记 JSON 非法、字段多余/缺失、类型或取值范围非法、或标记路径不是普通文件；
   - `unversioned_storage_root`：无标记但存储根已含数据或其它非标记条目（包括已初始化过的 Thread 数据、任意外部文件）；不允许通过删除标记把已有数据静默当作当前格式；
   - `storage_root_io_error`：根目录/标记读取或初始化 IO 失败（如根路径为普通文件、目录不可访问）。
@@ -149,13 +148,13 @@ WO-01 的类型与纯函数位于 `packages/core/src/core/thread-owned/`，不�
 
 - WO-01 值：`commitThreadEvent`、`validateCommittedPrefix`、`rebuildFrameworkControlProjection`、`createInputReceipt`、`ThreadOwnedValidationError`；
 - WO-01 类型：`ThreadId`、`SessionId`、`Thread`、`Session`、`RuntimeGeneration`、`Authority`、`InputReceipt`、`EventEnvelope`、`ThreadEventKind`、`ThreadEventPayloads`、`ThreadEventCommitRequest`、`ThreadEventCommitResult`、`ThreadEventRejection`、`ThreadEventRejectionReason`、`FrameworkControlProjection`、`CommittedPrefixValidation` 与各 payload 类型；
-- WO-02 值：`ThreadEventStore`、`ThreadOwnedStoreError`；
-- WO-02 类型：`ThreadEventStoreOptions`、`ThreadEventStoreLayout`、`ThreadEventCommitPhase`、`ThreadEventCommitBarrierContext`、`ThreadOwnedStoreErrorCode`、`ThreadProjectionRecovery`、`ThreadProjectionRecoverySource`、`ThreadProjectionSnapshotStatus`；
+- WO-02 值：`ThreadEventStore`、`ThreadOwnedStoreError`、`JsonlThreadStoreAdapter`、`openJsonlThreadStore`；
+- WO-02 类型：`ThreadStoreAdapter`、`ThreadEventStoreOptions`、`JsonlThreadStoreAdapterOptions`、`OpenJsonlThreadStoreOptions`、`ThreadEventCommitPhase`、`ThreadEventCommitBarrierContext`、`ThreadOwnedStoreErrorCode`、`ThreadProjectionRecovery`、`ThreadProjectionRecoverySource`、`ThreadProjectionSnapshotStatus`；
 - WO-09 值：`THREAD_STORE_ROOT_MARKER_FILE`、`THREAD_STORE_ROOT_FORMAT_GENERATION`；`ThreadOwnedStoreErrorCode` 增加 `invalid_storage_marker`、`unsupported_storage_generation`、`unversioned_storage_root`、`storage_root_io_error`；
 - WO-03 值：`planSuccessionSettlementAfterReopen`、`settleSuccessionAfterReopen`；
 - WO-03 类型：`SuccessionPhase`、`SuccessionProjection`、`SuccessionRequestedPayload`、`SessionSuccessorPreparedPayload`、`SessionSuccessorReadyPayload`、`ThreadHeadAdvancedPayload`、`SuccessionFailedPayload`、`SuccessionReopenSettlement`、`SuccessionReopenSettlementOptions`、`SuccessionReopenSettlementPlan`。
 
-WO-02 的 `ThreadEventStore` 方法：`commit(request)`、`readCommittedPrefix(threadId)`、`readProjection(threadId)`、`recoverProjection(threadId)`（返回投影与 `source: 'snapshot-tail' | 'rebuild'`、`snapshotStatus: 'hit' | 'missing' | 'invalid'`、`snapshotThrough`）、`layoutFor(threadId)`；WO-03 追加 `settleSuccessionAfterReopen(threadId, options)`。`commitBarrier` 选项是确定性提交阶段观测/故障注入点（`before-publish` / `after-publish` / `after-projection`），默认无操作；回调抛错会传播，但已发布事实不回滚。
+WO-02 的 `ThreadEventStore` 方法：`commit(request)`、`readCommittedPrefix(threadId)`、`readFactsAfter(threadId, cursor)`、`readProjection(threadId)`、`recoverProjection(threadId)`（返回投影与 `source: 'snapshot-tail' | 'rebuild'`、`snapshotStatus: 'hit' | 'missing' | 'invalid'`、`snapshotThrough`）；WO-03 追加 `settleSuccessionAfterReopen(threadId, options)`。物理布局只出现在 Adapter 内（当前唯一生产实现为 `JsonlThreadStoreAdapter`，装配入口 `openJsonlThreadStore({ rootDir, commitBarrier? })`），逻辑层不依赖布局。`commitBarrier` 选项是确定性提交阶段观测/故障注入点（`before-publish` / `after-publish` / `after-projection`），默认无操作；回调抛错会传播，但已发布事实不回滚。
 
 未把旧运行路径改成消费该契约，也没有新增依赖或其他包改动。
 

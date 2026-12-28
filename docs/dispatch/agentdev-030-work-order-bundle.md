@@ -2,7 +2,7 @@
 
 - 适用仓库：`D:\code\AgentDev-0.3.0`
 - 上位契约：AgentDevClaw-0.3.0 `docs/adr/0079-thread-owned-persistence-agentdev-030.md`
-- 工单状态：WO-01 至 WO-15 已完成 AgentDev Core 既定范围，WO-13 已完成 Claw 隔离 API 探针；Feature 状态、装配历史、工具三态、Binding、消息块逻辑闭环、Session 编排、逻辑存储 seam 与当时文件 Adapter 基准、以及公共契约在 Claw 宿主的隔离可调用性已有实现与验证证据（WO-13 报告：AgentDevClaw-0.3.0 `docs/reference/claw-wo13-thread-owned-api-probe-report.md`）。WO-16（JSONL 物理后端）待实施。真实供应商适配和 Claw Thread-Owned 产品接入仍未完成。
+- 工单状态：WO-01 至 WO-15 已完成 AgentDev Core 既定范围，WO-13 已完成 Claw 隔离 API 探针；Feature 状态、装配历史、工具三态、Binding、消息块逻辑闭环、Session 编排、逻辑存储 seam 与当时文件 Adapter 基准、以及公共契约在 Claw 宿主的隔离可调用性已有实现与验证证据（WO-13 报告：AgentDevClaw-0.3.0 `docs/reference/claw-wo13-thread-owned-api-probe-report.md`）。WO-16（JSONL 物理后端）已完成并验收（提交 `ab7a1be`）。真实供应商适配和 Claw Thread-Owned 产品接入仍未完成。
 - 规则：每个工单完成后先做阶段验收，再开放依赖它的下一工单；WO-10/WO-11 已完成消息块 Core 逻辑契约与长链路，WO-12 已完成逻辑存储 seam 与物理基准，WO-13 已完成 Claw 隔离 API 探针（仅证明公共契约可从 Claw 宿主调用，不等于产品接入），WO-14/WO-15 已完成不可变消息正文、Session 编排与宿主请求闭环；WO-16 按 [JSONL 物理后端调查](../investigations/2026-12-28-agentdev-030-jsonl-physical-backend.md) 替换物理 Adapter。在真实供应商适配和 Claw Thread-Owned 产品接入完成前，不进入 Claw Thread-Owned 实际运行链路。
 - 后续路线：[消息块缺口调查](../investigations/2026-12-28-agentdev-030-message-block-gap.md) → 消息块契约与验证计划；[逻辑存储与物理后端收敛计划](../plans/2026-12-28-agentdev-030-storage-seam-and-backend-plan.md) 已完成 WO-12，物理后端按 2026-12-28 裁决改为 JSONL（WO-16）；Feature 状态正文外置仍按实际证据决定
 
@@ -23,7 +23,7 @@
 | WO-10 | 消息块参考模型与契约测试 | block 身份、来源关系和 Session surface 可重建；不做编辑体验 |
 | WO-11 | 消息块长链路与接续测试 | 接续、精简、恢复、分支和编译失败保持 surface 可回指 |
 | WO-12 | 逻辑存储 seam 与物理基准 | 已完成；证据见 [WO-12 验收报告](../reference/agentdev-030-wo12-acceptance-report.md)（基准未证明必须改变物理后端） |
-| WO-16 | 不适用（物理 Adapter） | JSONL Adapter 行为测试、并发/崩溃锁释放测试、撕裂尾恢复测试、根代际 5 测试与基准对比 |
+| WO-16 | 不适用（物理 Adapter） | 已完成；证据见 [WO-16 验收报告](../reference/agentdev-030-wo16-acceptance-report.md)（JSONL Adapter、并发锁释放、撕裂尾、根代际 5、基准对比） |
 
 ## WO-10：消息块逻辑契约与 Session surface
 
@@ -90,7 +90,7 @@
 
 ## WO-16：JSONL 物理后端替换（照 DeepSeek Harness 做法）
 
-**状态**：待实施。
+**状态**：已完成并验收，提交 `ab7a1be`；证据与边界见 [WO-16 验收报告](../reference/agentdev-030-wo16-acceptance-report.md)。
 
 **目标**：把 Thread 物理存储从“每条事实一个文件”替换为每 Thread 一个仅追加 `events.jsonl` 日志；持久化做法沿用 DeepSeek Harness `session-persistence-jsonl`（见[JSONL 物理后端调查](../investigations/2026-12-28-agentdev-030-jsonl-physical-backend.md)）。逻辑事实契约、`ThreadStoreAdapter` 五个语义操作、消息块/Session 编排、Feature 状态与 Runtime 语义不变。
 

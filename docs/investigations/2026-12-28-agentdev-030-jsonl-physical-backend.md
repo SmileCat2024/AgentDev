@@ -1,7 +1,7 @@
 # AgentDev 0.3.0 JSONL 物理后端：DeepSeek Harness 对照与落地决策
 
 - 日期：2026-12-28
-- 状态：已裁决，待实施（WO-16）
+- 状态：已裁决，WO-16 已实施并验收（提交 `ab7a1be`，见 [WO-16 验收报告](../reference/agentdev-030-wo16-acceptance-report.md)）
 - 前置：[逻辑存储与物理后端收敛计划](../plans/2026-12-28-agentdev-030-storage-seam-and-backend-plan.md)（WO-12 已完成 seam）
 - 关联 ADR：[ADR-0002](../adr/0002-thread-owned-persistence-agentdev-030.md)
 

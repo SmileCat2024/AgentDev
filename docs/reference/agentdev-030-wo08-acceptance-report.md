@@ -5,7 +5,7 @@
 - 状态：WO-08 已执行并在返修后复验；V6 九组长链路、逐包 build/严格 typecheck/契约测试与受控并发通过；TLC 已由派发方本轮全量复跑（退出码 0，六模型八对照通过）；额外全仓回归由派发方负责
 - 范围：`packages/core/src/core/thread-owned/` 公共宿主必要修正、`packages/core/test/thread-owned/` 长链路与故障资产、`scripts/verify-wo08-long-chain.mjs` 可重复入口、文档收口；不包含 ContextBlock 身份、来源关系或 Session context surface
 - 依据：本仓库 [ADR-0002](../adr/0002-thread-owned-persistence-agentdev-030.md)；AgentDevClaw-0.3.0 `docs/adr/0079-thread-owned-persistence-agentdev-030.md`；[验证与派发计划](../plans/2026-12-27-agentdev-030-verification-and-dispatch-plan.md) V6；[不变量目录](agentdev-030-invariant-catalog.md)；[行为变化登记册](agentdev-030-behavior-change-register.md)；[WO-08 工单](../dispatch/agentdev-030-work-order-bundle.md)
-- 提交：`f2a45e6`（首轮实现、测试与验证入口）、`8987370`（首轮文档收口）；**工具交付证据时序返修、全仓隔离入口与相关夹具修复均保留在工作区 diff，未执行 `git add` / `git commit` / `git push`，等待验收**
+- 提交：`f2a45e6`（首轮实现、测试与验证入口）、`8987370`（首轮文档收口）、`3a9e06d`（工具交付证据时序返修）、`bd93c6c`（全仓隔离入口与跨平台夹具修复）；返修已完成验收，未推送远程
 
 ## 1. 结论摘要
 
@@ -226,5 +226,5 @@ node scripts/test-workspaces-isolated.mjs --log=.agentdev/temp/isolated-workspac
 |---|---|---|
 | 2026-12-27 | 建立 WO-08 验收报告、V6 九场景测试与真实故障进程资产；修复输入交接缺失与工具交付前上下文写入顺序两处缺陷 | `f2a45e6`、`packages/core/test/thread-owned/wo08-long-chain*.test.ts`、`scripts/verify-wo08-long-chain.mjs` |
 | 2026-12-27 | 更新文档地图、验证计划状态、15 条不变量与 BC-001..008 逐项证据与提交引用；记录限制、未执行项与 Claw 尝试接入步骤/判据 | 本文档、[不变量目录](agentdev-030-invariant-catalog.md)、[行为变化登记册](agentdev-030-behavior-change-register.md)、[验证计划](../plans/2026-12-27-agentdev-030-verification-and-dispatch-plan.md)、[文档地图](../README.md) |
-| 2026-12-27 | 返修：`tool.result.delivered` 改为实际下一次包含目标结果的模型请求成功取得响应后才确认；补真实进程 `before-next-model-request`/下一请求失败/正向窗口与 Hook 删除、跳过、无下一次请求、旧代拒绝不重做回归；更新契约与报告；修复本分支 lint 错误；派发方本轮全量复跑 TLC 退出 0、六模型八对照通过。全部返修改动留在工作区 diff，未执行 git add/commit/push | 工作区 diff（`host.ts`、`wo08-helpers.ts`、`wo08-host-worker.ts`、`wo08-long-chain*.test.ts`、契约与报告） |
-| 2026-12-27 | 补充：诊断派发方全仓测试失败；修旧 Session fixture 版本、Windows 目录链接、WorkThread 用例超时、shell 就绪屏障、Viewer UTF-8 请求夹具；新增隔离全仓入口 `scripts/test-workspaces-isolated.mjs` 并隔离复跑退出码 0；全部留在未提交工作区 diff | 工作区 diff、[全仓工作区测试失败诊断与隔离入口](../investigations/2026-12-27-agentdev-030-full-workspaces-isolation.md) |
+| 2026-12-27 | 返修：`tool.result.delivered` 改为实际下一次包含目标结果的模型请求成功取得响应后才确认；补真实进程 `before-next-model-request`/下一请求失败/正向窗口与 Hook 删除、跳过、无下一次请求、旧代拒绝不重做回归；更新契约与报告；修复本分支 lint 错误；派发方全量复跑 TLC 退出 0、六模型八对照通过 | `3a9e06d`、[WO-08 验收报告](agentdev-030-wo08-acceptance-report.md) |
+| 2026-12-27 | 补充：修旧 Session fixture 版本、Windows 目录链接、WorkThread 用例超时、shell 就绪屏障、Viewer UTF-8 请求夹具；新增隔离全仓入口 `scripts/test-workspaces-isolated.mjs` 并隔离复跑退出码 0 | `bd93c6c`、[全仓工作区测试失败诊断与隔离入口](../investigations/2026-12-27-agentdev-030-full-workspaces-isolation.md) |

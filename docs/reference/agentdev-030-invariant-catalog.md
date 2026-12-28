@@ -2,7 +2,7 @@
 
 - 适用范围：AgentDev Core、官方运行包和 Core 直接承诺的宿主适配边界
 - 上位依据：AgentDevClaw-0.3.0 `docs/adr/0079-thread-owned-persistence-agentdev-030.md`
-- 状态：既有 15 条生命周期、账本、恢复、工具、Feature、装配和 Binding 规则已完成其既定范围；INV-016 至 INV-019 的消息块 Thread 化规则已完成 Core 逻辑闭环与阶段验收。模型、实现性质、长链路和进程故障证据见[模型矩阵](../plans/2026-12-27-agentdev-030-tla-model-matrix.md)、[WO-08 验收报告](agentdev-030-wo08-acceptance-report.md)与[WO-11 验收报告](agentdev-030-wo11-acceptance-report.md)。
+- 状态：既有 15 条生命周期、账本、恢复、工具、Feature、装配和 Binding 规则已完成其既定范围；消息块规则已按 V8「Session 内只追加、代间自由编排」修订，WO-14 已验证 Core 持久化契约，实际宿主决策接入待 WO-15。模型与证据见[模型矩阵](../plans/2026-12-27-agentdev-030-tla-model-matrix.md)、[WO-08 验收报告](agentdev-030-wo08-acceptance-report.md)和 [WO-14 验收报告](agentdev-030-wo14-acceptance-report.md)；[WO-11 报告](agentdev-030-wo11-acceptance-report.md)只记录旧全局过滤语义。
 
 本文档把上位 ADR 的架构不变量整理为可执行的性质卡片。它不定义具体表结构，也不把当前实现当成契约。每张卡片都必须在实现后补充测试文件、模型配置、结果和提交引用。
 
@@ -163,7 +163,7 @@
 - **反例**：重启后同一已提交块的身份变化，或两个 Thread 通过可变 block 共享状态。
 - **依据**：AgentDevClaw ADR-0079 D11；消息块缺口调查 §5。
 - **测试层级**：TLA+ 或参考模型、实现性质测试、长链路恢复。
-- **状态**：历史语义见 WO-10/11；新编排实施验收待 WO-14。
+- **状态**：`verified`（WO-14 不变正文、重复与跨线程拒绝、重开与修改隔离；WO-11 的旧状态语义已替代）。
 
 ### INV-017：Session 内只追加，Session 间独立编排
 
@@ -171,21 +171,21 @@
 - **输入域**：生成、追加、接续、取舍重排、折叠摘要、恢复与分支。分支是另一个 Thread，不共享可变事实。
 - **反例**：同一代用退役或数组改写实现 `[A,B,C] → [A,D,C]`；重开改变 head 顺序；接续失败只剩部分新序列。
 - **依据**：[ADR-0002](../adr/0002-thread-owned-persistence-agentdev-030.md)、[编排契约](agentdev-030-session-arrangement.md)。
-- **状态**：`accepted`，TLA 基线与故障对照已测；实现待 WO-14/15。
+- **状态**：`verified`（TLA V8；WO-14 生成式参考模型、固定 `[A,B,C]→[A,D,C]→[B,C]`、恢复及真实进程故障；宿主实际请求由 WO-15 验收）。
 
 ### INV-018：来源关系守恒且不等于位置
 
 - **规则**：派生块声明本 Thread 更早已提交来源，来源非空无重复；折叠块 D 可来源于 B 并位于 `[A,D,C]` 的第二位。未选入新编排不代表旧块被删除。
 - **反例**：悬空、循环、跨 Thread 来源；以来源关系覆盖策略指定的顺序。
 - **依据**：[ADR-0002](../adr/0002-thread-owned-persistence-agentdev-030.md)、[编排契约](agentdev-030-session-arrangement.md)。
-- **状态**：`accepted`，TLA 基线与故障对照已测；实现待 WO-14。
+- **状态**：`verified`（TLA V8；WO-14 悬空、跨线程、重复身份与同方案互引拒绝、派生正文来源测试）。
 
 ### INV-019：决策精确回指请求时的编排
 
 - **规则**：请求固定 Session 与账本位置；决策可后写，但必须引用该位置。独立回放必须得到模型调用入口实收的完整有序正文，不是集合或最终回执时的视图。输入并发接纳也不能扩大已固定请求的上下文。
 - **反例**：请求期间新增输入或工具结果进入自己的前缀；把 `[A,D,C]` 回放成 `[A,C,D]`；响应后取最新位置；失败编造成功交付。
 - **依据**：[ADR-0002](../adr/0002-thread-owned-persistence-agentdev-030.md)、[编排契约](agentdev-030-session-arrangement.md)。
-- **状态**：TLA 基线与故障对照已测；真实宿主调用和恢复待 WO-15，尚非 `verified`。
+- **状态**：Core 编排和请求切点校验已由 WO-14 验证；模型调用入口实收正文与恢复后的完整闭环待 WO-15，尚非 `verified`。
 
 ## 6. 装配与观察
 
@@ -221,9 +221,9 @@
 
 ## 7. 性质覆盖矩阵
 
-> **阶段收口**：WO-08 完成生命周期、账本、恢复、工具、Feature 状态、装配、Binding 和官方包的既定范围；WO-10/WO-11 完成 ContextBlock 身份、来源关系、Session surface、接续/精简/恢复/分支长链路与进程故障证据。INV-016 至 INV-019 已标记 `verified`。真实供应商适配、物理后端和 Claw 产品层仍属后续阶段。
+> **阶段状态**：WO-08 完成既有控制与生命周期范围；WO-14 按 V8 完成不可变正文、Session 只追加与代间编排。WO-10/11 的全局过滤验收已被替代。INV-019 的宿主实发证据仍待 WO-15；真实供应商适配、物理后端和 Claw 产品层不在当前阶段。
 
-下表的模型列只列已经检查的抽象关系，范围见[模型矩阵](../plans/2026-12-27-agentdev-030-tla-model-matrix.md)。右侧是实现测试和后续测试任务，工单见[派发包](../dispatch/agentdev-030-work-order-bundle.md)，场景号对应验证计划 V6/V7。模型结果不单独证明实现；INV-016 至 INV-019 的 `verified` 结论同时依据 WO-10/WO-11 的实现、独立判据、长链路和进程故障证据。
+下表的模型列只列已经检查的抽象关系，范围见[模型矩阵](../plans/2026-12-27-agentdev-030-tla-model-matrix.md)。实现证据见 [WO-14 验收报告](agentdev-030-wo14-acceptance-report.md)与 [WO-15 工单](../dispatch/agentdev-030-session-arrangement.md)；模型结果不单独证明实现。
 
 > WO-01 最小事件契约、WO-02 可重启事件存储/快照/故障证据与 WO-03 Session succession 原子协议、重开收口、快照格式 v2 及限制见 [Thread-Owned 事件与存储契约](agentdev-030-thread-owned-event-contract.md)。WO-03 已提供 INV-002、003、009 的 Core 侧纯函数、真实账本/快照/重放（含 `successionId` Thread 内一次尝试唯一与重开后不可重用）、独立 fast-check、固定回归、竞争唯一胜者与真实子进程屏障崩溃证据，可用于 V6 场景 1、2 的局部实现证据；但仍不改变下表性质卡片状态，也不提前标记 `verified`：WO-06（Binding/branch）与 WO-08 长链路复验仍待后续工单。
 
@@ -250,10 +250,10 @@
 | INV-013 | HistoricalDecision：有效 revision 与历史稳定 | 单独变更声明、实现、行为或 AX，按预期差异检查历史 | WO-05 / 5 |
 | INV-014 | 未建模：Hook 结果需观察真实调用链 | 检查允许、拒绝、改写、异常与目标决策或调用的关联，排除纯观察 | WO-05 / 5 |
 | INV-015 | 未建模：通知与游标需真实适配器 | 通知丢失、乱序和重复后按事实位置对账，不重复执行业务 | WO-06、07 / 7 |
-| INV-016 | MessageBlocks：StableIdentity | 重启、接续和分支后同一事实保持 blockId，派生块使用新身份 | WO-10 / V7 |
-| INV-017 | MessageBlocks：DecisionReconstructible（决策时可见集合可重建） | 从事实重建顺序、可见性和角色投影，供应商编译只消费该 surface | WO-10、11 / V7 |
-| INV-018 | MessageBlocks：OriginAcyclic（单 Thread 内来源更早提交） | 摘要、折叠和替代保留 derivedFrom，拒绝跨 Thread 或循环来源 | WO-10、11 / V7 |
-| INV-019 | MessageBlocks：DecisionReconstructible（决策记录前缀，重建结果与期望集合相等） | 决策同时回指实际消息 surface、Feature state refs 和 CompositionRevision | WO-10、11 / V7 |
+| INV-016 | MessageBlocks V8：StableIdentity、ReplayExact | 不可变块身份与正文，重开和调用方修改不改变事实 | WO-14 / V8 |
+| INV-017 | MessageBlocks V8：Arrangement | 同代只追加、换代整份替换、旧代只读且可指定历史前缀读取 | WO-14 / V8 |
+| INV-018 | MessageBlocks V8：OriginAcyclic | 来源仅为本 Thread 更早已提交块，派生与新位置分别表达 | WO-14 / V8 |
+| INV-019 | MessageBlocks V8：DecisionReconstructible、RequestCut | Core 校验实际请求切点与完整顺序；宿主实发和恢复证据待 WO-15 | WO-14（Core）/ WO-15 / V8 |
 
 > WO-07 官方运行包接入的公共宿主装配、逐包真实接入、加载来源/重连结果与剩余限制见 [官方运行包接入契约与逐包矩阵](agentdev-030-official-package-contract.md)。WO-07 提供 Core `ThreadHost` / `assembleThreadHost` 与全部 workspace 包的 build/严格 typecheck/官方契约测试、共享生命周期 fast-check、受控并发与本地确定性替身证据，可作为 V6 场景 8 的包级实现证据；但未执行 WO-08 全场景长链路复验与 TLC 复跑，不变量卡片状态仍保持 `confirmed`，不提前标记 `verified`。
 

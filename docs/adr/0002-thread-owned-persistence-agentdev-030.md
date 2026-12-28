@@ -1,7 +1,7 @@
 # ADR-0002：Thread-Owned Persistence 作为 AgentDev 0.3.0 内核契约
 
 - 日期：2026-12-27
-- 状态：Proposed；下述 Session 规则已裁决，实施状态见 [WO-14/15](../dispatch/agentdev-030-session-arrangement.md)。WO-11 是旧全局过滤语义的历史验收。
+- 状态：Proposed；Session 规则已裁决，WO-14 已验收持久化契约，宿主请求接入待 WO-15；实施状态见 [WO-14 验收报告](../reference/agentdev-030-wo14-acceptance-report.md)。WO-11 是旧全局过滤语义的历史验收。
 - 范围：AgentDev Core、官方运行包和 Core 公共契约
 - 上位文档：[AgentDevClaw-0.3.0 ADR-0079](../../../AgentDevClaw-0.3.0/docs/adr/0079-thread-owned-persistence-agentdev-030.md)
 

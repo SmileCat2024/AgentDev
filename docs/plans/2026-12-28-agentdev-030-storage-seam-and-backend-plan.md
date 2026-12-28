@@ -1,7 +1,7 @@
 # AgentDev 0.3.0 逻辑存储与物理后端收敛计划
 
 - 日期：2026-12-28
-- 状态：WO-12 已实施并完成验收（逻辑存储 seam、当前文件 Adapter 与物理基准见 [WO-12 验收报告](../reference/agentdev-030-wo12-acceptance-report.md)）；物理后端替换与 Feature 状态正文外置仍未决定
+- 状态：WO-12 已完成逻辑存储 seam（见 [WO-12 验收报告](../reference/agentdev-030-wo12-acceptance-report.md)）；2026-12-28 裁决物理后端改为每 Thread 一个 JSONL 日志（WO-16 待实施，见 [JSONL 物理后端调查](../investigations/2026-12-28-agentdev-030-jsonl-physical-backend.md)）；Feature 状态正文外置仍未决定
 - 前置调查：[逻辑存储与物理存储边界调查](../investigations/2026-12-28-agentdev-030-logical-physical-storage-gap.md)
 - 关联 ADR：[ADR-0002](../adr/0002-thread-owned-persistence-agentdev-030.md)
 
@@ -29,10 +29,13 @@
 - 物理布局、临时文件、压缩和批处理；
 - 物理损坏的检测和向逻辑层映射错误。
 
+### 已裁决的物理后端（2026-12-28）
+
+- 当前物理后端采用每 Thread 一个仅追加 `events.jsonl`（每行一条事实）加独立 `projection.json` 缓存；不再保留每事实一个文件。根格式代际升为 5，旧代际拒绝且不迁移。实现方式沿用 DeepSeek Harness `session-persistence-jsonl` 的物化、追加回滚、内核写锁与尾部恢复做法，见 [JSONL 物理后端调查](../investigations/2026-12-28-agentdev-030-jsonl-physical-backend.md)。
+- 逻辑契约与 `ThreadStoreAdapter` 五个语义操作不变；SQLite、压缩、格式迁移链、批量 flush 和投影水位加速仍不引入。
+
 ### 不在本阶段决定
 
-- JSONL、SQLite 或其他具体后端；
-- 单写者租约、跨进程锁或批量 flush；
 - 投影缓存的水位加速；
 - Feature 状态正文外置；
 - 旧物理格式迁移。
@@ -107,6 +110,7 @@
 1. WO-10：消息块逻辑契约与 Session surface；
 2. WO-11：消息块与接续/精简/恢复/分支长链路；
 3. WO-12：逻辑 Thread 存储接口与当前文件 Adapter 解耦，并按真实数据规模做物理基准（已完成，见 [WO-12 验收报告](../reference/agentdev-030-wo12-acceptance-report.md)）；
-4. WO-13：Claw 隔离 API 探针。
+4. WO-13：Claw 隔离 API 探针（已完成，见 AgentDevClaw 的探针报告）。
+5. WO-16：按 DSH 对照把物理后端替换为每 Thread 一个 JSONL 日志（待实施，见[工单包](../dispatch/agentdev-030-work-order-bundle.md)）。
 
-WO-10/WO-11 完成前不派发 WO-13。WO-12 是否实施后端替换或 Feature 状态正文外置，必须以实际基准和接入需求为依据；不应改变已经确认的 Thread 所有权、消息块逻辑契约和生命周期不变量。
+WO-10/WO-11 完成前不派发 WO-13。物理后端已裁决采用 JSONL（2026-12-28），但不得改变已经确认的 Thread 所有权、消息块逻辑契约和生命周期不变量；Feature 状态正文是否外置仍按实际证据另行决定。

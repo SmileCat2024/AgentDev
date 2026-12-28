@@ -4,8 +4,8 @@
 - 工单：WO-12
 - 分支：`0.3.0-thread-owned-persistence`
 - 起点提交：`edcb37d`（工作区改动由派发方验收后提交；本工单未 commit / push）
-- 状态：已实施并通过验证；物理后端替换与 Feature 状态正文外置未决定
-- 范围：AgentDev Core 的 Thread-Owned 逻辑存储 seam、当前目录文件 Adapter 与合成规模物理基准
+- 状态：已实施并通过验证；本文“物理后端替换未决定”是当时结论，2026-12-28 已裁决改为每 Thread 一个 JSONL 日志（WO-16，见 [JSONL 物理后端调查](../investigations/2026-12-28-agentdev-030-jsonl-physical-backend.md)）；Feature 状态正文外置仍未决定
+- 范围：AgentDev Core 的 Thread-Owned 逻辑存储 seam、当时的目录文件 Adapter 与合成规模物理基准
 
 ## 1. 验收结论
 

@@ -2,9 +2,9 @@
 
 - 适用仓库：`D:\code\AgentDev-0.3.0`
 - 上位契约：AgentDevClaw-0.3.0 `docs/adr/0079-thread-owned-persistence-agentdev-030.md`
-- 工单状态：WO-01 至 WO-12 已完成 AgentDev Core 既定范围，WO-13 已完成 Claw 隔离 API 探针；Feature 状态、装配历史、工具三态、Binding、消息块逻辑闭环、逻辑存储 seam 与当前文件 Adapter 基准，以及公共契约在 Claw 宿主的隔离可调用性已有实现与验证证据（WO-13 报告：AgentDevClaw-0.3.0 `docs/reference/claw-wo13-thread-owned-api-probe-report.md`）。真实供应商适配、物理后端替换决定和 Claw Thread-Owned 产品接入仍未完成。
-- 规则：每个工单完成后先做阶段验收，再开放依赖它的下一工单；WO-10/WO-11 已完成消息块 Core 逻辑契约与长链路，WO-12 已完成逻辑存储 seam 与物理基准（未决定后端替换或 Feature 状态正文外置），WO-13 已完成 Claw 隔离 API 探针（仅证明公共契约可从 Claw 宿主调用，不等于产品接入）；在真实供应商适配和 Claw Thread-Owned 产品接入完成前，不进入 Claw Thread-Owned 实际运行链路。
-- 后续路线：[消息块缺口调查](../investigations/2026-12-28-agentdev-030-message-block-gap.md) → 消息块契约与验证计划；[逻辑存储与物理后端收敛计划](../plans/2026-12-28-agentdev-030-storage-seam-and-backend-plan.md) 已完成 WO-12 阶段（[WO-12 验收报告](../reference/agentdev-030-wo12-acceptance-report.md)），后端替换与 Feature 状态正文外置仍按实际证据决定
+- 工单状态：WO-01 至 WO-15 已完成 AgentDev Core 既定范围，WO-13 已完成 Claw 隔离 API 探针；Feature 状态、装配历史、工具三态、Binding、消息块逻辑闭环、Session 编排、逻辑存储 seam 与当时文件 Adapter 基准、以及公共契约在 Claw 宿主的隔离可调用性已有实现与验证证据（WO-13 报告：AgentDevClaw-0.3.0 `docs/reference/claw-wo13-thread-owned-api-probe-report.md`）。WO-16（JSONL 物理后端）待实施。真实供应商适配和 Claw Thread-Owned 产品接入仍未完成。
+- 规则：每个工单完成后先做阶段验收，再开放依赖它的下一工单；WO-10/WO-11 已完成消息块 Core 逻辑契约与长链路，WO-12 已完成逻辑存储 seam 与物理基准，WO-13 已完成 Claw 隔离 API 探针（仅证明公共契约可从 Claw 宿主调用，不等于产品接入），WO-14/WO-15 已完成不可变消息正文、Session 编排与宿主请求闭环；WO-16 按 [JSONL 物理后端调查](../investigations/2026-12-28-agentdev-030-jsonl-physical-backend.md) 替换物理 Adapter。在真实供应商适配和 Claw Thread-Owned 产品接入完成前，不进入 Claw Thread-Owned 实际运行链路。
+- 后续路线：[消息块缺口调查](../investigations/2026-12-28-agentdev-030-message-block-gap.md) → 消息块契约与验证计划；[逻辑存储与物理后端收敛计划](../plans/2026-12-28-agentdev-030-storage-seam-and-backend-plan.md) 已完成 WO-12，物理后端按 2026-12-28 裁决改为 JSONL（WO-16）；Feature 状态正文外置仍按实际证据决定
 
 ## 共用验收入口
 
@@ -23,6 +23,7 @@
 | WO-10 | 消息块参考模型与契约测试 | block 身份、来源关系和 Session surface 可重建；不做编辑体验 |
 | WO-11 | 消息块长链路与接续测试 | 接续、精简、恢复、分支和编译失败保持 surface 可回指 |
 | WO-12 | 逻辑存储 seam 与物理基准 | 已完成；证据见 [WO-12 验收报告](../reference/agentdev-030-wo12-acceptance-report.md)（基准未证明必须改变物理后端） |
+| WO-16 | 不适用（物理 Adapter） | JSONL Adapter 行为测试、并发/崩溃锁释放测试、撕裂尾恢复测试、根代际 5 测试与基准对比 |
 
 ## WO-10：消息块逻辑契约与 Session surface
 
@@ -86,6 +87,39 @@
 **目标**：将逻辑 Thread Store 与当前文件 Adapter 解耦，并基于真实数据规模决定是否需要后端替换或 Feature 状态正文外置。
 
 **约束**：不提前新增 `stateRef`、`stateDigest` 或通用迁移框架；不改变已确认的消息块、Feature 状态和生命周期语义。
+
+## WO-16：JSONL 物理后端替换（照 DeepSeek Harness 做法）
+
+**状态**：待实施。
+
+**目标**：把 Thread 物理存储从“每条事实一个文件”替换为每 Thread 一个仅追加 `events.jsonl` 日志；持久化做法沿用 DeepSeek Harness `session-persistence-jsonl`（见[JSONL 物理后端调查](../investigations/2026-12-28-agentdev-030-jsonl-physical-backend.md)）。逻辑事实契约、`ThreadStoreAdapter` 五个语义操作、消息块/Session 编排、Feature 状态与 Runtime 语义不变。
+
+**前置材料**：`docs/investigations/2026-12-28-agentdev-030-jsonl-physical-backend.md`、ADR-0002、`docs/plans/2026-12-28-agentdev-030-storage-seam-and-backend-plan.md`、WO-12 验收报告。
+
+**范围**：
+
+- 物理布局：`<rootDir>/storage-root.json`（`formatGeneration = 5`）、`<rootDir>/threads/thread-<sha256(threadId)>/events.jsonl`（每行一条 `JSON.stringify(fact) + "\n"`，`position` 升序，无 header 行）、`projection.json`（独立快照缓存）。不再存在 `events/<position>.json` 或每事实文件；临时文件只在原子物化/快照替换时短暂存在。
+- 用 `JsonlThreadStoreAdapter` / `openJsonlThreadStore` 替换 `FileThreadStoreAdapter` / `openFileThreadStore`，同步更新仓库内调用方、测试夹具与 AgentDevClaw 隔离探针 `scripts/probes/thread-owned-claw-probe.mjs`。
+- 首次物化：惰性创建；临时文件写入并 `fsync`，不覆盖地原子发布（沿用已验收的硬链接/原子发布思路），清理临时文件并同步目录；并发物化竞争失败方返回 `false` 走逻辑层重读。
+- 常规追加：写锁内以追加模式打开，记录追加前字节长度，写完整行并 `fsync`；写/同步失败时截断回追加前长度并 `fsync` 后抛错。追加前在锁内核对日志尾：目标 position 已占用或不衔接则返回 `false`。
+- 跨进程写锁：每 Thread 一个内核持有的独占锁，无过期，持有进程退出或崩溃后立即释放，读者不参与。Windows 用 Node 内置 `net` 的命名管道（`\\.\pipe\agentdev-thread-lock-<哈希>`），Linux 用 abstract Unix socket（`\0agentdev-thread-lock-<哈希>`）；锁名由规范化日志路径哈希派生。锁只覆盖单次 append 临界区（含首次物化与尾部修复），因为 Adapter 无 `close()` 且同进程存在多个 store 实例。锁忙时短暂退避重试，不设过期抢占；其他平台不得退化为崩溃后残留的目录锁，需显式处理或报告阻塞。
+- 读取：文件不存在返回空数组；末尾没有换行符的残片视为未提交的 torn tail 并忽略；写路径取得锁后先截断 torn tail 再追加。完整行 JSON 非法、字段非法、position 不连续、跨 Thread 等仍按现有严格契约报 `corrupted_ledger`。不引入 DSH 的 `turn/end` 恢复容错。
+- 根标记 `formatGeneration` 升为 5；旧代际 4、未知代际、非法标记、无标记非空根仍拒绝且不改写；不写迁移。
+- 测试支撑：`file-store-test-support.ts` 改为 JSONL 语义（重写/删除第 N 行、追加半行残片、截断尾部、数行数、读原始字节、根标记与快照操作）；既有测试文件中直接依赖文件名的断言改成语义断言，不得删除或弱化缺号/重复键/跨线程/附加字段/坏 JSON/快照失效等断言。守卫白名单与禁用模式同步更新（只允许新 Adapter 与新测试支撑知道 `events.jsonl`）。
+- 基准脚本 `scripts/benchmark-thread-owned-store.ts` 的造数改为直接写合法 JSONL 行，复跑并记录文件数与耗时对比。
+
+**明确不做**：不引入 zstd、格式迁移链、实时批处理/显式 flush 屏障、SQLite、header 行；不改逻辑层、事件 envelope、消息块、Feature 状态正文内嵌方式、Runtime generation、Claw 产品接入；不新增 `stateRef`/`stateDigest`。
+
+**必须验证**：
+
+- 既有受控 Thread-Owned 全量回归通过（含多进程并发测试）；Core typecheck、build；官方包测试按既有入口通过；Claw 探针通过。
+- 同一 Thread 多写者（进程/worker）并发提交：只有一个位置胜者，最终日志行完整合法、position 连续无交错；持有锁的进程被杀后另一进程可立即取得锁并继续追加。
+- 撕裂尾：无换行残片读取时忽略、下一次追加前截断修复；完整损坏行仍报 `corrupted_ledger`。
+- 首次物化不覆盖已有日志；追加失败回滚不留下半行。
+- 根代际 5 的初始化与拒绝规则；旧代际 4 根拒绝且不改写。
+- 基准对比：同规模事实下文件数由 N+2 降到常数（每 Thread 日志 + 快照）；记录新耗时，明确逻辑层全量读前缀仍是 O(N)。
+
+**退出证据**：新增/修改测试文件与逐项通过结果、并发与崩溃锁释放测试证据、根代际测试、基准前后对比、Claw 探针结果、未覆盖边界（含锁实现的平台边界）。
 
 ## WO-01：建立 Core 事实模型和事件边界
 

@@ -11,7 +11,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { openFileThreadStore, rebuildFrameworkControlProjection } from '../../src/core/thread-owned/index.js';
+import { openJsonlThreadStore, rebuildFrameworkControlProjection } from '../../src/core/thread-owned/index.js';
 import type {
   EventEnvelope,
   ThreadEventCommitRequest,
@@ -160,7 +160,7 @@ describe('thread-owned event store properties (WO-02)', () => {
         const support = createFileStoreTestSupport(root);
         const run = runValidHistory(script);
         const records = run.records;
-        let store = openFileThreadStore({ rootDir: root });
+        let store = openJsonlThreadStore({ rootDir: root });
         // 先走公共读取入口初始化当前代际存储根标记，再模拟提交前缓存损坏/伪造。
         expect(await store.readCommittedPrefix(THREAD_A)).toEqual([]);
         const committedPrefix: EventEnvelope[] = [];
@@ -172,7 +172,7 @@ describe('thread-owned event store properties (WO-02)', () => {
           const plan = script.plans[index % script.plans.length];
 
           if (plan.restart) {
-            store = openFileThreadStore({ rootDir: root });
+            store = openJsonlThreadStore({ rootDir: root });
           }
 
           // 提交前破坏/替换缓存：提交路径不得读取快照授权写入。
@@ -180,7 +180,7 @@ describe('thread-owned event store properties (WO-02)', () => {
 
           let committedFact: EventEnvelope;
           if (plan.crashAfterPublish) {
-            const crashing = openFileThreadStore({
+            const crashing = openJsonlThreadStore({
               rootDir: root,
               commitBarrier(phase) {
                 if (phase === 'after-publish') {
@@ -215,7 +215,7 @@ describe('thread-owned event store properties (WO-02)', () => {
 
           committedPrefix.push(committedFact);
           cards.push({ request: record.request, fact: committedFact });
-          expect(await support.listEventFileNames(THREAD_A)).toHaveLength(committedPrefix.length);
+          expect(await support.readEventPositions(THREAD_A)).toHaveLength(committedPrefix.length);
           expect(await store.readCommittedPrefix(THREAD_A)).toEqual(committedPrefix);
 
           if (plan.retryDuplicate) {
@@ -225,14 +225,14 @@ describe('thread-owned event store properties (WO-02)', () => {
               eventId: `${card.request.eventId}-retry-${index}`,
               expectedPosition: 1,
             } as ThreadEventCommitRequest;
-            const beforeFiles = await support.listEventFileNames(THREAD_A);
+            const beforeFiles = await support.readEventPositions(THREAD_A);
             const retried = await store.commit(retryRequest);
             expect(retried.status).toBe('duplicate');
             if (retried.status === 'duplicate') {
               expect(retried.fact).toEqual(card.fact);
               expect(retried.projection).toEqual(oracleProjection(committedPrefix));
             }
-            expect(await support.listEventFileNames(THREAD_A)).toEqual(beforeFiles);
+            expect(await support.readEventPositions(THREAD_A)).toEqual(beforeFiles);
             reached.duplicates += 1;
           }
 
@@ -290,8 +290,8 @@ describe('thread-owned event store properties (WO-02)', () => {
         }
 
         expect(await store.readCommittedPrefix(THREAD_A)).toEqual(run.prefix);
-        expect(await support.listEventFileNames(THREAD_A)).toEqual(
-          run.prefix.map((_, index) => `${index + 1}.json`),
+        expect(await support.readEventPositions(THREAD_A)).toEqual(
+          run.prefix.map((_, index) => index + 1),
         );
         expect(await store.readProjection(THREAD_A)).toEqual(oracleProjection(run.prefix));
         expect(await store.readProjection(THREAD_A)).toEqual(

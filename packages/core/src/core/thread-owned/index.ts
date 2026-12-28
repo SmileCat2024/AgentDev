@@ -142,13 +142,13 @@ export type {
 } from './store.js';
 
 export {
-  FileThreadStoreAdapter,
-  openFileThreadStore,
-} from './file-store-adapter.js';
+  JsonlThreadStoreAdapter,
+  openJsonlThreadStore,
+} from './jsonl-store-adapter.js';
 export type {
-  FileThreadStoreAdapterOptions,
-  OpenFileThreadStoreOptions,
-} from './file-store-adapter.js';
+  JsonlThreadStoreAdapterOptions,
+  OpenJsonlThreadStoreOptions,
+} from './jsonl-store-adapter.js';
 
 export {
   planSuccessionSettlementAfterReopen,

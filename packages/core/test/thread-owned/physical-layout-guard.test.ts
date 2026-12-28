@@ -1,7 +1,7 @@
 /**
- * WO-12 守卫：逻辑调用方、官方包与测试不得引用 Thread Store 的文件物理布局。
+ * WO-12 / WO-16 守卫：逻辑调用方、官方包与测试不得引用 Thread Store 的文件物理布局。
  *
- * 允许知道物理布局的只有文件 Adapter 实现（file-store-adapter.ts）与文件
+ * 允许知道物理布局的只有 JSONL Adapter 实现（jsonl-store-adapter.ts）与文件
  * Adapter 专项测试支撑（file-store-test-support.ts）；其余源码与测试必须只通过
  * 逻辑接口或 Adapter 语义操作工作。
  */
@@ -16,7 +16,7 @@ const repoRoot = resolve(here, '..', '..', '..', '..');
 const packagesRoot = join(repoRoot, 'packages');
 
 const ALLOWED_PHYSICAL_FILES = new Set([
-  'packages/core/src/core/thread-owned/file-store-adapter.ts',
+  'packages/core/src/core/thread-owned/jsonl-store-adapter.ts',
   'packages/core/test/thread-owned/file-store-test-support.ts',
   'packages/core/test/thread-owned/physical-layout-guard.test.ts',
 ]);
@@ -24,8 +24,11 @@ const ALLOWED_PHYSICAL_FILES = new Set([
 const THREAD_OWNED_SPECIFIC_PATTERNS: readonly { readonly label: string; readonly pattern: RegExp }[] = [
   { label: 'layoutFor', pattern: /\blayoutFor\b/ },
   { label: 'snapshotFile', pattern: /\bsnapshotFile\b/ },
+  { label: 'eventsFile', pattern: /\beventsFile\b/ },
   { label: 'eventsDir', pattern: /\beventsDir\b/ },
+  { label: 'events.jsonl', pattern: /events\.jsonl/ },
   { label: 'threadDir', pattern: /\bthreadDir\b/ },
+  { label: 'jsonlThreadStoreLayout', pattern: /\bjsonlThreadStoreLayout\b/ },
   { label: 'projection.json', pattern: /projection\.json/ },
   { label: 'storage-root.json', pattern: /storage-root\.json/ },
   { label: 'ThreadEventStoreLayout', pattern: /\bThreadEventStoreLayout\b/ },
@@ -83,17 +86,17 @@ async function scan(
       if (pattern.test(content)) hits.push(label);
     }
     if (
-      /(?:import|export)[^;\n]*from\s+['"][^'"]*file-store-adapter(?:\.js)?['"]/.test(content)
+      /(?:import|export)[^;\n]*from\s+['"][^'"]*(?:jsonl|file)-store-adapter(?:\.js)?['"]/.test(content)
       && !relativePath.endsWith('/index.ts')
     ) {
-      hits.push('direct file-store-adapter import');
+      hits.push('direct jsonl-store-adapter import');
     }
     if (hits.length > 0) violations.set(relativePath, hits);
   }
   return violations;
 }
 
-describe('thread store physical layout guard (WO-12)', () => {
+describe('thread store physical layout guard (WO-12 / WO-16)', () => {
   it('keeps logical callers and official packages free of physical layout references', async () => {
     const files = await listFilesUnder(
       join(packagesRoot, 'core', 'src', 'core', 'thread-owned'),

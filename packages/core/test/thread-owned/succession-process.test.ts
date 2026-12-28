@@ -19,7 +19,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
   ThreadEventStore,
-  openFileThreadStore,
+  openJsonlThreadStore,
   rebuildFrameworkControlProjection,
 } from '../../src/core/thread-owned/index.js';
 import type {
@@ -220,8 +220,8 @@ function resultOf(message: WorkerMessage): ThreadEventCommitResult {
   return message.result;
 }
 
-async function listEventFiles(rootDir: string): Promise<string[]> {
-  return await createFileStoreTestSupport(rootDir).listEventFileNames(THREAD_A);
+async function readEventPositions(rootDir: string): Promise<number[]> {
+  return await createFileStoreTestSupport(rootDir).readEventPositions(THREAD_A);
 }
 
 /**
@@ -229,7 +229,7 @@ async function listEventFiles(rootDir: string): Promise<string[]> {
  * ready -> input(in-2)。返回推进 head 所需的最后位置与请求。
  */
 async function seedReadySuccession(rootDir: string) {
-  const store = openFileThreadStore({ rootDir });
+  const store = openJsonlThreadStore({ rootDir });
   const facts: EventEnvelope[] = [];
   facts.push(
     committed(
@@ -341,16 +341,16 @@ describe('thread-owned succession process barriers (WO-03)', () => {
     await worker.kill();
     await worker.waitExit();
 
-    const reopened = openFileThreadStore({ rootDir: root });
+    const reopened = openJsonlThreadStore({ rootDir: root });
     const prefix = await reopened.readCommittedPrefix(THREAD_A);
     expect(prefix).toEqual(seed.facts);
-    expect(await listEventFiles(root)).toEqual([
-      '1.json',
-      '2.json',
-      '3.json',
-      '4.json',
-      '5.json',
-      '6.json',
+    expect(await readEventPositions(root)).toEqual([
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
     ]);
     const recovered = await reopened.recoverProjection(THREAD_A);
     expect(recovered.snapshotStatus).toBe('hit');
@@ -397,14 +397,14 @@ describe('thread-owned succession process barriers (WO-03)', () => {
         historicalSessionIds: [],
       });
     }
-    expect(await listEventFiles(root)).toEqual([
-      '1.json',
-      '2.json',
-      '3.json',
-      '4.json',
-      '5.json',
-      '6.json',
-      '7.json',
+    expect(await readEventPositions(root)).toEqual([
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
     ]);
 
     // 旧 attempt 已失败收口，迟到提交同一推进请求也不能悄悄复活候选。
@@ -414,7 +414,7 @@ describe('thread-owned succession process barriers (WO-03)', () => {
         expectedPosition: 8,
       } as ThreadEventCommitRequest),
     ).toMatchObject({ status: 'rejected', reason: 'succession_not_active' });
-    expect(await listEventFiles(root)).toHaveLength(7);
+    expect(await readEventPositions(root)).toHaveLength(7);
 
     // 进程重开并收口后，已用 successionId 不能以新键重用（含不同候选）。
     for (const candidateSessionId of ['s1', 's2']) {
@@ -458,7 +458,7 @@ describe('thread-owned succession process barriers (WO-03)', () => {
     await worker.kill();
     await worker.waitExit();
 
-    const reopened = openFileThreadStore({ rootDir: root });
+    const reopened = openJsonlThreadStore({ rootDir: root });
     const prefix = await reopened.readCommittedPrefix(THREAD_A);
     expect(prefix).toHaveLength(7);
     expect(prefix[6]).toMatchObject({
@@ -560,20 +560,20 @@ describe('thread-owned succession process barriers (WO-03)', () => {
       expect(result).toMatchObject({ status: 'rejected', reason: 'out_of_order' });
     }
 
-    const reopened = openFileThreadStore({ rootDir: root });
+    const reopened = openJsonlThreadStore({ rootDir: root });
     const prefix = await reopened.readCommittedPrefix(THREAD_A);
     expect(prefix).toHaveLength(7);
     expect(prefix.slice(0, 6)).toEqual(seed.facts);
     const winnerFact = winners[0].status === 'committed' ? winners[0].fact : null;
     expect(prefix[6]).toEqual(winnerFact);
-    expect(await listEventFiles(root)).toEqual([
-      '1.json',
-      '2.json',
-      '3.json',
-      '4.json',
-      '5.json',
-      '6.json',
-      '7.json',
+    expect(await readEventPositions(root)).toEqual([
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
     ]);
     const projection = await reopened.readProjection(THREAD_A);
     expect(projection).toMatchObject({

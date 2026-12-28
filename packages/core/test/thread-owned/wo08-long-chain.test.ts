@@ -17,7 +17,7 @@ import {
   ThreadBindings,
   ThreadCursorReconciler,
   ThreadEventStore,
-  openFileThreadStore,
+  openJsonlThreadStore,
   ThreadFeatureComposition,
   ThreadRuntime,
   assembleThreadHost,
@@ -74,7 +74,7 @@ async function expectCommitted(result: { status: string; reason?: string; messag
 describe('WO-08 V6 long-chain acceptance', () => {
   it('V6-1 连续接续保持同一 Runtime 与 Thread，交接输入可消费、外部结果延后交付且 Binding 不重复', async () => {
     const root = await roots.make('agentdev-wo08-v61-');
-    const store = openFileThreadStore({ rootDir: root });
+    const store = openJsonlThreadStore({ rootDir: root });
     const threadId = 'thread-wo08-v61';
     await createThread(store, { threadId, sessionId: 's0', generation: 1 });
 
@@ -407,7 +407,7 @@ describe('WO-08 V6 long-chain acceptance', () => {
 
   it('V6-4 状态来源回指：错误 scope/缺来源拒绝、缺父版本与迁移失败显式降级、无状态可区分', async () => {
     const root = await roots.make('agentdev-wo08-v64-');
-    const store = openFileThreadStore({ rootDir: root });
+    const store = openJsonlThreadStore({ rootDir: root });
     const threadId = 'thread-wo08-v64';
     await createThread(store, { threadId, sessionId: 's0', generation: 1 });
 
@@ -653,7 +653,7 @@ describe('WO-08 V6 long-chain acceptance', () => {
 
   it('V6-5 装配四维身份、热重载失败回退与 Hook 行为关联（含纯观察不落事实）', async () => {
     const root = await roots.make('agentdev-wo08-v65-');
-    const store = openFileThreadStore({ rootDir: root });
+    const store = openJsonlThreadStore({ rootDir: root });
     const threadId = 'thread-wo08-v65';
     await createThread(store, { threadId, sessionId: 's0', generation: 1 });
 
@@ -913,7 +913,7 @@ describe('WO-08 V6 long-chain acceptance', () => {
 
   it('V6-6 分支拥有独立身份/head/Inbox/状态/执行权，外部结果只路由到正确 Binding 接收者', async () => {
     const root = await roots.make('agentdev-wo08-v66-');
-    const store = openFileThreadStore({ rootDir: root });
+    const store = openJsonlThreadStore({ rootDir: root });
     const rootThread = 'thread-wo08-v66-root';
     const branchThreadId = 'thread-wo08-v66-branch';
     await createThread(store, { threadId: rootThread, sessionId: 's0', generation: 1 });
@@ -1300,7 +1300,7 @@ describe('WO-08 V6 long-chain acceptance', () => {
 
   it('V6-7 断线、重复、乱序与丢弃通知按游标对账，重连不重复执行业务', async () => {
     const root = await roots.make('agentdev-wo08-v67-');
-    const store = openFileThreadStore({ rootDir: root });
+    const store = openJsonlThreadStore({ rootDir: root });
     const threadId = 'thread-wo08-v67';
     await createThread(store, { threadId, sessionId: 's0', generation: 1 });
 
@@ -1456,7 +1456,7 @@ describe('WO-08 V6 long-chain acceptance', () => {
       const through3 = prefix3.length;
       expect(through3).toBeGreaterThan(through2);
 
-      const reopenedStore = openFileThreadStore({ rootDir: root });
+      const reopenedStore = openJsonlThreadStore({ rootDir: root });
       const reconciler2 = new ThreadCursorReconciler({
         store: reopenedStore,
         threadId,
@@ -1569,7 +1569,7 @@ describe('WO-08 V6 long-chain acceptance', () => {
 
   it('WO-08 交付确认正反回归：仅下一次含目标工具结果的模型请求成功后才提交 delivered', async () => {
     const root = await roots.make('agentdev-wo08-delivery-timing-');
-    const store = openFileThreadStore({ rootDir: root });
+    const store = openJsonlThreadStore({ rootDir: root });
 
     const makeHost = async (
       threadId: string,

@@ -15,7 +15,7 @@ import { fileURLToPath } from 'node:url';
 
 import {
   ThreadEventStore,
-  openFileThreadStore,
+  openJsonlThreadStore,
   ThreadRuntime,
   assembleThreadHost,
   projectBindings,
@@ -38,7 +38,7 @@ import {
   effectDigestFor,
   externalEffectInvocations,
   finalStep,
-  listEventFiles,
+  readEventPositions,
   meta,
   readExternalEffect,
   readModelRequestLog,
@@ -104,7 +104,7 @@ async function expectCommitted(result: {
 describe('WO-08 V6 long-chain process scenarios', () => {
   it('V6-2 候选失败隔离、ready 后进程终止收口 Inbox、竞争唯一胜者与迟到回执拒绝', async () => {
     const root = await roots.make('agentdev-wo08-v62-');
-    let store = openFileThreadStore({ rootDir: root });
+    let store = openJsonlThreadStore({ rootDir: root });
     const threadId = 'thread-wo08-v62';
     await createThread(store, { threadId, sessionId: 's0', generation: 1 });
 
@@ -200,7 +200,7 @@ describe('WO-08 V6 long-chain process scenarios', () => {
       await crashWorker.waitBarrier('after-publish');
       await crashWorker.kill();
 
-      store = openFileThreadStore({ rootDir: root });
+      store = openJsonlThreadStore({ rootDir: root });
       const afterCrashPrefix = await store.readCommittedPrefix(threadId);
       expect(afterCrashPrefix).toHaveLength(readyPosition);
       expect(afterCrashPrefix[readyPosition - 1]!.kind).toBe('session.successor.ready');
@@ -346,14 +346,14 @@ describe('WO-08 V6 long-chain process scenarios', () => {
       expect(losers.every((result) => result.reason === 'out_of_order')).toBe(true);
       const winnerIndex = results.findIndex((result) => result.status === 'committed');
 
-      const winnerStore = openFileThreadStore({ rootDir: root });
+      const winnerStore = openJsonlThreadStore({ rootDir: root });
       const afterCompetition = await winnerStore.readCommittedPrefix(threadId);
       expect(afterCompetition).toHaveLength(competePosition);
       expect(afterCompetition.slice(0, readyPrefix.length)).toEqual(readyPrefix);
       expect(afterCompetition[competePosition - 1]!.kind).toBe('thread.head.advanced');
       expect(afterCompetition[competePosition - 1]).toEqual(winners[0]!.fact);
-      expect(await listEventFiles(root, threadId)).toEqual(
-        Array.from({ length: competePosition }, (_, index) => `${index + 1}.json`),
+      expect(await readEventPositions(root, threadId)).toEqual(
+        Array.from({ length: competePosition }, (_, index) => index + 1),
       );
       const afterCompetitionProjection = await winnerStore.readProjection(threadId);
       expect(afterCompetitionProjection).toMatchObject({
@@ -452,7 +452,7 @@ describe('WO-08 V6 long-chain process scenarios', () => {
       const effectDir = join(witnessDir, 'effects');
       const threadId = `thread-wo08-v63-${testCase.phase}`;
       const sessionId = 's0';
-      let store = openFileThreadStore({ rootDir: root });
+      let store = openJsonlThreadStore({ rootDir: root });
       await createThread(store, { threadId, sessionId, generation: 1 });
       const seededPending = await store.commit(
         inputAccepted({
@@ -487,7 +487,7 @@ describe('WO-08 V6 long-chain process scenarios', () => {
       expect(barrier.phase).toBe(testCase.phase);
       await worker.kill();
 
-      store = openFileThreadStore({ rootDir: root });
+      store = openJsonlThreadStore({ rootDir: root });
       const afterCrashPrefix = await store.readCommittedPrefix(threadId);
       const kinds = afterCrashPrefix.map((fact) => fact.kind);
       expect(kinds.filter((kind) => kind === 'tool.call.started')).toHaveLength(1);
@@ -844,7 +844,7 @@ describe('WO-08 V6 long-chain process scenarios', () => {
     // 账本不得伪造 delivered；结果保持 stored。
     const rejectRoot = await roots.make('agentdev-wo08-v63-v63-reject-');
     const rejectThread = 'thread-wo08-v63-delivery-rejected';
-    const rejectStore = openFileThreadStore({ rootDir: rejectRoot });
+    const rejectStore = openJsonlThreadStore({ rootDir: rejectRoot });
     await createThread(rejectStore, { threadId: rejectThread, sessionId: 's0', generation: 1 });
     const rejectFeature = new CounterFeature();
     const rejectLlm = new RecordingLLM([
@@ -897,7 +897,7 @@ describe('WO-08 V6 long-chain process scenarios', () => {
     const positiveWitness = await roots.make('agentdev-wo08-v63-positive-witness-');
     const positiveEffects = join(positiveWitness, 'effects');
     const positiveThread = 'thread-wo08-v63-positive';
-    const positiveStore = openFileThreadStore({ rootDir: positiveRoot });
+    const positiveStore = openJsonlThreadStore({ rootDir: positiveRoot });
     await createThread(positiveStore, { threadId: positiveThread, sessionId: 's0', generation: 1 });
     const positiveWorker = spawnWorker({
       workerScript: hostWorkerScript(),
@@ -942,7 +942,7 @@ describe('WO-08 V6 long-chain process scenarios', () => {
     const beforeReqWitness = await roots.make('agentdev-wo08-v63-before-next-request-witness-');
     const beforeReqEffects = join(beforeReqWitness, 'effects');
     const beforeReqThread = 'thread-wo08-v63-before-next-request';
-    let beforeReqStore = openFileThreadStore({ rootDir: beforeReqRoot });
+    let beforeReqStore = openJsonlThreadStore({ rootDir: beforeReqRoot });
     await createThread(beforeReqStore, { threadId: beforeReqThread, sessionId: 's0', generation: 1 });
     const beforeReqWorker = spawnWorker({
       workerScript: hostWorkerScript(),
@@ -964,7 +964,7 @@ describe('WO-08 V6 long-chain process scenarios', () => {
     });
     await beforeReqWorker.waitBarrier('before-next-model-request');
     await beforeReqWorker.kill();
-    beforeReqStore = openFileThreadStore({ rootDir: beforeReqRoot });
+    beforeReqStore = openJsonlThreadStore({ rootDir: beforeReqRoot });
     const beforeReqRequests = await readModelRequestLog(beforeReqWitness);
     expect(beforeReqRequests).toHaveLength(1);
     const beforeReqPrefix = await beforeReqStore.readCommittedPrefix(beforeReqThread);
@@ -1058,7 +1058,7 @@ describe('WO-08 V6 long-chain process scenarios', () => {
     const failReqWitness = await roots.make('agentdev-wo08-v63-fail-next-request-witness-');
     const failReqEffects = join(failReqWitness, 'effects');
     const failReqThread = 'thread-wo08-v63-fail-next-request';
-    const failReqStore = openFileThreadStore({ rootDir: failReqRoot });
+    const failReqStore = openJsonlThreadStore({ rootDir: failReqRoot });
     await createThread(failReqStore, { threadId: failReqThread, sessionId: 's0', generation: 1 });
     const failReqWorker = spawnWorker({
       workerScript: hostWorkerScript(),
@@ -1102,7 +1102,7 @@ describe('WO-08 V6 long-chain process scenarios', () => {
   it('V6-9 提交前/已提交未投影/投影完成未回执终止，滞后与损坏快照重放及双 head 顺序敏感一致', async () => {
     const templateRoot = await roots.make('agentdev-wo08-v69-template-');
     const threadId = 'thread-wo08-v69';
-    const seedStore = openFileThreadStore({ rootDir: templateRoot });
+    const seedStore = openJsonlThreadStore({ rootDir: templateRoot });
     const commitSeed = async (request: ThreadEventCommitRequest): Promise<void> => {
       const result = await seedStore.commit(request);
       if (result.status !== 'committed') {
@@ -1269,15 +1269,15 @@ describe('WO-08 V6 long-chain process scenarios', () => {
       expect(barrier.position).toBe(11);
       await worker.kill();
 
-      const reopened = openFileThreadStore({ rootDir: phaseRoot });
+      const reopened = openJsonlThreadStore({ rootDir: phaseRoot });
       const support = createFileStoreTestSupport(phaseRoot);
       const prefixAfter = await reopened.readCommittedPrefix(threadId);
-      const filesAfter = await listEventFiles(phaseRoot, threadId);
+      const filesAfter = await readEventPositions(phaseRoot, threadId);
 
       if (phase === 'before-publish') {
         expect(prefixAfter).toEqual(prefixBefore);
         expect(filesAfter).toEqual(
-          Array.from({ length: 10 }, (_, index) => `${index + 1}.json`),
+          Array.from({ length: 10 }, (_, index) => index + 1),
         );
         expect(await support.readSnapshotText(threadId)).toBe(snapshotBefore);
       } else if (phase === 'after-publish') {
@@ -1293,7 +1293,7 @@ describe('WO-08 V6 long-chain process scenarios', () => {
           },
         });
         expect(filesAfter).toEqual(
-          Array.from({ length: 11 }, (_, index) => `${index + 1}.json`),
+          Array.from({ length: 11 }, (_, index) => index + 1),
         );
         expect(await support.readSnapshotText(threadId)).toBe(snapshotBefore);
       } else {
@@ -1303,7 +1303,7 @@ describe('WO-08 V6 long-chain process scenarios', () => {
           kind: 'thread.head.advanced',
         });
         expect(filesAfter).toEqual(
-          Array.from({ length: 11 }, (_, index) => `${index + 1}.json`),
+          Array.from({ length: 11 }, (_, index) => index + 1),
         );
       }
 
@@ -1358,8 +1358,8 @@ describe('WO-08 V6 long-chain process scenarios', () => {
         const finalPrefix = await reopened.readCommittedPrefix(threadId);
         expect(finalPrefix).toHaveLength(11);
         expect(finalPrefix[10]).toEqual(replay.fact);
-        expect(await listEventFiles(phaseRoot, threadId)).toEqual(
-          Array.from({ length: 11 }, (_, index) => `${index + 1}.json`),
+        expect(await readEventPositions(phaseRoot, threadId)).toEqual(
+          Array.from({ length: 11 }, (_, index) => index + 1),
         );
         const replayAgain = await reopened.commit(advanceRequest);
         expect(replayAgain.status).toBe('duplicate');
@@ -1373,8 +1373,8 @@ describe('WO-08 V6 long-chain process scenarios', () => {
         if (replay.status !== 'duplicate') throw new Error('expected duplicate');
         expect(replay.fact).toEqual(prefixAfter[10]);
         expect((await reopened.readCommittedPrefix(threadId)).length).toBe(11);
-        expect(await listEventFiles(phaseRoot, threadId)).toEqual(
-          Array.from({ length: 11 }, (_, index) => `${index + 1}.json`),
+        expect(await readEventPositions(phaseRoot, threadId)).toEqual(
+          Array.from({ length: 11 }, (_, index) => index + 1),
         );
       }
 

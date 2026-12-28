@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import {
-  openFileThreadStore,
+  openJsonlThreadStore,
   commitThreadEvent,
   projectContextBlocks,
   projectDecisions,
@@ -238,7 +238,7 @@ function advanceSuccession(
 describe('message blocks and session arrangement (WO-14)', () => {
   it('stores immutable structured message bodies and protects against caller and read-back mutation', async () => {
     const root = await freshRoot();
-    const store = openFileThreadStore({ rootDir: root });
+    const store = openJsonlThreadStore({ rootDir: root });
     expect(
       await store.commit(
         threadCreated({
@@ -310,7 +310,7 @@ describe('message blocks and session arrangement (WO-14)', () => {
       { type: 'text', text: 'structured content' },
     ]);
 
-    const reopened = openFileThreadStore({ rootDir: root });
+    const reopened = openJsonlThreadStore({ rootDir: root });
     const after = await reopened.readContextBlocks(THREAD_A);
     expect(after.blocks[0]!.message).toEqual(committed.message);
     expect((await reopened.readSessionSurface(THREAD_A)).entries[0]!.message).toEqual(
@@ -602,7 +602,7 @@ describe('message blocks and session arrangement (WO-14)', () => {
 
     // 跨 Thread 来源拒绝。
     const root = await freshRoot();
-    const store = openFileThreadStore({ rootDir: root });
+    const store = openJsonlThreadStore({ rootDir: root });
     storeCommitOk(
       await store.commit(
         threadCreated({
@@ -1186,7 +1186,7 @@ describe('message blocks and session arrangement (WO-14)', () => {
 
   it('reads history by specified session or prefix from a reopened file store', async () => {
     const root = await freshRoot();
-    let store = openFileThreadStore({ rootDir: root });
+    let store = openJsonlThreadStore({ rootDir: root });
     storeCommitOk(
       await store.commit(
         threadCreated({
@@ -1268,7 +1268,7 @@ describe('message blocks and session arrangement (WO-14)', () => {
     expect(beforeReopen.s1.orderedBlockIds).toEqual(['A', 'B', 'C']);
     expect(beforeReopen.atPrefix.orderedBlockIds).toEqual(['A', 'B', 'C']);
 
-    store = openFileThreadStore({ rootDir: root });
+    store = openJsonlThreadStore({ rootDir: root });
     expect(await store.readContextBlocks(THREAD_A)).toEqual(beforeReopen.blocks);
     expect(await store.readSessionSurface(THREAD_A)).toEqual(beforeReopen.surface);
     expect(await store.readSessionSurface(THREAD_A, { sessionId: 's1' })).toEqual(beforeReopen.s1);

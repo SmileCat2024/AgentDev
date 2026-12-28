@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 /**
- * WO-12 物理基准：当前目录文件 Thread Store Adapter 的可重复测量脚本。
+ * WO-12 / WO-16 物理基准：JSONL Thread Store Adapter 的可重复测量脚本。
  *
  * 只测量，不决策后端，也不把单台机器耗时写成契约。脚本使用确定性生成器
- * 直接构造合法事实文件（不经过逐条逻辑提交，避免 O(N^2) 的造数成本），
+ * 直接构造合法 JSONL 事实日志（不经过逐条逻辑提交，避免 O(N^2) 的造数成本），
  * 然后通过真实逻辑接口测量：
  *   1. 单次提交耗时随事实数增长的趋势（及读取/发布/缓存阶段）；
  *   2. 重启恢复耗时（从零重建 vs 快照命中）；
@@ -32,7 +32,7 @@ import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 
 import {
-  openFileThreadStore,
+  openJsonlThreadStore,
 } from '../packages/core/src/core/thread-owned/index.js';
 import type {
   EventEnvelope,
@@ -40,7 +40,7 @@ import type {
   ThreadEventCommitResult,
   ThreadEventStore,
 } from '../packages/core/src/core/thread-owned/index.js';
-import { fileThreadStoreLayout } from '../packages/core/src/core/thread-owned/file-store-adapter.js';
+import { jsonlThreadStoreLayout } from '../packages/core/src/core/thread-owned/jsonl-store-adapter.js';
 import type { ThreadEventCommitPhase } from '../packages/core/src/core/thread-owned/index.js';
 
 interface Options {
@@ -240,7 +240,10 @@ function buildFact(
   return {
     ...base,
     kind: 'input.accepted',
-    payload: { inputId: `bench-in-${position}` },
+    payload: {
+      inputId: `bench-in-${position}`,
+      text: `benchmark input ${position}`,
+    },
   } as unknown as EventEnvelope;
 }
 
@@ -252,7 +255,10 @@ function buildAcceptRequest(threadId: string, position: number, suffix: string):
     eventId: `bench-${suffix}-e-${position}`,
     cause: 'benchmark',
     kind: 'input.accepted',
-    payload: { inputId: `bench-${suffix}-in-${position}` },
+    payload: {
+      inputId: `bench-${suffix}-in-${position}`,
+      text: `benchmark input ${suffix} ${position}`,
+    },
   } as unknown as ThreadEventCommitRequest;
 }
 
@@ -301,19 +307,12 @@ async function seedFacts(
   facts: readonly EventEnvelope[],
 ): Promise<void> {
   // 先走一次逻辑读触发存储根格式初始化（不创建 Thread 事件）。
-  const store = openFileThreadStore({ rootDir });
+  const store = openJsonlThreadStore({ rootDir });
   await store.readCommittedPrefix(threadId);
-  const layout = fileThreadStoreLayout(rootDir, threadId);
-  await mkdir(layout.eventsDir, { recursive: true });
-  const batchSize = 64;
-  for (let start = 0; start < facts.length; start += batchSize) {
-    const batch = facts.slice(start, start + batchSize);
-    await Promise.all(
-      batch.map((fact) =>
-        writeFile(join(layout.eventsDir, `${fact.position}.json`), JSON.stringify(fact), 'utf8'),
-      ),
-    );
-  }
+  const layout = jsonlThreadStoreLayout(rootDir, threadId);
+  await mkdir(layout.threadDir, { recursive: true });
+  const content = `${facts.map((fact) => JSON.stringify(fact)).join('\n')}\n`;
+  await writeFile(layout.eventsFile, content, 'utf8');
 }
 
 async function measureTree(dir: string): Promise<{ files: number; bytes: number }> {
@@ -346,7 +345,7 @@ async function measureStoreEntry(
     afterProjection: null as number | null,
   };
   marks.start = performance.now();
-  const store = openFileThreadStore({
+  const store = openJsonlThreadStore({
     rootDir,
     commitBarrier(phase) {
       const now = performance.now();
@@ -390,7 +389,7 @@ async function benchmarkSize(
     const seedMs = performance.now() - seedStart;
 
     // 零起点重建（无快照）。
-    const rebuildStore = openFileThreadStore({ rootDir });
+    const rebuildStore = openJsonlThreadStore({ rootDir });
     const rebuildStart = performance.now();
     const rebuild = await rebuildStore.recoverProjection(threadId);
     const zeroRebuildMs = performance.now() - rebuildStart;
@@ -399,7 +398,7 @@ async function benchmarkSize(
     }
 
     // 快照命中（重开 Store）。
-    const hitStore = openFileThreadStore({ rootDir });
+    const hitStore = openJsonlThreadStore({ rootDir });
     const hitStart = performance.now();
     const hit = await hitStore.recoverProjection(threadId);
     const snapshotHitMs = performance.now() - hitStart;
@@ -408,7 +407,7 @@ async function benchmarkSize(
     }
 
     // 重启读取全部已提交前缀。
-    const readStore = openFileThreadStore({ rootDir });
+    const readStore = openJsonlThreadStore({ rootDir });
     const readStart = performance.now();
     const prefix = await readStore.readCommittedPrefix(threadId);
     const readPrefixMs = performance.now() - readStart;
@@ -424,18 +423,14 @@ async function benchmarkSize(
     }
 
     // 存储占用统计（包含快照与提交后的新事件）。
-    const threadLayout = fileThreadStoreLayout(rootDir, threadId);
+    const threadLayout = jsonlThreadStoreLayout(rootDir, threadId);
     const tree = await measureTree(threadLayout.threadDir);
     const snapshotFileSize = await stat(threadLayout.snapshotFile)
       .then((info) => info.size)
       .catch(() => 0);
-    const eventNames = (await readdir(threadLayout.eventsDir)).sort(
-      (left, right) => Number.parseInt(left, 10) - Number.parseInt(right, 10),
-    );
-    let eventFileBytes = 0;
-    for (const name of eventNames) {
-      eventFileBytes += (await stat(join(threadLayout.eventsDir, name))).size;
-    }
+    const eventFileBytes = await stat(threadLayout.eventsFile)
+      .then((info) => info.size)
+      .catch(() => 0);
 
     const featureBodyRatioOfEvents =
       eventFileBytes === 0 ? 0 : generated.featureSnapshotBytes / eventFileBytes;
@@ -444,7 +439,7 @@ async function benchmarkSize(
 
     return {
       facts: size,
-      // 注意：singleCommit 测量包含了 measureStoreEntry 内部的 openFileThreadStore 创建耗时
+      // 注意：singleCommit 测量包含了 measureStoreEntry 内部的 openJsonlThreadStore 创建耗时
       // 之外的 commit 调用时间；seed/恢复/提交阶段均以同一先进时钟记录。
       seedMs: round(seedMs),
       zeroRebuildMs: round(zeroRebuildMs),
@@ -452,7 +447,7 @@ async function benchmarkSize(
       singleCommitMs,
       singleCommitPhases: singleCommit.phases,
       readPrefixMs: round(readPrefixMs),
-      eventFiles: size + 1,
+      eventFiles: 1,
       totalFiles: tree.files,
       totalBytes: tree.bytes,
       eventBytes: eventFileBytes,
@@ -570,7 +565,7 @@ async function benchmarkConcurrency(options: Options): Promise<ConcurrencyResult
 
 function renderMarkdown(report: BenchmarkReport): string {
   const lines: string[] = [];
-  lines.push('# Thread-Owned 文件 Adapter 物理基准（WO-12）');
+  lines.push('# Thread-Owned JSONL Adapter 物理基准（WO-16）');
   lines.push('');
   lines.push(`- 生成时间：${report.generatedAt}`);
   lines.push(`- Node：${report.node}；平台：${report.platform}`);
@@ -603,7 +598,7 @@ function renderMarkdown(report: BenchmarkReport): string {
   );
   lines.push(
     `- 不同 Thread 并发阶段：读取 p50/p95=${concurrency.distinctThreads.tail.readP50Ms}/${concurrency.distinctThreads.tail.readP95Ms} ms；` +
-      `发布（写入临时文件+sync+硬链接发布） p50/p95=${concurrency.distinctThreads.tail.publishP50Ms}/${concurrency.distinctThreads.tail.publishP95Ms} ms；` +
+      `发布（写锁内追加整行+fsync，首次物化临时文件+fsync+硬链接发布） p50/p95=${concurrency.distinctThreads.tail.publishP50Ms}/${concurrency.distinctThreads.tail.publishP95Ms} ms；` +
       `投影缓存 p50/p95=${concurrency.distinctThreads.tail.projectionP50Ms}/${concurrency.distinctThreads.tail.projectionP95Ms} ms；` +
       `总耗时 p50/p95/max=${concurrency.distinctThreads.tail.totalP50Ms}/${concurrency.distinctThreads.tail.totalP95Ms}/${concurrency.distinctThreads.tail.totalMaxMs} ms。`,
   );

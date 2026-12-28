@@ -17,7 +17,7 @@ import {
   ExampleFeature,
   OutputGuardFeature,
   ThreadEventStore,
-  openFileThreadStore,
+  openJsonlThreadStore,
   ThreadHostError,
   ThreadRuntime,
   assembleThreadHost,
@@ -234,7 +234,7 @@ class BadHookFeature {
 describe('WO-07 ThreadHost assembly and composition', () => {
   it('assembles real Features, records four-dimensional composition identity, and re-assembles idempotently', async () => {
     const root = await freshRoot();
-    const store = openFileThreadStore({ rootDir: root });
+    const store = openJsonlThreadStore({ rootDir: root });
     const threadId = 'thread-assembly';
     await createThread(store, threadId);
 
@@ -333,7 +333,7 @@ describe('WO-07 ThreadHost assembly and composition', () => {
 
   it('rejects invalid declarations and cleans up initialized Features on init failure without writing facts', async () => {
     const root = await freshRoot();
-    const store = openFileThreadStore({ rootDir: root });
+    const store = openJsonlThreadStore({ rootDir: root });
     const threadId = 'thread-error-boundary';
     await createThread(store, threadId);
     const llm = new ScriptedLLM([]);
@@ -376,7 +376,7 @@ describe('WO-07 ThreadHost assembly and composition', () => {
 describe('WO-07 ThreadHost model / tool / hook / state chain', () => {
   it('records Thread facts for model decisions, tool three-state, hook effects and Feature state versions', async () => {
     const root = await freshRoot();
-    const store = openFileThreadStore({ rootDir: root });
+    const store = openJsonlThreadStore({ rootDir: root });
     const threadId = 'thread-call-chain';
     await createThread(store, threadId);
     const probe = new ProbeFeature();
@@ -512,7 +512,7 @@ describe('WO-07 ThreadHost model / tool / hook / state chain', () => {
 
   it('restores Feature state after Session succession and Runtime recovery, with explicit provenance', async () => {
     const root = await freshRoot();
-    const store = openFileThreadStore({ rootDir: root });
+    const store = openJsonlThreadStore({ rootDir: root });
     const threadId = 'thread-state-restore';
     await createThread(store, threadId);
 
@@ -650,7 +650,7 @@ describe('WO-07 ThreadHost model / tool / hook / state chain', () => {
 
   it('surfaces model failure and restore migration failure explicitly without fabricating decisions or continuity', async () => {
     const root = await freshRoot();
-    const store = openFileThreadStore({ rootDir: root });
+    const store = openJsonlThreadStore({ rootDir: root });
     const threadId = 'thread-failures';
     await createThread(store, threadId);
 
@@ -706,7 +706,7 @@ describe('WO-07 ThreadHost model / tool / hook / state chain', () => {
       (await runtime.stop('crash', { eventId: 'stop-e', idempotencyKey: 'stop-k', cause: 'stop' })).status,
     ).toBe('committed');
 
-    const recoveredStore = openFileThreadStore({ rootDir: root });
+    const recoveredStore = openJsonlThreadStore({ rootDir: root });
     const { recoverThreadRuntime } = await import('../../src/core/thread-owned/index.js');
     const recovered = await recoverThreadRuntime({
       store: recoveredStore,
@@ -749,7 +749,7 @@ describe('WO-07 ThreadHost model / tool / hook / state chain', () => {
 describe('WO-07 ThreadHost controlled concurrency', () => {
   it('lets only one concurrent caller consume the same input and keeps side effects single', async () => {
     const root = await freshRoot();
-    const store = openFileThreadStore({ rootDir: root });
+    const store = openJsonlThreadStore({ rootDir: root });
     const threadId = 'thread-concurrency';
     await createThread(store, threadId);
 

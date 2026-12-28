@@ -14,7 +14,7 @@ import {
   ThreadBindings,
   ThreadCursorReconciler,
   ThreadEventStore,
-  openFileThreadStore,
+  openJsonlThreadStore,
   ThreadFeatureComposition,
   ThreadOwnedValidationError,
   ThreadRuntime,
@@ -58,7 +58,7 @@ const roots: string[] = [];
 async function makeStore(): Promise<{ root: string; store: ThreadEventStore }> {
   const root = await mkdtemp(join(tmpdir(), 'agentdev-wo06-'));
   roots.push(root);
-  return { root, store: openFileThreadStore({ rootDir: root }) };
+  return { root, store: openJsonlThreadStore({ rootDir: root }) };
 }
 
 afterAll(async () => {
@@ -1519,7 +1519,7 @@ describe('WO-06 快照重放与重启', () => {
     const root = await mkdtemp(join(tmpdir(), 'agentdev-wo06-snap-'));
     roots.push(root);
     let failAfterPublishAt: number | null = null;
-    const barrierStore = openFileThreadStore({
+    const barrierStore = openJsonlThreadStore({
       rootDir: root,
       commitBarrier: (phase, context) => {
         if (phase === 'after-publish' && context.fact.position === failAfterPublishAt) {
@@ -1564,7 +1564,7 @@ describe('WO-06 快照重放与重启', () => {
     expect(prefix4[3].kind).toBe('binding.result.received');
 
     // 重启到全新实例：应命中滞后快照 + 尾部重放，并与零起点重建一致。
-    const reopened = openFileThreadStore({ rootDir: root });
+    const reopened = openJsonlThreadStore({ rootDir: root });
     const recovery = await reopened.recoverProjection(THREAD_A);
     expect(recovery).toMatchObject({
       source: 'snapshot-tail',

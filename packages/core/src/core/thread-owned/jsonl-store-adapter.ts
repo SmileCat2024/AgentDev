@@ -1,33 +1,42 @@
 /**
- * Thread-Owned Persistence 0.3.0 当前目录文件物理 Adapter（WO-02 / WO-09 / WO-12）。
+ * Thread-Owned Persistence 0.3.0 JSONL 物理 Adapter（WO-02 / WO-09 / WO-12 / WO-16）。
  *
  * 物理布局（仅本 Adapter 与文件 Adapter 专项测试需要知道）：
  *
  *   <rootDir>/
- *     storage-root.json
+ *     storage-root.json                        formatGeneration = 5
  *     threads/thread-<sha256(threadId)>/
- *       events/<position>.json
- *       projection.json
- *       tmp/
+ *       events.jsonl                           每行一条已提交事实（position 升序）
+ *       projection.json                        投影快照缓存（独立文件）
  *
- * 一次提交先把规范化事实写入临时文件并 fflush，再用原子硬链接发布到目标位置：
- * 链接成功即已提交，链接 EEXIST 表示同一位置已有胜者。该原语在 POSIX 与
- * Windows 上均由文件系统保证原子性，不需要跨进程锁，也不会留下半行或半提交
- * 事实。
+ * 每 Thread 一个仅追加 JSONL 日志，行格式为 `JSON.stringify(fact) + "\n"`，无
+ * header 行。临时文件只在首次原子物化与快照替换时短暂存在。
+ *
+ * 首次物化在写锁内把完整日志写入同目录临时文件并 fsync，再用不覆盖的原子硬链接
+ * 发布：链接成功即已提交，EEXIST 表示并发物化已有胜者。常规追加在写锁内核对
+ * 日志尾位置后整行写入并 fsync；写入或同步失败时截断回追加前长度并 fsync 再抛错。
+ * 末尾没有换行符的残片视为未提交的 torn tail：读取时忽略，写路径取得锁后先截断
+ * 再追加。
+ *
+ * 跨进程写所有权由内核对象实现：Windows 用命名管道，Linux 用 abstract Unix
+ * socket，同名第二个监听得到 EADDRINUSE；锁无过期，持有进程退出或崩溃后由内核
+ * 立即释放。锁只覆盖单次 append 临界区（含首次物化与 torn tail 截断），读者不
+ * 参与锁。
  *
  * 投影快照 `projection.json` 只是缓存：它带格式版本（当前 4）、Thread 绑定、
  * 覆盖位置摘要与内容摘要。Adapter 只判定缓存自身的编码、摘要与 Thread 绑定；
  * 与权威事实前缀的一致性由逻辑层复核。
  *
- * 存储根格式代际（WO-09）：存储根下的 `storage-root.json` 只表达目录/文件
- * 布局格式，当前代际为 1。空根首次打开时幂等创建标记；未知代际、非法标记、
- * 无标记但已有数据的根显式拒绝，且拒绝路径不改写事件或快照。该拒绝规则留在
- * 本 Adapter 内，不扩散到逻辑事实契约。
+ * 存储根格式代际（WO-09 / WO-16）：存储根下的 `storage-root.json` 只表达目录/
+ * 文件布局格式，当前代际为 5。空根首次打开时幂等创建标记；旧代际、未知代际、
+ * 非法标记、无标记但已有数据的根显式拒绝，且拒绝路径不改写事件或快照。该拒绝
+ * 规则留在本 Adapter 内，不扩散到逻辑事实契约。
  */
 
 import { createHash, randomUUID } from 'crypto';
 import { copyFile, link, mkdir, open, readFile, readdir, rename, unlink, writeFile } from 'fs/promises';
-import { join } from 'path';
+import { createServer } from 'net';
+import { join, resolve } from 'path';
 
 import { ThreadOwnedValidationError } from './contract.js';
 import { ThreadEventStore, ThreadOwnedStoreError } from './store.js';
@@ -50,23 +59,23 @@ import type {
   ThreadId,
 } from './types.js';
 
-export interface FileThreadStoreLayout {
+export interface JsonlThreadStoreLayout {
   readonly threadDir: string;
-  readonly eventsDir: string;
-  readonly tmpDir: string;
+  readonly eventsFile: string;
   readonly snapshotFile: string;
 }
 
 /** 存储根格式标记文件名（位于存储根，不进入任何 Thread 目录）。 */
 export const THREAD_STORE_ROOT_MARKER_FILE = 'storage-root.json';
-/** 当前 Thread-Owned 文件存储根格式代际（WO-15 恢复边界：输入块追加当前 Session）。 */
-export const THREAD_STORE_ROOT_FORMAT_GENERATION = 4;
+/** 当前 Thread-Owned 存储根格式代际（WO-16：每 Thread 一个仅追加 JSONL 日志）。 */
+export const THREAD_STORE_ROOT_FORMAT_GENERATION = 5;
 const ROOT_MARKER_KEYS = ['formatGeneration'] as const;
 const ROOT_MARKER_KEY_PATTERN = /"formatGeneration"\s*:/g;
 const ROOT_MARKER_TMP_PATTERN = /^\.storage-root\.json\.[0-9]+-[0-9a-f-]+\.tmp$/;
 
 const SNAPSHOT_FORMAT_VERSION = 4;
-const EVENT_FILE_PATTERN = /^([1-9][0-9]*)\.json$/;
+const EVENT_LOG_FILE = 'events.jsonl';
+const NEWLINE_BYTE = 0x0a;
 const DIGEST_PATTERN = /^sha256:[0-9a-f]{64}$/;
 const FACT_KEYS = [
   'threadId',
@@ -213,12 +222,6 @@ interface SnapshotFields {
 
 interface SnapshotFile extends SnapshotFields {
   readonly digest: string;
-}
-
-interface EventFileEntry {
-  readonly position: number;
-  readonly name: string;
-  readonly filePath: string;
 }
 
 interface SnapshotLoadResult {
@@ -682,14 +685,14 @@ function storedFactShapeError(raw: unknown): string | null {
   return null;
 }
 
-function parseStoredFact(
-  buffer: Buffer,
+function parseStoredFactLine(
+  line: string,
   threadId: ThreadId,
   where: string,
 ): Record<string, unknown> {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(buffer.toString('utf8'));
+    parsed = JSON.parse(line);
   } catch (error) {
     throw new ThreadOwnedStoreError(
       'corrupted_ledger',
@@ -707,90 +710,118 @@ function parseStoredFact(
   return parsed as Record<string, unknown>;
 }
 
-async function listEventEntries(
-  threadId: ThreadId,
-  layout: FileThreadStoreLayout,
-): Promise<EventFileEntry[]> {
-  let entries;
+async function readLedgerBuffer(layout: JsonlThreadStoreLayout): Promise<Buffer | null> {
   try {
-    entries = await readdir(layout.eventsDir, { withFileTypes: true });
+    return await readFile(layout.eventsFile);
   } catch (error) {
-    if (errorCode(error) === 'ENOENT') return [];
+    if (errorCode(error) === 'ENOENT') return null;
     throw error;
   }
+}
 
-  const parsed: EventFileEntry[] = [];
-  for (const entry of entries) {
-    if (!entry.isFile()) {
+async function readCommittedFactsFromJsonl(
+  threadId: ThreadId,
+  layout: JsonlThreadStoreLayout,
+): Promise<EventEnvelope[]> {
+  const buffer = await readLedgerBuffer(layout);
+  if (buffer === null) return [];
+  // 末尾没有换行符的残片是未提交的 torn tail，读取时直接忽略。
+  const committedEnd = buffer.lastIndexOf(NEWLINE_BYTE) + 1;
+  if (committedEnd === 0) return [];
+  const lines = buffer.subarray(0, committedEnd).toString('utf8').split('\n');
+  lines.pop();
+  const facts: unknown[] = [];
+  for (let index = 0; index < lines.length; index++) {
+    const rawFact = parseStoredFactLine(
+      lines[index],
+      threadId,
+      `events.jsonl line ${index + 1}`,
+    );
+    const position = rawFact.position;
+    if (!isPositiveSafeInteger(position) || position !== index + 1) {
       throw new ThreadOwnedStoreError(
         'corrupted_ledger',
-        `thread "${threadId}" events directory contains non-file entry "${entry.name}"`,
-        { threadId, reason: 'invalid_event' },
-      );
-    }
-    const match = EVENT_FILE_PATTERN.exec(entry.name);
-    if (!match) {
-      throw new ThreadOwnedStoreError(
-        'corrupted_ledger',
-        `thread "${threadId}" events directory contains unexpected entry "${entry.name}"`,
-        { threadId, reason: 'invalid_event' },
-      );
-    }
-    const position = Number(match[1]);
-    if (!isPositiveSafeInteger(position)) {
-      throw new ThreadOwnedStoreError(
-        'corrupted_ledger',
-        `thread "${threadId}" event file "${entry.name}" has an invalid position`,
-        { threadId, reason: 'invalid_event' },
-      );
-    }
-    parsed.push({
-      position,
-      name: entry.name,
-      filePath: join(layout.eventsDir, entry.name),
-    });
-  }
-
-  parsed.sort((left, right) => left.position - right.position);
-  for (let index = 0; index < parsed.length; index++) {
-    if (parsed[index].position !== index + 1) {
-      throw new ThreadOwnedStoreError(
-        'corrupted_ledger',
-        `thread "${threadId}" event ledger is not contiguous: expected position ${index + 1}, found ${
-          parsed[index].position
+        `thread "${threadId}" event log is not contiguous: expected position ${index + 1}, found ${
+          typeof position === 'number' ? position : String(position)
         }`,
         { threadId, reason: 'out_of_order' },
       );
     }
+    facts.push(rawFact);
   }
-  return parsed;
+  return facts as EventEnvelope[];
 }
 
-async function publishEventFile(
-  layout: FileThreadStoreLayout,
+interface CommittedTail {
+  readonly committedEnd: number;
+  readonly hasTornTail: boolean;
+  readonly tailPosition: number;
+}
+
+/** 在写锁内检查日志尾：定位最后一条完整行并核对尾部 position 连续性。 */
+function inspectCommittedTail(
+  buffer: Buffer,
+  threadId: ThreadId,
+): CommittedTail {
+  const committedEnd = buffer.lastIndexOf(NEWLINE_BYTE) + 1;
+  const hasTornTail = committedEnd < buffer.length;
+  if (committedEnd === 0) {
+    return { committedEnd: 0, hasTornTail, tailPosition: 0 };
+  }
+  let lineCount = 0;
+  for (let index = 0; index < committedEnd; index++) {
+    if (buffer[index] === NEWLINE_BYTE) lineCount += 1;
+  }
+  const lastLineStart = committedEnd >= 2
+    ? buffer.lastIndexOf(NEWLINE_BYTE, committedEnd - 2) + 1
+    : 0;
+  const lastLineText = buffer.subarray(lastLineStart, committedEnd - 1).toString('utf8');
+  const lastFact = parseStoredFactLine(
+    lastLineText,
+    threadId,
+    `events.jsonl line ${lineCount}`,
+  );
+  const lastPosition = lastFact.position;
+  if (!isPositiveSafeInteger(lastPosition) || lastPosition !== lineCount) {
+    throw new ThreadOwnedStoreError(
+      'corrupted_ledger',
+      `thread "${threadId}" event log is not contiguous: expected position ${lineCount}, found ${
+        typeof lastPosition === 'number' ? lastPosition : String(lastPosition)
+      }`,
+      { threadId, reason: 'out_of_order' },
+    );
+  }
+  return { committedEnd, hasTornTail, tailPosition: lineCount };
+}
+
+async function materializeEventLog(
+  layout: JsonlThreadStoreLayout,
   position: number,
-  bytes: Buffer,
+  lineBytes: Buffer,
 ): Promise<boolean> {
-  await mkdir(layout.eventsDir, { recursive: true });
-  await mkdir(layout.tmpDir, { recursive: true });
-  const target = join(layout.eventsDir, `${position}.json`);
-  const tmp = join(layout.tmpDir, `event-${position}-${process.pid}-${randomUUID()}.tmp`);
+  if (position !== 1) return false;
+  await mkdir(layout.threadDir, { recursive: true });
+  const tmp = join(
+    layout.threadDir,
+    `.${EVENT_LOG_FILE}.${process.pid}-${randomUUID()}.tmp`,
+  );
   let handle: Awaited<ReturnType<typeof open>> | null = null;
   try {
     handle = await open(tmp, 'wx');
-    await handle.writeFile(bytes);
-    // 先落盘临时文件内容，再以原子硬链接发布；进程在任一时刻终止都不会让
-    // 不完整内容出现在 events 目录。
+    await handle.writeFile(lineBytes);
+    // 先落盘临时文件内容，再以原子硬链接不覆盖地发布；并发物化竞争失败方
+    // 看到 EEXIST 后返回 false，由逻辑层重新读取判定。
     await handle.sync();
     await handle.close();
     handle = null;
     try {
-      await link(tmp, target);
-      return true;
+      await link(tmp, layout.eventsFile);
     } catch (error) {
       if (errorCode(error) === 'EEXIST') return false;
       throw error;
     }
+    await syncDirectory(layout.threadDir);
+    return true;
   } finally {
     if (handle !== null) {
       await handle.close().catch(() => {});
@@ -799,9 +830,60 @@ async function publishEventFile(
   }
 }
 
+async function appendToEventLog(
+  layout: JsonlThreadStoreLayout,
+  threadId: ThreadId,
+  position: number,
+  lineBytes: Buffer,
+): Promise<boolean> {
+  const buffer = await readLedgerBuffer(layout);
+  if (buffer === null) {
+    return materializeEventLog(layout, position, lineBytes);
+  }
+  const tail = inspectCommittedTail(buffer, threadId);
+  const handle = await open(layout.eventsFile, 'r+');
+  try {
+    const beforeLength = tail.committedEnd;
+    if (tail.hasTornTail) {
+      await handle.truncate(beforeLength);
+      await handle.sync();
+    }
+    if (position !== tail.tailPosition + 1) {
+      return false;
+    }
+    try {
+      let written = 0;
+      while (written < lineBytes.length) {
+        const { bytesWritten } = await handle.write(
+          lineBytes,
+          written,
+          lineBytes.length - written,
+          beforeLength + written,
+        );
+        if (bytesWritten <= 0) {
+          throw new Error('short write while appending JSONL fact');
+        }
+        written += bytesWritten;
+      }
+      await handle.sync();
+    } catch (error) {
+      try {
+        await handle.truncate(beforeLength);
+        await handle.sync();
+      } catch {
+        // 回滚尽力而为；原始写入/同步错误继续向上传播。
+      }
+      throw error;
+    }
+    return true;
+  } finally {
+    await handle.close().catch(() => {});
+  }
+}
+
 async function atomicWriteFile(tmpDir: string, target: string, content: string): Promise<void> {
   await mkdir(tmpDir, { recursive: true });
-  const tmp = join(tmpDir, `snapshot-${process.pid}-${randomUUID()}.tmp`);
+  const tmp = join(tmpDir, `.${target.split(/[\\/]/).pop() ?? 'snapshot'}.${process.pid}-${randomUUID()}.tmp`);
   try {
     await writeFile(tmp, content, 'utf8');
     try {
@@ -823,32 +905,149 @@ async function atomicWriteFile(tmpDir: string, target: string, content: string):
   }
 }
 
-/** 计算 Thread 在文件 Adapter 下的物理布局；仅 Adapter 与文件适配器专项测试使用。 */
-export function fileThreadStoreLayout(rootDir: string, threadId: ThreadId): FileThreadStoreLayout {
+async function syncDirectory(dirPath: string): Promise<void> {
+  if (process.platform === 'win32') return;
+  let handle: Awaited<ReturnType<typeof open>> | null = null;
+  try {
+    handle = await open(dirPath, 'r');
+    await handle.sync();
+  } catch {
+    // 目录 fsync 在部分文件系统上不可用；物化内容已 fsync 且发布已完成。
+  } finally {
+    if (handle !== null) {
+      await handle.close().catch(() => {});
+    }
+  }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise<void>((resolveSleep) => {
+    setTimeout(resolveSleep, ms);
+  });
+}
+
+function lockEndpointFor(layout: JsonlThreadStoreLayout): string {
+  const platform = process.platform;
+  if (platform !== 'win32' && platform !== 'linux') {
+    throw new ThreadOwnedStoreError(
+      'storage_root_io_error',
+      `cross-process thread write lock is unsupported on platform "${platform}"`,
+    );
+  }
+  const normalized = platform === 'win32'
+    ? resolve(layout.eventsFile).toLowerCase().replace(/\\/g, '/')
+    : resolve(layout.eventsFile);
+  const hash = createHash('sha256').update(normalized, 'utf8').digest('hex').slice(0, 32);
+  const name = `agentdev-thread-lock-${hash}`;
+  return platform === 'win32' ? `\\\\.\\pipe\\${name}` : `\0${name}`;
+}
+
+export interface ThreadWriteLockHandle {
+  release(): Promise<void>;
+}
+
+/**
+ * 取得指定 Thread 日志的跨进程独占写锁。
+ *
+ * 锁是内核持有的命名对象（Windows 命名管道 / Linux abstract socket），无过期，
+ * 持有进程退出或崩溃后由内核立即释放；锁忙时短暂退避重试，不做过期抢占。
+ * Adapter 没有 close()，因此锁只覆盖单次 append 临界区，不跨调用持有。
+ */
+async function acquireJsonlWriteLock(layout: JsonlThreadStoreLayout): Promise<ThreadWriteLockHandle> {
+  const endpoint = lockEndpointFor(layout);
+  let delay = 1;
+  for (;;) {
+    const server = createServer((socket) => {
+      socket.destroy();
+    });
+    const outcome = await new Promise<
+      | { readonly ok: true }
+      | { readonly ok: false; readonly code: string | undefined; readonly error: unknown }
+    >((resolveAttempt) => {
+      let settled = false;
+      const fail = (error: unknown): void => {
+        if (settled) return;
+        settled = true;
+        server.removeListener('listening', onListening);
+        try {
+          server.close();
+        } catch {
+          // 监听失败时句柄可能已由内核释放。
+        }
+        resolveAttempt({ ok: false, code: errorCode(error), error });
+      };
+      const onListening = (): void => {
+        if (settled) return;
+        settled = true;
+        server.removeListener('error', fail);
+        server.on('error', () => {});
+        resolveAttempt({ ok: true });
+      };
+      server.once('error', fail);
+      server.once('listening', onListening);
+      try {
+        server.listen(endpoint);
+      } catch (error) {
+        fail(error);
+      }
+    });
+    if (outcome.ok) {
+      return {
+        release: () =>
+          new Promise<void>((resolveRelease) => {
+            try {
+              server.close(() => resolveRelease());
+            } catch {
+              resolveRelease();
+            }
+          }),
+      };
+    }
+    if (outcome.code !== 'EADDRINUSE') {
+      throw new ThreadOwnedStoreError(
+        'storage_root_io_error',
+        `thread write lock "${endpoint.replace(/\0/g, '')}" could not be acquired: ${errorMessage(outcome.error)}`,
+      );
+    }
+    await sleep(delay);
+    delay = Math.min(delay * 2, 25);
+  }
+}
+
+/** 取得 Thread 写锁（供 Adapter 与文件 Adapter 专项测试使用）。 */
+export async function acquireThreadWriteLock(
+  rootDir: string,
+  threadId: ThreadId,
+): Promise<ThreadWriteLockHandle> {
+  assertThreadId(threadId);
+  return await acquireJsonlWriteLock(jsonlThreadStoreLayout(rootDir, threadId));
+}
+
+/** 计算 Thread 在 JSONL Adapter 下的物理布局；仅 Adapter 与文件适配器专项测试使用。 */
+export function jsonlThreadStoreLayout(rootDir: string, threadId: ThreadId): JsonlThreadStoreLayout {
   const hash = createHash('sha256').update(threadId, 'utf8').digest('hex');
   const threadDir = join(rootDir, 'threads', `thread-${hash}`);
   return {
     threadDir,
-    eventsDir: join(threadDir, 'events'),
-    tmpDir: join(threadDir, 'tmp'),
+    eventsFile: join(threadDir, EVENT_LOG_FILE),
     snapshotFile: join(threadDir, 'projection.json'),
   };
 }
 
-export interface FileThreadStoreAdapterOptions {
+export interface JsonlThreadStoreAdapterOptions {
   readonly rootDir: string;
 }
 
-/** 当前目录文件物理 Adapter：唯一已实现的 `ThreadStoreAdapter`。 */
-export class FileThreadStoreAdapter implements ThreadStoreAdapter {
+/** 当前 JSONL 物理 Adapter：唯一已实现的 `ThreadStoreAdapter`。 */
+export class JsonlThreadStoreAdapter implements ThreadStoreAdapter {
   readonly rootDir: string;
 
-  constructor(options: FileThreadStoreAdapterOptions) {
+  constructor(options: JsonlThreadStoreAdapterOptions) {
     const rootDir = options?.rootDir;
     if (typeof rootDir !== 'string' || rootDir.trim().length === 0) {
       throw new ThreadOwnedStoreError(
         'invalid_root_dir',
-        'FileThreadStoreAdapter requires a non-empty rootDir',
+        'JsonlThreadStoreAdapter requires a non-empty rootDir',
       );
     }
     this.rootDir = rootDir;
@@ -860,19 +1059,13 @@ export class FileThreadStoreAdapter implements ThreadStoreAdapter {
 
   async readCommittedFacts(threadId: ThreadId): Promise<readonly EventEnvelope[]> {
     assertThreadId(threadId);
-    const layout = fileThreadStoreLayout(this.rootDir, threadId);
-    const entries = await listEventEntries(threadId, layout);
-    const rawFacts: unknown[] = [];
-    for (const entry of entries) {
-      const buffer = await readFile(entry.filePath);
-      rawFacts.push(parseStoredFact(buffer, threadId, `events/${entry.name}`));
-    }
-    return rawFacts as EventEnvelope[];
+    const layout = jsonlThreadStoreLayout(this.rootDir, threadId);
+    return await readCommittedFactsFromJsonl(threadId, layout);
   }
 
   async appendCommittedFact(threadId: ThreadId, fact: EventEnvelope): Promise<boolean> {
     assertThreadId(threadId);
-    const layout = fileThreadStoreLayout(this.rootDir, threadId);
+    const layout = jsonlThreadStoreLayout(this.rootDir, threadId);
     const position = fact?.position;
     if (!isPositiveSafeInteger(position)) {
       throw new ThreadOwnedStoreError('corrupted_ledger', 'fact position must be a positive safe integer', {
@@ -880,13 +1073,18 @@ export class FileThreadStoreAdapter implements ThreadStoreAdapter {
         reason: 'invalid_event',
       });
     }
-    const factBytes = Buffer.from(JSON.stringify(fact), 'utf8');
-    return publishEventFile(layout, position, factBytes);
+    const lineBytes = Buffer.from(`${JSON.stringify(fact)}\n`, 'utf8');
+    const lock = await acquireJsonlWriteLock(layout);
+    try {
+      return await appendToEventLog(layout, threadId, position, lineBytes);
+    } finally {
+      await lock.release();
+    }
   }
 
   async readProjectionSnapshot(threadId: ThreadId): Promise<ThreadProjectionSnapshotLoad> {
     assertThreadId(threadId);
-    const layout = fileThreadStoreLayout(this.rootDir, threadId);
+    const layout = jsonlThreadStoreLayout(this.rootDir, threadId);
     const result = await this.loadSnapshot(threadId, layout);
     if (result.status === 'missing') return { status: 'missing' };
     if (result.status === 'invalid') {
@@ -900,9 +1098,9 @@ export class FileThreadStoreAdapter implements ThreadStoreAdapter {
     snapshot: ThreadProjectionSnapshot,
   ): Promise<void> {
     assertThreadId(threadId);
-    const layout = fileThreadStoreLayout(this.rootDir, threadId);
+    const layout = jsonlThreadStoreLayout(this.rootDir, threadId);
     const snapshotFile = buildSnapshotFile({ ...snapshot, threadId });
-    await atomicWriteFile(layout.tmpDir, layout.snapshotFile, JSON.stringify(snapshotFile, null, 2));
+    await atomicWriteFile(layout.threadDir, layout.snapshotFile, JSON.stringify(snapshotFile, null, 2));
   }
 
   /**
@@ -938,7 +1136,7 @@ export class FileThreadStoreAdapter implements ThreadStoreAdapter {
 
   private async loadSnapshot(
     threadId: ThreadId,
-    layout: FileThreadStoreLayout,
+    layout: JsonlThreadStoreLayout,
   ): Promise<SnapshotLoadResult> {
     let content: string;
     try {
@@ -971,7 +1169,7 @@ export class FileThreadStoreAdapter implements ThreadStoreAdapter {
   }
 }
 
-export interface OpenFileThreadStoreOptions {
+export interface OpenJsonlThreadStoreOptions {
   readonly rootDir: string;
   readonly commitBarrier?: (
     phase: ThreadEventCommitPhase,
@@ -979,10 +1177,10 @@ export interface OpenFileThreadStoreOptions {
   ) => void | Promise<void>;
 }
 
-/** 方便入口：用当前目录文件 Adapter 构造逻辑 Thread Store。 */
-export function openFileThreadStore(options: OpenFileThreadStoreOptions): ThreadEventStore {
+/** 方便入口：用 JSONL 物理 Adapter 构造逻辑 Thread Store。 */
+export function openJsonlThreadStore(options: OpenJsonlThreadStoreOptions): ThreadEventStore {
   return new ThreadEventStore({
-    adapter: new FileThreadStoreAdapter({ rootDir: options.rootDir }),
+    adapter: new JsonlThreadStoreAdapter({ rootDir: options.rootDir }),
     ...(options.commitBarrier === undefined ? {} : { commitBarrier: options.commitBarrier }),
   });
 }

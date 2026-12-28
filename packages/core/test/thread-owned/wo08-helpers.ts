@@ -21,7 +21,7 @@ import {
   CoreLifecycle,
   Decision,
   ThreadEventStore,
-  openFileThreadStore,
+  openJsonlThreadStore,
   type AgentFeature,
   type Context,
   type ContextBoundaryV2,
@@ -633,14 +633,11 @@ export async function readModelRequestLog(witnessDir: string): Promise<ModelRequ
   }
 }
 
-export async function listEventFiles(
+export async function readEventPositions(
   rootDir: string,
   threadId: string,
-): Promise<string[]> {
-  const names = await createFileStoreTestSupport(rootDir).listEventFileNames(threadId);
-  return names
-    .filter((name) => /^[0-9]+\.json$/.test(name))
-    .sort((left, right) => Number(left.slice(0, -5)) - Number(right.slice(0, -5)));
+): Promise<number[]> {
+  return await createFileStoreTestSupport(rootDir).readEventPositions(threadId);
 }
 
 export function tsxLoaderArgs(workerScript: string): string[] {

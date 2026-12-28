@@ -11,7 +11,7 @@ import { createInterface } from 'readline';
 
 import {
   ThreadEventStore,
-  openFileThreadStore,
+  openJsonlThreadStore,
   branchThread,
   type BranchThreadResult,
   type RuntimeFactMeta,
@@ -79,7 +79,7 @@ function waitForGo(): Promise<void> {
   });
 }
 
-const store = openFileThreadStore({
+const store = openJsonlThreadStore({
   rootDir: input.rootDir,
   async commitBarrier(phase, context) {
     if (usedPhases.has(phase)) return;

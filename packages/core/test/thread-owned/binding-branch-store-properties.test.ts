@@ -16,7 +16,7 @@ import {
   ThreadBindings,
   ThreadCursorReconciler,
   ThreadEventStore,
-  openFileThreadStore,
+  openJsonlThreadStore,
   branchThread,
   projectBindings,
   projectThreadBranch,
@@ -209,7 +209,7 @@ describe('WO-06 真实 store 性质判据（分支交错 / 游标 / 快照重放
           const runTag = `run-${runCounter}`;
           const root = await mkdtemp(join(tmpdir(), 'agentdev-wo06-prop-'));
           roots.push(root);
-          let store = openFileThreadStore({ rootDir: root });
+          let store = openJsonlThreadStore({ rootDir: root });
           let metaCounter = 0;
           const nextMeta = () => {
             metaCounter += 1;
@@ -265,7 +265,7 @@ describe('WO-06 真实 store 性质判据（分支交错 / 游标 / 快照重放
           reached.branch += 1;
 
           // 固定重开一次，确保重启后仍从已提交事实恢复。
-          store = openFileThreadStore({ rootDir: root });
+          store = openJsonlThreadStore({ rootDir: root });
           reached.reopen += 1;
 
           const bindingTarget = async (target: 0 | 1 | 2) => {
@@ -319,7 +319,7 @@ describe('WO-06 真实 store 性质判据（分支交错 / 游标 / 快照重放
 
           for (const step of [...FIXED_STEPS, ...steps]) {
             if (step.type === 'reopen') {
-              store = openFileThreadStore({ rootDir: root });
+              store = openJsonlThreadStore({ rootDir: root });
               reached.reopen += 1;
               await verifyAll();
               await verifyStoreReads();
@@ -511,7 +511,7 @@ describe('WO-06 真实 store 性质判据（分支交错 / 游标 / 快照重放
           if (!rootPending) throw new Error('missing root binding for snapshot tail');
           const rootPrefixBeforeTail = await store.readCommittedPrefix(THREAD_A);
           let failPosition: number | null = rootPrefixBeforeTail.length + 1;
-          const barrierStore = openFileThreadStore({
+          const barrierStore = openJsonlThreadStore({
             rootDir: root,
             commitBarrier: (phase, context) => {
               if (phase === 'after-publish' && context.fact.position === failPosition) {
@@ -538,7 +538,7 @@ describe('WO-06 真实 store 性质判据（分支交错 / 游标 / 快照重放
           ).rejects.toThrow('simulated crash after publish before projection');
           failPosition = null;
 
-          store = openFileThreadStore({ rootDir: root });
+          store = openJsonlThreadStore({ rootDir: root });
           const recovery = await store.recoverProjection(THREAD_A);
           expect(recovery.source).toBe('snapshot-tail');
           expect(recovery.snapshotStatus).toBe('hit');

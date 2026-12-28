@@ -14,7 +14,7 @@ import { join } from 'node:path';
 
 import {
   ThreadEventStore,
-  openFileThreadStore,
+  openJsonlThreadStore,
   ThreadOwnedStoreError,
   rebuildFrameworkControlProjection,
 } from '../../src/core/thread-owned/index.js';
@@ -119,7 +119,7 @@ async function acceptInput(
 /** 建立带事件和投影快照的当前代际根。 */
 async function seededRoot(): Promise<{ root: string; store: ThreadEventStore }> {
   const root = await freshRoot();
-  const store = openFileThreadStore({ rootDir: root });
+  const store = openJsonlThreadStore({ rootDir: root });
   committed(await createThread(store, THREAD_A, 'a'));
   committed(await acceptInput(store, THREAD_A, 'a', 2, 'in-a'));
   return { root, store };
@@ -129,14 +129,14 @@ describe('thread-owned storage root generation (WO-09)', () => {
   it('initializes a new empty root with a current-generation marker and reopens it', async () => {
     const root = await freshRootPath();
     const support = createFileStoreTestSupport(root);
-    const store = openFileThreadStore({ rootDir: root });
+    const store = openJsonlThreadStore({ rootDir: root });
 
     expect(await store.readCommittedPrefix(THREAD_A)).toEqual([]);
     expect(await support.readRootMarker()).toBe(support.rootMarkerContent());
     // 初始化只写根级标记，不创建 Thread 目录、不写事件。
     expect((await support.rootEntries()).sort()).toEqual([support.rootMarkerName()]);
 
-    const reopened = openFileThreadStore({ rootDir: root });
+    const reopened = openJsonlThreadStore({ rootDir: root });
     committed(
       await reopened.commit(
         threadCreated({
@@ -158,7 +158,7 @@ describe('thread-owned storage root generation (WO-09)', () => {
     const support = createFileStoreTestSupport(root);
     expect(await support.rootEntries()).toEqual([]);
 
-    const store = openFileThreadStore({ rootDir: root });
+    const store = openJsonlThreadStore({ rootDir: root });
     expect(await store.readCommittedPrefix(THREAD_A)).toEqual([]);
     expect((await support.rootEntries()).sort()).toEqual([support.rootMarkerName()]);
     expect(await support.readRootMarker()).toBe(support.rootMarkerContent());
@@ -169,8 +169,8 @@ describe('thread-owned storage root generation (WO-09)', () => {
     for (let round = 0; round < 6; round++) {
       const root = await freshRoot();
       const support = createFileStoreTestSupport(root);
-      const left = openFileThreadStore({ rootDir: root });
-      const right = openFileThreadStore({ rootDir: root });
+      const left = openJsonlThreadStore({ rootDir: root });
+      const right = openJsonlThreadStore({ rootDir: root });
 
       const results = await Promise.all([
         createThread(left, THREAD_A, `left-${round}`),
@@ -187,7 +187,7 @@ describe('thread-owned storage root generation (WO-09)', () => {
         formatGeneration: support.rootFormatGeneration(),
       });
 
-      const reopened = openFileThreadStore({ rootDir: root });
+      const reopened = openJsonlThreadStore({ rootDir: root });
       expect(await reopened.readCommittedPrefix(THREAD_A)).toHaveLength(1);
       expect(await reopened.readCommittedPrefix(THREAD_B)).toHaveLength(1);
     }
@@ -196,7 +196,7 @@ describe('thread-owned storage root generation (WO-09)', () => {
   it('keeps current-generation commits, restart, projection recovery and thread isolation', async () => {
     const root = await freshRoot();
     const support = createFileStoreTestSupport(root);
-    const store = openFileThreadStore({ rootDir: root });
+    const store = openJsonlThreadStore({ rootDir: root });
 
     const createdA = committed(await createThread(store, THREAD_A, 'a', 's-a0'));
     const acceptedA = committed(await acceptInput(store, THREAD_A, 'a', 2, 'in-a1'));
@@ -248,7 +248,7 @@ describe('thread-owned storage root generation (WO-09)', () => {
     const expectedA = oracleProjection(prefixA);
     const expectedB = oracleProjection(prefixB);
 
-    const reopened = openFileThreadStore({ rootDir: root });
+    const reopened = openJsonlThreadStore({ rootDir: root });
     expect(await reopened.readCommittedPrefix(THREAD_A)).toEqual(prefixA);
     expect(await reopened.readCommittedPrefix(THREAD_B)).toEqual(prefixB);
 
@@ -270,13 +270,13 @@ describe('thread-owned storage root generation (WO-09)', () => {
     const { root, store } = await seededRoot();
     const support = createFileStoreTestSupport(root);
     const originalPrefix = await store.readCommittedPrefix(THREAD_A);
-    // WO-15 恢复边界：当前根代际为 4；所有旧代际与未知代际都在读写前拒绝且不改写。
-    expect(support.rootFormatGeneration()).toBeGreaterThan(3);
-    for (const generation of [1, 2, 3, 99]) {
+    // WO-16 物理后端：当前根代际为 5；旧代际（含 4）与未知代际都在读写前拒绝且不改写。
+    expect(support.rootFormatGeneration()).toBe(5);
+    for (const generation of [1, 2, 3, 4, 99]) {
       await support.writeRootMarker(JSON.stringify({ formatGeneration: generation }));
       const before = await snapshotTree(root);
 
-      const reopened = openFileThreadStore({ rootDir: root });
+      const reopened = openJsonlThreadStore({ rootDir: root });
       await expectStoreError(
         reopened.readCommittedPrefix(THREAD_A),
         'unsupported_storage_generation',
@@ -307,7 +307,7 @@ describe('thread-owned storage root generation (WO-09)', () => {
     }
     // 恢复当前标记后原事实仍可读取，事件与快照未被拒绝路径改写。
     await support.writeRootMarker(support.rootMarkerContent());
-    const reopened = openFileThreadStore({ rootDir: root });
+    const reopened = openJsonlThreadStore({ rootDir: root });
     expect(await reopened.readCommittedPrefix(THREAD_A)).toEqual(originalPrefix);
     expect(await reopened.readProjection(THREAD_A)).toEqual(oracleProjection(originalPrefix));
   });
@@ -332,7 +332,7 @@ describe('thread-owned storage root generation (WO-09)', () => {
       await support.writeRootMarker(markerText);
       const before = await snapshotTree(root);
 
-      const reopened = openFileThreadStore({ rootDir: root });
+      const reopened = openJsonlThreadStore({ rootDir: root });
       await expectStoreError(reopened.readCommittedPrefix(THREAD_A), 'invalid_storage_marker');
       await expectStoreError(
         reopened.commit(
@@ -361,7 +361,7 @@ describe('thread-owned storage root generation (WO-09)', () => {
     const before = await snapshotTree(root);
     expect(before[support.rootMarkerName()]).toBeUndefined();
 
-    const reopened = openFileThreadStore({ rootDir: root });
+    const reopened = openJsonlThreadStore({ rootDir: root });
     await expectStoreError(reopened.readCommittedPrefix(THREAD_A), 'unversioned_storage_root');
     await expectStoreError(
       reopened.commit(
@@ -388,7 +388,7 @@ describe('thread-owned storage root generation (WO-09)', () => {
     await support.writeRootEntry('foreign.txt', 'keep-me');
     const before = await snapshotTree(root);
 
-    const store = openFileThreadStore({ rootDir: root });
+    const store = openJsonlThreadStore({ rootDir: root });
     await expectStoreError(store.readCommittedPrefix(THREAD_A), 'unversioned_storage_root');
     expect(await snapshotTree(root)).toEqual(before);
     expect((await support.rootEntries()).sort()).toEqual(['foreign.txt']);
@@ -399,7 +399,7 @@ describe('thread-owned storage root generation (WO-09)', () => {
     const base = await freshRoot();
     const fileRoot = join(base, 'not-a-directory');
     await writeFile(fileRoot, 'original', 'utf8');
-    const fileStore = openFileThreadStore({ rootDir: fileRoot });
+    const fileStore = openJsonlThreadStore({ rootDir: fileRoot });
     await expectStoreError(
       fileStore.commit(
         threadCreated({
@@ -420,7 +420,7 @@ describe('thread-owned storage root generation (WO-09)', () => {
     const dirRoot = await freshRoot();
     const support = createFileStoreTestSupport(dirRoot);
     await support.mkdirRootMarkerDirectory();
-    const dirStore = openFileThreadStore({ rootDir: dirRoot });
+    const dirStore = openJsonlThreadStore({ rootDir: dirRoot });
     await expectStoreError(
       dirStore.commit(
         threadCreated({
@@ -471,7 +471,7 @@ describe('thread-owned storage root generation (WO-09)', () => {
         const run = runValidHistory(script);
         const root = await freshRoot();
         const support = createFileStoreTestSupport(root);
-        const store = openFileThreadStore({ rootDir: root });
+        const store = openJsonlThreadStore({ rootDir: root });
         for (const record of run.records) {
           const result = committed(await store.commit(record.request));
           expect(result.fact).toEqual(record.fact);
@@ -491,13 +491,13 @@ describe('thread-owned storage root generation (WO-09)', () => {
         await support.deleteRootMarker();
         const withoutMarker = await snapshotTree(root);
         await expectStoreError(
-          openFileThreadStore({ rootDir: root }).readProjection(THREAD_A),
+          openJsonlThreadStore({ rootDir: root }).readProjection(THREAD_A),
           'unversioned_storage_root',
         );
         expect(await snapshotTree(root)).toEqual(withoutMarker);
 
         await support.writeRootMarker(support.rootMarkerContent());
-        const reopened = openFileThreadStore({ rootDir: root });
+        const reopened = openJsonlThreadStore({ rootDir: root });
         expect(await reopened.readProjection(THREAD_A)).toEqual(projectionWithMarker);
         expect(await reopened.readProjection(THREAD_A)).toEqual(expected);
         expect(await reopened.readCommittedPrefix(THREAD_A)).toEqual(prefix);

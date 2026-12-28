@@ -17,7 +17,7 @@ import {
   ExampleFeature,
   OutputGuardFeature,
   ThreadEventStore,
-  openFileThreadStore,
+  openJsonlThreadStore,
   assembleThreadHost,
   projectDecisions,
   projectFeatureStates,
@@ -220,7 +220,7 @@ describe('WO-07 official package lifecycle properties', () => {
           fc.array(callArb, { minLength: 1, maxLength: 2 }),
           async (calls) => {
             const root = await mkdtemp(join(tmpdir(), 'agentdev-wo07-prop-'));
-            const store = openFileThreadStore({ rootDir: root });
+            const store = openJsonlThreadStore({ rootDir: root });
             const threadId = 'thread-wo07-prop';
             await createOfficialThread(store, { threadId, sessionId: 's0', generation: 1 });
 

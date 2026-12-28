@@ -14,7 +14,7 @@ import { join } from 'node:path';
 
 import {
   ThreadEventStore,
-  openFileThreadStore,
+  openJsonlThreadStore,
   commitThreadEvent,
   planSuccessionSettlementAfterReopen,
   rebuildFrameworkControlProjection,
@@ -94,8 +94,8 @@ async function storeCommitted(promise: Promise<ThreadEventCommitResult>) {
   return result;
 }
 
-async function listEventFiles(rootDir: string): Promise<string[]> {
-  return await createFileStoreTestSupport(rootDir).listEventFileNames(THREAD_A);
+async function readEventPositions(rootDir: string): Promise<number[]> {
+  return await createFileStoreTestSupport(rootDir).readEventPositions(THREAD_A);
 }
 
 async function request(
@@ -685,7 +685,7 @@ describe('thread-owned session succession contract (WO-03)', () => {
 
   it('settles pending succession after reopen, conserves inputs and keeps disk/snapshot replay consistent', async () => {
     const root = await freshRoot();
-    const store = openFileThreadStore({ rootDir: root });
+    const store = openJsonlThreadStore({ rootDir: root });
     await storeCommitted(
       store.commit(
         threadCreated({
@@ -737,7 +737,7 @@ describe('thread-owned session succession contract (WO-03)', () => {
     );
 
     // 模拟重开：新实例只从已提交事实恢复，快照显示未收口候选。
-    const reopened = openFileThreadStore({ rootDir: root });
+    const reopened = openJsonlThreadStore({ rootDir: root });
     const prefixBefore = await reopened.readCommittedPrefix(THREAD_A);
     expect(prefixBefore).toHaveLength(6);
     const recovered = await reopened.recoverProjection(THREAD_A);
@@ -810,14 +810,14 @@ describe('thread-owned session succession contract (WO-03)', () => {
     const prefixAfter = await reopened.readCommittedPrefix(THREAD_A);
     expect(prefixAfter).toHaveLength(7);
     expectProjectionConsistent(settled.projection, prefixAfter);
-    expect(await listEventFiles(root)).toEqual([
-      '1.json',
-      '2.json',
-      '3.json',
-      '4.json',
-      '5.json',
-      '6.json',
-      '7.json',
+    expect(await readEventPositions(root)).toEqual([
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
     ]);
 
     // 收口后旧 head 恢复执行权并可消费原 Inbox；再次收口是 no-op。
@@ -868,7 +868,7 @@ describe('thread-owned session succession contract (WO-03)', () => {
 
     // 提交后崩溃（head advanced 已发布）：重开收口是 no-op，新 head 生效。
     const committedRoot = await freshRoot();
-    const committedStore = openFileThreadStore({ rootDir: committedRoot });
+    const committedStore = openJsonlThreadStore({ rootDir: committedRoot });
     await storeCommitted(
       committedStore.commit(
         threadCreated({
@@ -900,7 +900,7 @@ describe('thread-owned session succession contract (WO-03)', () => {
       toSessionId: 's1',
       tag: 'committed',
     });
-    const committedReopen = openFileThreadStore({ rootDir: committedRoot });
+    const committedReopen = openJsonlThreadStore({ rootDir: committedRoot });
     const committedProjection = await committedReopen.readProjection(THREAD_A);
     expect(committedProjection.headSessionId).toBe('s1');
     expect(committedProjection.headFrozen).toBe(false);
@@ -913,11 +913,11 @@ describe('thread-owned session succession contract (WO-03)', () => {
     if (noop.status === 'no_pending_succession') {
       expect(noop.projection).toEqual(committedProjection);
     }
-    expect(await listEventFiles(committedRoot)).toEqual([
-      '1.json',
-      '2.json',
-      '3.json',
-      '4.json',
+    expect(await readEventPositions(committedRoot)).toEqual([
+      1,
+      2,
+      3,
+      4,
     ]);
 
     // 纯函数收口与 store 收口同源。
@@ -934,7 +934,7 @@ describe('thread-owned session succession contract (WO-03)', () => {
 
   it('supports consecutive successions with a single head, unchanged runtime generation and input conservation', async () => {
     const root = await freshRoot();
-    const store = openFileThreadStore({ rootDir: root });
+    const store = openJsonlThreadStore({ rootDir: root });
     const created = await storeCommitted(
       store.commit(
         threadCreated({
@@ -1130,8 +1130,8 @@ describe('thread-owned session succession contract (WO-03)', () => {
     // 磁盘事实、快照读取与零起点重建一致，且丢弃/损坏缓存后仍一致。
     const prefix = await store.readCommittedPrefix(THREAD_A);
     expect(prefix).toHaveLength(ready2.nextPosition + 1);
-    expect(await listEventFiles(root)).toEqual(
-      prefix.map((_, index) => `${index + 1}.json`),
+    expect(await readEventPositions(root)).toEqual(
+      prefix.map((_, index) => index + 1),
     );
     expectProjectionConsistent(await store.readProjection(THREAD_A), prefix);
     const support = createFileStoreTestSupport(root);
@@ -1146,7 +1146,7 @@ describe('thread-owned session succession contract (WO-03)', () => {
       },
     });
     await support.deleteSnapshot(THREAD_A);
-    const rebuilt = await openFileThreadStore({ rootDir: root }).recoverProjection(THREAD_A);
+    const rebuilt = await openJsonlThreadStore({ rootDir: root }).recoverProjection(THREAD_A);
     expect(rebuilt.source).toBe('rebuild');
     expect(rebuilt.snapshotStatus).toBe('missing');
     expectProjectionConsistent(rebuilt.projection, prefix);
@@ -1419,7 +1419,7 @@ describe('thread-owned session succession contract (WO-03)', () => {
 
   it('keeps used succession ids across reopen, stale snapshot tail and settlement', async () => {
     const root = await freshRoot();
-    const store = openFileThreadStore({ rootDir: root });
+    const store = openJsonlThreadStore({ rootDir: root });
     const support = createFileStoreTestSupport(root);
     await storeCommitted(
       store.commit(
@@ -1470,7 +1470,7 @@ describe('thread-owned session succession contract (WO-03)', () => {
     expectProjectionConsistent(staleRecovered.projection, prefixAfterFailure);
 
     // 重开 + 快照尾部恢复后，已用 ID 仍拒绝新键重用（含不同候选）。
-    const reopened = openFileThreadStore({ rootDir: root });
+    const reopened = openJsonlThreadStore({ rootDir: root });
     for (const candidateSessionId of ['s1', 's2']) {
       expect(
         await reopened.commit(
@@ -1517,7 +1517,7 @@ describe('thread-owned session succession contract (WO-03)', () => {
       expect(replay.fact).toEqual(reqR.fact);
       expect(replay.projection).toEqual(reqR2.projection);
     }
-    expect(await listEventFiles(root)).toEqual(['1.json', '2.json', '3.json', '4.json']);
+    expect(await readEventPositions(root)).toEqual([1, 2, 3, 4]);
 
     // 迟到 ready 不能匹配新尝试。
     expect(
@@ -1632,7 +1632,7 @@ describe('thread-owned session succession contract (WO-03)', () => {
 
     // 丢弃快照后零起点重建仍拒绝复用，并修复包含完整已用集合的快照。
     await support.deleteSnapshot(THREAD_A);
-    const rebuilt = await openFileThreadStore({ rootDir: root }).recoverProjection(THREAD_A);
+    const rebuilt = await openJsonlThreadStore({ rootDir: root }).recoverProjection(THREAD_A);
     expect(rebuilt.source).toBe('rebuild');
     expect(rebuilt.snapshotStatus).toBe('missing');
     expectProjectionConsistent(rebuilt.projection, prefixAfterR3);

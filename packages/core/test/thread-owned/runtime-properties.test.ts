@@ -16,7 +16,7 @@ import { join } from 'node:path';
 
 import {
   ThreadEventStore,
-  openFileThreadStore,
+  openJsonlThreadStore,
   ThreadRuntime,
   commitThreadEvent,
   projectToolOutcomes,
@@ -1177,7 +1177,7 @@ describe('thread-owned runtime and tool outcome properties (WO-04)', () => {
           calls: new Map(),
           effects: new Map(),
         };
-        let store = openFileThreadStore({ rootDir: root });
+        let store = openJsonlThreadStore({ rootDir: root });
         let activeCrash: string | null = null;
         const barrier = async (phase: string): Promise<void> => {
           if (activeCrash !== null && phase === activeCrash) {
@@ -1487,7 +1487,7 @@ describe('thread-owned runtime and tool outcome properties (WO-04)', () => {
             }
             case 'restart': {
               const previousProjection = await store.readProjection(THREAD_A);
-              store = openFileThreadStore({ rootDir: root });
+              store = openJsonlThreadStore({ rootDir: root });
               runtime = makeRuntime();
               expect(await store.readProjection(THREAD_A)).toEqual(previousProjection);
               reached.restarts += 1;

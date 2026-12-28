@@ -1,22 +1,24 @@
 /**
- * 文件 Adapter 专项测试支撑：把物理布局访问集中在一个模块内。
+ * JSONL 物理 Adapter 专项测试支撑：把物理布局访问集中在一个模块内。
  *
  * 逻辑契约测试与逻辑调用方不导入本模块；只有测试文件 Adapter 行为（缓存失效、
- * 账本损坏、存储根格式标记、事件文件计数与不变性）的用例使用这里的语义化操作。
- * 物理布局（events/<position>.json、projection.json、storage-root.json、tmp）
- * 只出现在文件 Adapter 实现和本支撑模块中。
+ * 账本损坏、存储根格式标记、日志行语义与不变性）的用例使用这里的语义化操作。
+ * 物理布局（events.jsonl、projection.json、storage-root.json 与短暂临时文件）
+ * 只出现在 JSONL Adapter 实现和本支撑模块中。
  */
 
-import { mkdir, mkdtemp, readFile, readdir, rm, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, unlink, writeFile, appendFile, truncate } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import {
-  FileThreadStoreAdapter,
+  JsonlThreadStoreAdapter,
   THREAD_STORE_ROOT_FORMAT_GENERATION,
   THREAD_STORE_ROOT_MARKER_FILE,
-  fileThreadStoreLayout,
-} from '../../src/core/thread-owned/file-store-adapter.js';
+  acquireThreadWriteLock,
+  jsonlThreadStoreLayout,
+} from '../../src/core/thread-owned/jsonl-store-adapter.js';
+import type { ThreadWriteLockHandle } from '../../src/core/thread-owned/jsonl-store-adapter.js';
 import { ThreadEventStore } from '../../src/core/thread-owned/store.js';
 import type {
   ThreadEventCommitBarrierContext,
@@ -35,8 +37,33 @@ function isEnoent(error: unknown): boolean {
   return (error as NodeJS.ErrnoException)?.code === 'ENOENT';
 }
 
+function splitCommittedLines(text: string): { readonly lines: string[]; readonly tornTail: string } {
+  const lastNewline = text.lastIndexOf('\n');
+  const committed = lastNewline + 1;
+  if (committed === 0) {
+    return { lines: [], tornTail: text };
+  }
+  const lines = text.slice(0, committed - 1).split('\n');
+  return { lines, tornTail: text.slice(committed) };
+}
+
 export function createFileStoreTestSupport(rootDir: string) {
-  const layoutOf = (threadId: string) => fileThreadStoreLayout(rootDir, threadId);
+  const layoutOf = (threadId: string) => jsonlThreadStoreLayout(rootDir, threadId);
+
+  const readLogText = async (threadId: string): Promise<string | null> => {
+    try {
+      return await readFile(layoutOf(threadId).eventsFile, 'utf8');
+    } catch (error) {
+      if (isEnoent(error)) return null;
+      throw error;
+    }
+  };
+
+  const writeLogText = async (threadId: string, text: string): Promise<void> => {
+    const layout = layoutOf(threadId);
+    await mkdir(layout.threadDir, { recursive: true });
+    await writeFile(layout.eventsFile, text, 'utf8');
+  };
 
   return {
     rootMarkerName(): string {
@@ -80,61 +107,123 @@ export function createFileStoreTestSupport(rootDir: string) {
       await rm(layoutOf(threadId).snapshotFile, { force: true });
     },
 
-    async listEventFileNames(threadId: string): Promise<string[]> {
+    /** 读取事件日志原始文本；日志不存在返回 null。 */
+    async readEventLogText(threadId: string): Promise<string | null> {
+      return await readLogText(threadId);
+    },
+
+    /** 读取事件日志原始字节（base64），用于不变性断言。 */
+    async readEventLogBase64(threadId: string): Promise<string | null> {
       try {
-        return (await readdir(layoutOf(threadId).eventsDir)).sort(
-          (left, right) => Number.parseInt(left, 10) - Number.parseInt(right, 10),
-        );
+        const bytes = await readFile(layoutOf(threadId).eventsFile);
+        return bytes.toString('base64');
+      } catch (error) {
+        if (isEnoent(error)) return null;
+        throw error;
+      }
+    },
+
+    /** 直接写入事件日志原始文本（覆盖），用于构造物化/损坏前置状态。 */
+    async writeEventLogText(threadId: string, text: string): Promise<void> {
+      await writeLogText(threadId, text);
+    },
+
+    /** 追加一段不保证以换行结尾的文本（通常是半行残片）。 */
+    async appendEventFragment(threadId: string, fragment: string): Promise<void> {
+      const layout = layoutOf(threadId);
+      await mkdir(layout.threadDir, { recursive: true });
+      await appendFile(layout.eventsFile, fragment, 'utf8');
+    },
+
+    /** 追加一条完整行（自动补换行）。 */
+    async appendEventLine(threadId: string, lineText: string): Promise<void> {
+      await this.appendEventFragment(threadId, `${lineText}\n`);
+    },
+
+    /** 把事件日志截断到指定字节长度。 */
+    async truncateEventLogLength(threadId: string, length: number): Promise<void> {
+      await truncate(layoutOf(threadId).eventsFile, length);
+    },
+
+    /** 读取全部完整（以换行结尾）行，不含换行符；末尾无换行残片不计入。 */
+    async readEventLines(threadId: string): Promise<string[]> {
+      const text = await readLogText(threadId);
+      if (text === null) return [];
+      return splitCommittedLines(text).lines;
+    },
+
+    /** 已提交完整行数（末尾无换行残片忽略）。 */
+    async countEventLines(threadId: string): Promise<number> {
+      return (await this.readEventLines(threadId)).length;
+    },
+
+    /** 已提交事实的 position 序列；按日志行顺序解析。 */
+    async readEventPositions(threadId: string): Promise<number[]> {
+      const lines = await this.readEventLines(threadId);
+      return lines.map((line, index) => {
+        const parsed = JSON.parse(line) as { readonly position?: unknown };
+        if (typeof parsed.position !== 'number') {
+          throw new Error(`event log line ${index + 1} has no numeric position`);
+        }
+        return parsed.position;
+      });
+    },
+
+    /** 重写第 N 条完整行（1 起），保留末尾 torn tail。 */
+    async rewriteEventLine(threadId: string, lineNumber: number, lineText: string): Promise<void> {
+      const text = (await readLogText(threadId)) ?? '';
+      const { lines, tornTail } = splitCommittedLines(text);
+      if (!Number.isSafeInteger(lineNumber) || lineNumber < 1 || lineNumber > lines.length) {
+        throw new Error(`event log has no line ${lineNumber}`);
+      }
+      lines[lineNumber - 1] = lineText;
+      await writeLogText(threadId, `${lines.join('\n')}\n${tornTail}`);
+    },
+
+    /** 删除第 N 条完整行（1 起），保留末尾 torn tail。 */
+    async deleteEventLine(threadId: string, lineNumber: number): Promise<void> {
+      const text = (await readLogText(threadId)) ?? '';
+      const { lines, tornTail } = splitCommittedLines(text);
+      if (!Number.isSafeInteger(lineNumber) || lineNumber < 1 || lineNumber > lines.length) {
+        throw new Error(`event log has no line ${lineNumber}`);
+      }
+      lines.splice(lineNumber - 1, 1);
+      const prefix = lines.length === 0 ? '' : `${lines.join('\n')}\n`;
+      await writeLogText(threadId, `${prefix}${tornTail}`);
+    },
+
+    /** 在第 N 条完整行位置插入一行（1 起，N=行数+1 表示追加），保留末尾 torn tail。 */
+    async insertEventLine(threadId: string, lineNumber: number, lineText: string): Promise<void> {
+      const text = (await readLogText(threadId)) ?? '';
+      const { lines, tornTail } = splitCommittedLines(text);
+      if (
+        !Number.isSafeInteger(lineNumber)
+        || lineNumber < 1
+        || lineNumber > lines.length + 1
+      ) {
+        throw new Error(`event log cannot insert at line ${lineNumber}`);
+      }
+      lines.splice(lineNumber - 1, 0, lineText);
+      await writeLogText(threadId, `${lines.join('\n')}\n${tornTail}`);
+    },
+
+    async deleteEventLog(threadId: string): Promise<void> {
+      await rm(layoutOf(threadId).eventsFile, { force: true });
+    },
+
+    /** 列出该 Thread 目录中的文件名（用于断言无常驻临时文件/每事实文件）。 */
+    async listThreadDirEntries(threadId: string): Promise<string[]> {
+      try {
+        return (await readdir(layoutOf(threadId).threadDir)).sort();
       } catch (error) {
         if (isEnoent(error)) return [];
         throw error;
       }
     },
 
-    async countEventFiles(threadId: string): Promise<number> {
-      return (await this.listEventFileNames(threadId)).length;
-    },
-
-    async readEventText(threadId: string, position: number): Promise<string> {
-      return await readFile(join(layoutOf(threadId).eventsDir, `${position}.json`), 'utf8');
-    },
-
-    async writeEventText(threadId: string, position: number, text: string): Promise<void> {
-      const layout = layoutOf(threadId);
-      await mkdir(layout.eventsDir, { recursive: true });
-      await writeFile(join(layout.eventsDir, `${position}.json`), text, 'utf8');
-    },
-
-    async deleteEvent(threadId: string, position: number): Promise<void> {
-      await rm(join(layoutOf(threadId).eventsDir, `${position}.json`), { force: true });
-    },
-
-    async writeUnexpectedEventEntry(threadId: string, name: string, text: string): Promise<void> {
-      const layout = layoutOf(threadId);
-      await mkdir(layout.eventsDir, { recursive: true });
-      await writeFile(join(layout.eventsDir, name), text, 'utf8');
-    },
-
-    async deleteUnexpectedEventEntry(threadId: string, name: string): Promise<void> {
-      await rm(join(layoutOf(threadId).eventsDir, name), { force: true });
-    },
-
-    /** 读取某 Thread 的全部事件文件原始字节（名称 -> base64），用于不变性断言。 */
-    async readEventFilesRaw(threadId: string): Promise<Record<string, string>> {
-      const layout = layoutOf(threadId);
-      let names: string[];
-      try {
-        names = (await readdir(layout.eventsDir)).sort();
-      } catch (error) {
-        if (isEnoent(error)) return {};
-        throw error;
-      }
-      const result: Record<string, string> = {};
-      for (const name of names) {
-        const bytes = await readFile(join(layout.eventsDir, name));
-        result[name] = bytes.toString('base64');
-      }
-      return result;
+    /** 取得该 Thread 的跨进程写锁（仅用于锁竞争/崩溃释放探针）。 */
+    async acquireWriteLock(threadId: string): Promise<ThreadWriteLockHandle> {
+      return await acquireThreadWriteLock(rootDir, threadId as ThreadId);
     },
 
     async readRootMarker(): Promise<string | null> {
@@ -215,7 +304,7 @@ export function createFileStoreTestSupport(rootDir: string) {
 
 export type FileStoreTestSupport = ReturnType<typeof createFileStoreTestSupport>;
 
-/** 文件 Adapter 的共享逻辑契约测试夹具：同一逻辑断言可驱动真实文件后端。 */
+/** JSONL 文件 Adapter 的共享逻辑契约测试夹具：同一逻辑断言可驱动真实文件后端。 */
 export function createFileStoreContractHarness(): LogicalStoreHarness {
   let rootDir: string | null = null;
   const ensureRoot = async (): Promise<string> => {
@@ -224,7 +313,7 @@ export function createFileStoreContractHarness(): LogicalStoreHarness {
     }
     return rootDir;
   };
-  const adapterFor = (root: string) => new FileThreadStoreAdapter({ rootDir: root });
+  const adapterFor = (root: string) => new JsonlThreadStoreAdapter({ rootDir: root });
   return {
     async open(options?: {
       readonly commitBarrier?: (
@@ -249,7 +338,7 @@ export function createFileStoreContractHarness(): LogicalStoreHarness {
     },
     async dropProjectionSnapshot(threadId: string) {
       const root = await ensureRoot();
-      await rm(fileThreadStoreLayout(root, threadId as ThreadId).snapshotFile, { force: true });
+      await rm(jsonlThreadStoreLayout(root, threadId as ThreadId).snapshotFile, { force: true });
     },
     async close() {
       if (rootDir !== null) {

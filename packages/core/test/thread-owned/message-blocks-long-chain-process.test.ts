@@ -15,7 +15,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
   ThreadEventStore,
-  openFileThreadStore,
+  openJsonlThreadStore,
   rebuildSessionSurface,
   rebuildSessionSurfaceFor,
   rebuildSurface,
@@ -219,7 +219,7 @@ function meta(tag: string) {
 }
 
 async function seedRoot(rootDir: string): Promise<readonly EventEnvelope[]> {
-  const store = openFileThreadStore({ rootDir });
+  const store = openJsonlThreadStore({ rootDir });
   const facts: EventEnvelope[] = [];
   facts.push(
     expectCommitted(
@@ -251,8 +251,8 @@ async function seedRoot(rootDir: string): Promise<readonly EventEnvelope[]> {
   return facts;
 }
 
-async function listEventFiles(rootDir: string): Promise<string[]> {
-  return await createFileStoreTestSupport(rootDir).listEventFileNames(THREAD_A);
+async function readEventPositions(rootDir: string): Promise<number[]> {
+  return await createFileStoreTestSupport(rootDir).readEventPositions(THREAD_A);
 }
 
 function assertAgreement(ledger: readonly EventEnvelope[], reason: string): void {
@@ -312,7 +312,7 @@ async function seedReadySuccession(rootDir: string): Promise<{
   readonly facts: EventEnvelope[];
   readonly advanceRequest: ThreadEventCommitRequest;
 }> {
-  const store = openFileThreadStore({ rootDir });
+  const store = openJsonlThreadStore({ rootDir });
   const facts = [...(await seedRoot(rootDir))];
   facts.push(
     expectCommitted(
@@ -362,10 +362,10 @@ describe('message block long chain process fault (WO-14)', () => {
     await worker.kill();
     await worker.waitExit();
 
-    const reopened = openFileThreadStore({ rootDir: root });
+    const reopened = openJsonlThreadStore({ rootDir: root });
     const prefix = await reopened.readCommittedPrefix(THREAD_A);
     expect(prefix).toEqual(seedFacts);
-    expect(await listEventFiles(root)).toEqual(['1.json', '2.json', '3.json', '4.json']);
+    expect(await readEventPositions(root)).toEqual([1, 2, 3, 4]);
     expect(independentModel(prefix).blocks.has('D')).toBe(false);
     expect((await reopened.readContextBlocks(THREAD_A)).blocks.map((b) => b.blockId)).toEqual([
       'A',
@@ -382,7 +382,7 @@ describe('message block long chain process fault (WO-14)', () => {
       blockId: 'D',
       message: { role: 'user', content: 'body-D' },
     });
-    expect(await listEventFiles(root)).toEqual(['1.json', '2.json', '3.json', '4.json', '5.json']);
+    expect(await readEventPositions(root)).toEqual([1, 2, 3, 4, 5]);
     const afterRetry = await reopened.readCommittedPrefix(THREAD_A);
     expect(rebuildSessionSurface(afterRetry, afterRetry.length).orderedBlockIds).toEqual([
       'A',
@@ -394,7 +394,7 @@ describe('message block long chain process fault (WO-14)', () => {
       blockCommitRequest({ idempotencyKey: 'k-b2-retry', eventId: 'e-b2-retry-2' }),
     );
     expect(replay.status).toBe('duplicate');
-    expect(await listEventFiles(root)).toEqual(['1.json', '2.json', '3.json', '4.json', '5.json']);
+    expect(await readEventPositions(root)).toEqual([1, 2, 3, 4, 5]);
     assertAgreement(afterRetry, 'after-retry-block');
   });
 
@@ -406,7 +406,7 @@ describe('message block long chain process fault (WO-14)', () => {
     await worker.kill();
     await worker.waitExit();
 
-    const reopened = openFileThreadStore({ rootDir: root });
+    const reopened = openJsonlThreadStore({ rootDir: root });
     const prefix = await reopened.readCommittedPrefix(THREAD_A);
     expect(prefix).toHaveLength(5);
     expect(prefix.slice(0, 4)).toEqual(seedFacts);
@@ -414,7 +414,7 @@ describe('message block long chain process fault (WO-14)', () => {
       kind: 'block.committed',
       payload: { blockId: 'D', message: { role: 'user', content: 'body-D' } },
     });
-    expect(await listEventFiles(root)).toEqual(['1.json', '2.json', '3.json', '4.json', '5.json']);
+    expect(await readEventPositions(root)).toEqual([1, 2, 3, 4, 5]);
     expect(
       prefix.filter((fact) => fact.kind === 'block.committed' && (fact.payload as { blockId: string }).blockId === 'D'),
     ).toHaveLength(1);
@@ -434,7 +434,7 @@ describe('message block long chain process fault (WO-14)', () => {
 
     const replay = await reopened.commit(blockCommitRequest());
     expect(replay.status).toBe('duplicate');
-    expect(await listEventFiles(root)).toEqual(['1.json', '2.json', '3.json', '4.json', '5.json']);
+    expect(await readEventPositions(root)).toEqual([1, 2, 3, 4, 5]);
     assertAgreement(await reopened.readCommittedPrefix(THREAD_A), 'after-replay-block');
   });
 
@@ -446,11 +446,11 @@ describe('message block long chain process fault (WO-14)', () => {
     await worker.kill();
     await worker.waitExit();
 
-    const reopened = openFileThreadStore({ rootDir: root });
+    const reopened = openJsonlThreadStore({ rootDir: root });
     const prefix = await reopened.readCommittedPrefix(THREAD_A);
     expect(prefix).toEqual(facts);
-    expect(await listEventFiles(root)).toEqual(
-      facts.map((_, index) => `${index + 1}.json`),
+    expect(await readEventPositions(root)).toEqual(
+      facts.map((_, index) => index + 1),
     );
     const blocks = await reopened.readContextBlocks(THREAD_A);
     expect(blocks.blocks.map((b) => b.blockId)).toEqual(['A', 'B', 'C']);
@@ -464,8 +464,8 @@ describe('message block long chain process fault (WO-14)', () => {
 
     const retried = await reopened.commit(advanceRequest);
     expect(expectCommitted(retried).kind).toBe('thread.head.advanced');
-    expect(await listEventFiles(root)).toEqual(
-      [...facts, retried].map((_, index) => `${index + 1}.json`),
+    expect(await readEventPositions(root)).toEqual(
+      [...facts, retried].map((_, index) => index + 1),
     );
     const afterRetry = await reopened.readCommittedPrefix(THREAD_A);
     expect((await reopened.readProjection(THREAD_A)).headSessionId).toBe('s2');
@@ -480,8 +480,8 @@ describe('message block long chain process fault (WO-14)', () => {
 
     const replay = await reopened.commit(advanceRequest);
     expect(replay.status).toBe('duplicate');
-    expect(await listEventFiles(root)).toEqual(
-      [...facts, retried].map((_, index) => `${index + 1}.json`),
+    expect(await readEventPositions(root)).toEqual(
+      [...facts, retried].map((_, index) => index + 1),
     );
     assertAgreement(await reopened.readCommittedPrefix(THREAD_A), 'after-replay-advance');
   });
@@ -494,13 +494,13 @@ describe('message block long chain process fault (WO-14)', () => {
     await worker.kill();
     await worker.waitExit();
 
-    const reopened = openFileThreadStore({ rootDir: root });
+    const reopened = openJsonlThreadStore({ rootDir: root });
     const prefix = await reopened.readCommittedPrefix(THREAD_A);
     expect(prefix).toHaveLength(facts.length + 1);
     expect(prefix.slice(0, facts.length)).toEqual(facts);
     expect(prefix[facts.length]).toMatchObject({ kind: 'thread.head.advanced' });
-    expect(await listEventFiles(root)).toEqual(
-      prefix.map((_, index) => `${index + 1}.json`),
+    expect(await readEventPositions(root)).toEqual(
+      prefix.map((_, index) => index + 1),
     );
     const recovered = await reopened.recoverProjection(THREAD_A);
     expect(recovered.projection.headSessionId).toBe('s2');
@@ -522,8 +522,8 @@ describe('message block long chain process fault (WO-14)', () => {
 
     const replay = await reopened.commit(advanceRequest);
     expect(replay.status).toBe('duplicate');
-    expect(await listEventFiles(root)).toEqual(
-      prefix.map((_, index) => `${index + 1}.json`),
+    expect(await readEventPositions(root)).toEqual(
+      prefix.map((_, index) => index + 1),
     );
     const afterReplay = await reopened.readCommittedPrefix(THREAD_A);
     expect(afterReplay).toEqual(prefix);

@@ -12,7 +12,7 @@ import { createInterface } from 'readline';
 
 import {
   ThreadEventStore,
-  openFileThreadStore,
+  openJsonlThreadStore,
   ThreadRuntime,
   recoverThreadRuntime,
   type RuntimeFactMeta,
@@ -108,7 +108,7 @@ function handleBarrier(
 }
 
 async function run(): Promise<unknown> {
-  const store = openFileThreadStore({
+  const store = openJsonlThreadStore({
     rootDir: input.rootDir,
     commitBarrier(phase: ThreadEventCommitPhase, context) {
       return handleBarrier(phase, context.fact.position, null);

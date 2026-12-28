@@ -1,7 +1,7 @@
 /**
  * WO-15 宿主请求与恢复验收。
  *
- * 全部走真实 ThreadHost / ThreadEventStore / ThreadRuntime / FileThreadStore，
+ * 全部走真实 ThreadHost / ThreadEventStore / ThreadRuntime / JSONL 文件存储，
  * 模型请求使用捕获实际请求的确定性 LLM 替身；请求正文与决策位置由
  * message-blocks-oracle 独立重建后逐项比较，不手工拼装请求账本。
  */
@@ -19,7 +19,7 @@ import {
   assembleThreadHost,
   branchThread,
   compileSessionMessages,
-  openFileThreadStore,
+  openJsonlThreadStore,
   projectContextBlocks,
   projectDecisions,
   projectToolOutcomes,
@@ -294,7 +294,7 @@ describe('WO-15 ThreadHost request and recovery closure', () => {
   it('persists accepted input body, reconstructs requests from committed blocks and survives restart without duplicates', async () => {
     const root = await freshRoot();
     const threadId = 'wo15-input-restart';
-    const store = openFileThreadStore({ rootDir: root });
+    const store = openJsonlThreadStore({ rootDir: root });
     await createHostThread(store, threadId);
 
     const host1 = await assembleThreadHost({
@@ -316,7 +316,7 @@ describe('WO-15 ThreadHost request and recovery closure', () => {
     await host1.dispose();
 
     // 重新打开同一存储根：接纳事实本身已携带正文。
-    const store2 = openFileThreadStore({ rootDir: root });
+    const store2 = openJsonlThreadStore({ rootDir: root });
     const afterAccept = await store2.readCommittedPrefix(threadId);
     const acceptedFact = afterAccept.find((fact) => fact.kind === 'input.accepted');
     expect(acceptedFact?.payload).toEqual({
@@ -366,7 +366,7 @@ describe('WO-15 ThreadHost request and recovery closure', () => {
 
     // 再次进程级重启：新宿主从账本块编译历史，不重复输入/响应。
     const llm2 = new RecordingLLM([finalStep('answer two')]);
-    const store3 = openFileThreadStore({ rootDir: root });
+    const store3 = openJsonlThreadStore({ rootDir: root });
     const host3 = await assembleThreadHost({
       store: store3,
       threadId,
@@ -409,7 +409,7 @@ describe('WO-15 ThreadHost request and recovery closure', () => {
   it('persists hook pending contributions and tool/result blocks in real order; in-flight input and history edits stay out of the request prefix', async () => {
     const root = await freshRoot();
     const threadId = 'wo15-tool-order';
-    const store = openFileThreadStore({ rootDir: root });
+    const store = openJsonlThreadStore({ rootDir: root });
     await createHostThread(store, threadId);
     const external = { effects: 0 };
     const feature = new ToolProbeFeature(() => {
@@ -557,7 +557,7 @@ describe('WO-15 ThreadHost request and recovery closure', () => {
   it('does not fabricate decisions or history after model request failure, and rejects illegal compile input without mutating the ledger', async () => {
     const root = await freshRoot();
     const threadId = 'wo15-request-failure';
-    const store = openFileThreadStore({ rootDir: root });
+    const store = openJsonlThreadStore({ rootDir: root });
     await createHostThread(store, threadId);
     const llm = new RecordingLLM([
       () => {
@@ -635,7 +635,7 @@ describe('WO-15 ThreadHost request and recovery closure', () => {
   it('restores feature state and history after runtime recovery without re-executing completed side effects, and fences late old-generation output', async () => {
     const root = await freshRoot();
     const threadId = 'wo15-recovery';
-    const store = openFileThreadStore({ rootDir: root });
+    const store = openJsonlThreadStore({ rootDir: root });
     await createHostThread(store, threadId);
     const external = { effects: 0 };
     const feature1 = new ToolProbeFeature(() => {
@@ -805,7 +805,7 @@ describe('WO-15 ThreadHost request and recovery closure', () => {
   it('rebuilds requests from the successor Session arrangement, keeps history read-only, and isolates branched threads', async () => {
     const root = await freshRoot();
     const threadId = 'wo15-succession';
-    const store = openFileThreadStore({ rootDir: root });
+    const store = openJsonlThreadStore({ rootDir: root });
     await createHostThread(store, threadId);
     const llm1 = new RecordingLLM([finalStep('a1'), finalStep('a2')]);
     const host1 = await assembleThreadHost({
@@ -965,7 +965,7 @@ describe('WO-15 ThreadHost request and recovery closure', () => {
   it('appends an existing input contribution to an explicit successor Session arrangement instead of relying on inheritance or duplicating the block', async () => {
     const root = await freshRoot();
     const threadId = 'wo15-explicit-omit-input';
-    const store = openFileThreadStore({ rootDir: root });
+    const store = openJsonlThreadStore({ rootDir: root });
     await createHostThread(store, threadId, 's0', 1);
 
     // 合法中间态：输入已接纳并在旧 head s0 提交输入正文块，但在 consume 前终止。
@@ -1115,7 +1115,7 @@ describe('WO-15 ThreadHost request and recovery closure', () => {
   it('repairs a consumed input whose contribution block was never committed, without duplicating it after restart', async () => {
     const root = await freshRoot();
     const threadId = 'wo15-consumed-without-block';
-    const store = openFileThreadStore({ rootDir: root });
+    const store = openJsonlThreadStore({ rootDir: root });
     await createHostThread(store, threadId, 's0', 1);
 
     // 反向合法窗口：consume 已成立，但输入正文贡献块尚未提交。
@@ -1221,7 +1221,7 @@ describe('WO-15 ThreadHost request and recovery closure', () => {
   it('does not materialize an unconsumed accepted input into the Session request', async () => {
     const root = await freshRoot();
     const threadId = 'wo15-unconsumed-input';
-    const store = openFileThreadStore({ rootDir: root });
+    const store = openJsonlThreadStore({ rootDir: root });
     await createHostThread(store, threadId, 's0', 1);
     expect(
       (

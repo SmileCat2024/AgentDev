@@ -12,7 +12,7 @@ import { join } from 'node:path';
 
 import {
   branchThread,
-  openFileThreadStore,
+  openJsonlThreadStore,
   projectContextBlocks,
   projectDecisions,
   projectSessionSurface,
@@ -80,10 +80,10 @@ const BASE_SPEC: CompositionRevisionSpec = {
   axSurface: [],
 };
 
-async function freshStore(): Promise<{ readonly root: string; store: ReturnType<typeof openFileThreadStore> }> {
+async function freshStore(): Promise<{ readonly root: string; store: ReturnType<typeof openJsonlThreadStore> }> {
   const root = await mkdtemp(join(tmpdir(), 'agentdev-message-blocks-long-chain-'));
   roots.push(root);
-  return { root, store: openFileThreadStore({ rootDir: root }) };
+  return { root, store: openJsonlThreadStore({ rootDir: root }) };
 }
 
 function expectCommitted(result: ThreadEventCommitResult): EventEnvelope {
@@ -97,18 +97,18 @@ function expectCommitted(result: ThreadEventCommitResult): EventEnvelope {
 }
 
 async function commitOk(
-  store: ReturnType<typeof openFileThreadStore>,
+  store: ReturnType<typeof openJsonlThreadStore>,
   request: ThreadEventCommitRequest,
 ): Promise<EventEnvelope> {
   return expectCommitted(await store.commit(request));
 }
 
-async function nextPosition(store: ReturnType<typeof openFileThreadStore>): Promise<number> {
+async function nextPosition(store: ReturnType<typeof openJsonlThreadStore>): Promise<number> {
   return (await store.readCommittedPrefix(THREAD_A)).length + 1;
 }
 
 async function appendBlock(
-  store: ReturnType<typeof openFileThreadStore>,
+  store: ReturnType<typeof openJsonlThreadStore>,
   options: {
     readonly blockId: string;
     readonly sessionId: string;
@@ -451,7 +451,7 @@ describe('message block long chains (WO-14)', () => {
     expect(rebuildSurface(ledger, cutS3BeforeE).map((block) => block.blockId)).toEqual(['B', 'C']);
 
     // 重开同一根，所有 Session / 前缀 / 决策读取面逐字段一致。
-    const reopened = openFileThreadStore({ rootDir: root });
+    const reopened = openJsonlThreadStore({ rootDir: root });
     const reopenedLedger = await assertStoreAgreement(reopened, THREAD_A, 'fixed-arrangement-reopen');
     expect(reopenedLedger).toEqual(ledger);
     expect(await reopened.readDecisions(THREAD_A)).toEqual(projectDecisions(ledger));
@@ -557,7 +557,7 @@ describe('message block long chains (WO-14)', () => {
       ),
     ).toMatchObject({ status: 'rejected', reason: 'invalid_event' });
 
-    const reopened = openFileThreadStore({ rootDir: root });
+    const reopened = openJsonlThreadStore({ rootDir: root });
     await assertStoreAgreement(reopened, THREAD_A, 'tool-fold-reopen');
   });
 
@@ -701,7 +701,7 @@ describe('message block long chains (WO-14)', () => {
     expect(projectContextBlocks(ledger).blocks.map((b) => b.blockId)).not.toContain('X');
 
     // 重开后无泄漏；新代表面保持。
-    const reopened = openFileThreadStore({ rootDir: root });
+    const reopened = openJsonlThreadStore({ rootDir: root });
     const reopenedLedger = await assertStoreAgreement(reopened, THREAD_A, 'inherit-empty-fail-reopen');
     expect(reopenedLedger).toEqual(ledger);
     expect((await reopened.readContextBlocks(THREAD_A)).blocks.map((b) => b.blockId)).not.toContain('X');
@@ -806,7 +806,7 @@ describe('message block long chains (WO-14)', () => {
     expect(projectContextBlocks(branchLedger).blocks.map((b) => b.blockId)).toEqual(['branch-A']);
     expect(projectSessionSurface(rootLedger).orderedBlockIds).toEqual(['root-A', 'root-B']);
 
-    const reopened = openFileThreadStore({ rootDir: root });
+    const reopened = openJsonlThreadStore({ rootDir: root });
     await assertStoreAgreement(reopened, THREAD_A, 'branch-root-reopen');
     await assertStoreAgreement(reopened, THREAD_B, 'branch-reopen');
   });
@@ -865,7 +865,7 @@ describe('message block long chains (WO-14)', () => {
     let bothArrived!: () => void;
     const both = new Promise<void>((resolve) => { bothArrived = resolve; });
     const racingStore = (gate: Promise<void>) =>
-      openFileThreadStore({
+      openJsonlThreadStore({
         rootDir: root,
         async commitBarrier(phase) {
           if (phase === 'before-publish') {
@@ -958,8 +958,8 @@ describe('message block long chains (WO-14)', () => {
       }),
     );
 
-    const readRawBytes = async (): Promise<Record<string, string>> =>
-      createFileStoreTestSupport(root).readEventFilesRaw(THREAD_A);
+    const readRawBytes = async (): Promise<string | null> =>
+      createFileStoreTestSupport(root).readEventLogBase64(THREAD_A);
     const bytesBefore = await readRawBytes();
     const ledgerBefore = await assertStoreAgreement(store, THREAD_A, 'before-compile');
     const decisionsBefore = await store.readDecisions(THREAD_A);
@@ -981,7 +981,7 @@ describe('message block long chains (WO-14)', () => {
     expect(await store.readContextBlocks(THREAD_A)).toEqual(blocksBefore);
     expect(await store.readSessionSurface(THREAD_A)).toEqual(surfaceBefore);
 
-    const reopened = openFileThreadStore({ rootDir: root });
+    const reopened = openJsonlThreadStore({ rootDir: root });
     await assertStoreAgreement(reopened, THREAD_A, 'compile-reopen');
   });
 });

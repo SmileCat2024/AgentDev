@@ -14,7 +14,7 @@ import { join } from 'node:path';
 import {
   commitThreadEvent,
   compositionRevisionDigest,
-  openFileThreadStore,
+  openJsonlThreadStore,
   projectContextBlocks,
   projectSessionSurface,
   rebuildSessionSurfaceFor,
@@ -692,7 +692,7 @@ describe('message blocks and session arrangement properties (WO-14)', () => {
           async (ops) => {
             const runRoot = await mkdtemp(join(tmpdir(), 'agentdev-message-blocks-prop-run-'));
             roots.push(runRoot);
-            let store = openFileThreadStore({ rootDir: runRoot });
+            let store = openJsonlThreadStore({ rootDir: runRoot });
             const prefix: EventEnvelope[] = [];
             let metaCounter = 0;
             let blockCounter = 0;
@@ -906,7 +906,7 @@ describe('message blocks and session arrangement properties (WO-14)', () => {
               }
 
               // 真实重开与逐字段独立比较。
-              store = openFileThreadStore({ rootDir: runRoot });
+              store = openJsonlThreadStore({ rootDir: runRoot });
               reopenedCount += 1;
               const diskPrefix = await store.readCommittedPrefix(THREAD_A);
               expect(diskPrefix).toEqual(prefix);

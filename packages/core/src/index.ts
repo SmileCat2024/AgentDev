@@ -382,11 +382,11 @@ export type {
 
 // Thread-Owned Persistence 0.3.0 最小事实契约（WO-01）、可重启事件存储（WO-02）、接续协议（WO-03）、运行时恢复/工具三态（WO-04）、Feature 状态/装配历史（WO-05）与 Binding/分支/游标对账（WO-06；不接旧运行路径）
 export {
-  FileThreadStoreAdapter,
+  JsonlThreadStoreAdapter,
   ThreadOwnedValidationError,
   ThreadEventStore,
   ThreadOwnedStoreError,
-  openFileThreadStore,
+  openJsonlThreadStore,
   ThreadRuntime,
   ThreadFeatureComposition,
   ThreadBindings,
@@ -574,8 +574,8 @@ export type {
   ThreadEventRejectionReason,
   ThreadEventStoreOptions,
   ThreadFactSlice,
-  FileThreadStoreAdapterOptions,
-  OpenFileThreadStoreOptions,
+  JsonlThreadStoreAdapterOptions,
+  OpenJsonlThreadStoreOptions,
   ThreadProjectionSnapshot,
   ThreadProjectionSnapshotLoad,
   ThreadProjectionSnapshotState,

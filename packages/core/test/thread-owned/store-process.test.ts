@@ -19,7 +19,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
   ThreadEventStore,
-  openFileThreadStore,
+  openJsonlThreadStore,
   rebuildFrameworkControlProjection,
 } from '../../src/core/thread-owned/index.js';
 import type {
@@ -223,12 +223,26 @@ function resultOf(message: WorkerMessage): ThreadEventCommitResult {
   return message.result;
 }
 
-async function listEventFiles(rootDir: string): Promise<string[]> {
-  return await createFileStoreTestSupport(rootDir).listEventFileNames(THREAD_A);
+async function readEventPositions(rootDir: string): Promise<number[]> {
+  return await createFileStoreTestSupport(rootDir).readEventPositions(THREAD_A);
+}
+
+async function assertJsonlLogIntact(rootDir: string, expectedLength: number): Promise<void> {
+  const support = createFileStoreTestSupport(rootDir);
+  const lines = await support.readEventLines(THREAD_A);
+  expect(lines).toHaveLength(expectedLength);
+  for (const line of lines) {
+    const parsed = JSON.parse(line) as { readonly position?: unknown };
+    expect(typeof parsed.position).toBe('number');
+  }
+  expect(await readEventPositions(rootDir)).toEqual(
+    Array.from({ length: expectedLength }, (_, index) => index + 1),
+  );
+  expect(((await support.readEventLogText(THREAD_A)) as string).endsWith('\n')).toBe(true);
 }
 
 async function seedThread(rootDir: string) {
-  const store = openFileThreadStore({ rootDir });
+  const store = openJsonlThreadStore({ rootDir });
   const created = committed(
     await store.commit(
       threadCreated({
@@ -280,10 +294,10 @@ describe('thread-owned event store process barriers (WO-02)', () => {
     await worker.waitBarrier('before-publish');
     await worker.kill();
 
-    const reopened = openFileThreadStore({ rootDir: root });
+    const reopened = openJsonlThreadStore({ rootDir: root });
     const prefix = await reopened.readCommittedPrefix(THREAD_A);
     expect(prefix).toEqual(seed.prefix);
-    expect(await listEventFiles(root)).toEqual(['1.json', '2.json']);
+    expect(await readEventPositions(root)).toEqual([1, 2]);
     const recovered = await reopened.recoverProjection(THREAD_A);
     expect(recovered.projection).toEqual(oracleProjection(seed.prefix));
     expect(recovered.projection).toEqual(rebuildFrameworkControlProjection(seed.prefix));
@@ -295,7 +309,7 @@ describe('thread-owned event store process barriers (WO-02)', () => {
     const finalPrefix = await reopened.readCommittedPrefix(THREAD_A);
     expect(finalPrefix).toHaveLength(3);
     expect(finalPrefix[2]).toEqual(retried.fact);
-    expect(await listEventFiles(root)).toEqual(['1.json', '2.json', '3.json']);
+    expect(await readEventPositions(root)).toEqual([1, 2, 3]);
     expect(await reopened.readProjection(THREAD_A)).toEqual(oracleProjection(finalPrefix));
     expect(await reopened.readProjection(THREAD_A)).toEqual(
       rebuildFrameworkControlProjection(finalPrefix),
@@ -314,7 +328,7 @@ describe('thread-owned event store process barriers (WO-02)', () => {
     const support = createFileStoreTestSupport(root);
     expect(await support.readSnapshotText(THREAD_A)).toBe(seed.snapshotText);
 
-    const reopened = openFileThreadStore({ rootDir: root });
+    const reopened = openJsonlThreadStore({ rootDir: root });
     const prefix = await reopened.readCommittedPrefix(THREAD_A);
     expect(prefix).toHaveLength(3);
     expect(prefix[2]).toMatchObject({
@@ -322,7 +336,7 @@ describe('thread-owned event store process barriers (WO-02)', () => {
       kind: 'succession.requested',
       payload: { successionId: 'succ-one', candidateSessionId: 's1' },
     });
-    expect(await listEventFiles(root)).toEqual(['1.json', '2.json', '3.json']);
+    expect(await readEventPositions(root)).toEqual([1, 2, 3]);
 
     const recovered = await reopened.recoverProjection(THREAD_A);
     expect(recovered.source).toBe('snapshot-tail');
@@ -341,13 +355,13 @@ describe('thread-owned event store process barriers (WO-02)', () => {
     // 使用滞后快照重放同一命令：duplicate，不追加第二份事实。
     const replay = duplicate(await reopened.commit(request));
     expect(replay.fact).toEqual(prefix[2]);
-    expect(await listEventFiles(root)).toEqual(['1.json', '2.json', '3.json']);
+    expect(await readEventPositions(root)).toEqual([1, 2, 3]);
 
     // 损坏快照后重放同一命令：仍为 duplicate，且读取回退重建结果一致。
     await support.writeSnapshotText(THREAD_A, '{"broken":');
     const replayWithBrokenCache = duplicate(await reopened.commit(request));
     expect(replayWithBrokenCache.fact).toEqual(prefix[2]);
-    expect(await listEventFiles(root)).toEqual(['1.json', '2.json', '3.json']);
+    expect(await readEventPositions(root)).toEqual([1, 2, 3]);
     const rebuilt = await reopened.recoverProjection(THREAD_A);
     expect(rebuilt.source).toBe('rebuild');
     expect(rebuilt.snapshotStatus).toBe('invalid');
@@ -357,7 +371,7 @@ describe('thread-owned event store process barriers (WO-02)', () => {
     await support.deleteSnapshot(THREAD_A);
     const replayWithoutCache = duplicate(await reopened.commit(request));
     expect(replayWithoutCache.fact).toEqual(prefix[2]);
-    expect(await listEventFiles(root)).toEqual(['1.json', '2.json', '3.json']);
+    expect(await readEventPositions(root)).toEqual([1, 2, 3]);
     const rebuiltMissing = await reopened.recoverProjection(THREAD_A);
     expect(rebuiltMissing.source).toBe('rebuild');
     expect(rebuiltMissing.snapshotStatus).toBe('missing');
@@ -373,10 +387,10 @@ describe('thread-owned event store process barriers (WO-02)', () => {
     await worker.waitBarrier('after-projection');
     await worker.kill();
 
-    const reopened = openFileThreadStore({ rootDir: root });
+    const reopened = openJsonlThreadStore({ rootDir: root });
     const prefix = await reopened.readCommittedPrefix(THREAD_A);
     expect(prefix).toHaveLength(3);
-    expect(await listEventFiles(root)).toEqual(['1.json', '2.json', '3.json']);
+    expect(await readEventPositions(root)).toEqual([1, 2, 3]);
 
     const recovered = await reopened.recoverProjection(THREAD_A);
     expect(recovered.source).toBe('snapshot-tail');
@@ -387,13 +401,13 @@ describe('thread-owned event store process barriers (WO-02)', () => {
 
     const replay = duplicate(await reopened.commit(request));
     expect(replay.fact).toEqual(prefix[2]);
-    expect(await listEventFiles(root)).toEqual(['1.json', '2.json', '3.json']);
+    expect(await readEventPositions(root)).toEqual([1, 2, 3]);
 
     // 丢弃缓存后再重放仍只保留一份事实。
     await createFileStoreTestSupport(root).deleteSnapshot(THREAD_A);
     const replayAfterDiscard = duplicate(await reopened.commit(request));
     expect(replayAfterDiscard.fact).toEqual(prefix[2]);
-    expect(await listEventFiles(root)).toEqual(['1.json', '2.json', '3.json']);
+    expect(await readEventPositions(root)).toEqual([1, 2, 3]);
     const rebuilt = await reopened.recoverProjection(THREAD_A);
     expect(rebuilt.source).toBe('rebuild');
     expect(rebuilt.snapshotStatus).toBe('missing');
@@ -431,18 +445,19 @@ describe('thread-owned event store process barriers (WO-02)', () => {
       expect(result).toMatchObject({ status: 'rejected', reason: 'out_of_order' });
     }
 
-    const reopened = openFileThreadStore({ rootDir: root });
+    const reopened = openJsonlThreadStore({ rootDir: root });
     const prefix = await reopened.readCommittedPrefix(THREAD_A);
     expect(prefix).toHaveLength(3);
     expect(prefix.slice(0, 2)).toEqual(seed.prefix);
     const winnerFact = winners[0].status === 'committed' ? winners[0].fact : null;
     expect(winnerFact).not.toBeNull();
     expect(prefix[2]).toEqual(winnerFact);
-    expect(await listEventFiles(root)).toEqual(['1.json', '2.json', '3.json']);
+    expect(await readEventPositions(root)).toEqual([1, 2, 3]);
     expect((await reopened.readProjection(THREAD_A)).succession?.candidateSessionId).toMatch(
       /^session-(one|two|three)$/,
     );
     expect(await reopened.readProjection(THREAD_A)).toEqual(oracleProjection(prefix));
+    await assertJsonlLogIntact(root, 3);
   });
 
   it('cross-process concurrent identical requests produce one fact and one duplicate', async () => {
@@ -469,12 +484,13 @@ describe('thread-owned event store process barriers (WO-02)', () => {
     expect(winner).not.toBeNull();
     expect(loser).toEqual(winner);
 
-    const reopened = openFileThreadStore({ rootDir: root });
+    const reopened = openJsonlThreadStore({ rootDir: root });
     const prefix = await reopened.readCommittedPrefix(THREAD_A);
     expect(prefix).toHaveLength(3);
     expect(prefix.slice(0, 2)).toEqual(seed.prefix);
     expect(prefix[2]).toEqual(winner);
-    expect(await listEventFiles(root)).toEqual(['1.json', '2.json', '3.json']);
+    expect(await readEventPositions(root)).toEqual([1, 2, 3]);
     expect(await reopened.readProjection(THREAD_A)).toEqual(oracleProjection(prefix));
+    await assertJsonlLogIntact(root, 3);
   });
 });

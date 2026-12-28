@@ -13,7 +13,7 @@ import { join } from 'node:path';
 
 import {
   ThreadEventStore,
-  openFileThreadStore,
+  openJsonlThreadStore,
   ThreadFeatureComposition,
   ThreadOwnedValidationError,
   ThreadRuntime,
@@ -154,7 +154,7 @@ const provenAdapter = {
 describe('thread-owned feature state and composition contract (WO-05)', () => {
   it('captures versioned feature state snapshots with nested value isolation across scopes', async () => {
     const root = await freshRoot();
-    const store = openFileThreadStore({ rootDir: root });
+    const store = openJsonlThreadStore({ rootDir: root });
     await createThread(store);
     const api = controller(store);
 
@@ -258,14 +258,14 @@ describe('thread-owned feature state and composition contract (WO-05)', () => {
     ]);
 
     // 重启后从已提交事实重建相同版本与视图。
-    const reopened = openFileThreadStore({ rootDir: root });
+    const reopened = openJsonlThreadStore({ rootDir: root });
     const restarted = await reopened.readFeatureStates(THREAD_A);
     expect(restarted).toEqual(projection);
   });
 
   it('never lets wrong scope, missing source, missing parent or failed migration pretend continuity', async () => {
     const root = await freshRoot();
-    const store = openFileThreadStore({ rootDir: root });
+    const store = openJsonlThreadStore({ rootDir: root });
     await createThread(store);
     const api = controller(store);
 
@@ -555,7 +555,7 @@ describe('thread-owned feature state and composition contract (WO-05)', () => {
     });
 
     // 重启后降级/恢复关系与决策来源保持一致。
-    const reopened = openFileThreadStore({ rootDir: root });
+    const reopened = openJsonlThreadStore({ rootDir: root });
     const prefix = await reopened.readCommittedPrefix(THREAD_A);
     expect(await reopened.readFeatureStates(THREAD_A)).toEqual(projectFeatureStates(prefix));
     expect(await reopened.readDecisions(THREAD_A)).toEqual(projectDecisions(prefix));
@@ -570,7 +570,7 @@ describe('thread-owned feature state and composition contract (WO-05)', () => {
     const baseDigest = compositionRevisionDigest(BASE_SPEC);
     for (const change of ['declared', 'implementation', 'behavior', 'ax'] as const) {
       const root = await freshRoot();
-      const store = openFileThreadStore({ rootDir: root });
+      const store = openJsonlThreadStore({ rootDir: root });
       await createThread(store);
       const api = controller(store);
       await api.captureFeatureState(
@@ -642,7 +642,7 @@ describe('thread-owned feature state and composition contract (WO-05)', () => {
 
   it('rolls back failed hot-reload candidates without replacing the effective composition', async () => {
     const root = await freshRoot();
-    const store = openFileThreadStore({ rootDir: root });
+    const store = openJsonlThreadStore({ rootDir: root });
     await createThread(store);
     const api = controller(store);
     await api.captureFeatureState(
@@ -749,7 +749,7 @@ describe('thread-owned feature state and composition contract (WO-05)', () => {
 
   it('associates behavior-affecting hook results with decisions or tool calls and excludes pure observation', async () => {
     const root = await freshRoot();
-    const store = openFileThreadStore({ rootDir: root });
+    const store = openJsonlThreadStore({ rootDir: root });
     await createThread(store);
     const api = controller(store);
 
@@ -895,7 +895,7 @@ describe('thread-owned feature state and composition contract (WO-05)', () => {
 
   it('rejects malformed feature, composition, decision and hook facts at the pure contract boundary', async () => {
     const root = await freshRoot();
-    const store = openFileThreadStore({ rootDir: root });
+    const store = openJsonlThreadStore({ rootDir: root });
     await createThread(store);
     const prefix1 = await store.readCommittedPrefix(THREAD_A);
 

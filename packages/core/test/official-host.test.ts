@@ -15,7 +15,7 @@ import {
   OpencodeBasicFeature,
   SkillFeature,
   ThreadEventStore,
-  openFileThreadStore,
+  openJsonlThreadStore,
   ThreadHostError,
   TodoFeature,
   UserInputFeature,
@@ -131,7 +131,7 @@ describe('official package: @agentdevjs/core', () => {
   it('rejects invalid Core Feature assembly before any ledger write', async () => {
     const root = await mkdtemp(join(tmpdir(), 'agentdev-core-official-err-'));
     try {
-      const store = openFileThreadStore({ rootDir: root });
+      const store = openJsonlThreadStore({ rootDir: root });
       await createOfficialThread(store, { threadId: 'thread-core-error' });
       const llm = new ScriptedLLM(finalOnly('never'));
       await expect(

@@ -137,7 +137,7 @@
 
 ## WO-18：ThreadHost 会话事件、outcome 与 usage（O2）
 
-**状态**：待派发（依赖 WO-17）。计划 §4.2、§4.4、§6 O2。
+**状态**：已完成并验收，提交 `6cae0a8`；证据见 [WO-18 验收报告](../reference/agentdev-030-wo18-acceptance-report.md)。计划 §4.2、§4.4、§6 O2。
 
 **目标**：`onSessionEvent` 发出与旧 `SessionEvent` 同形的 turn/item 事件；补齐 `ThreadHostCallOutcome` 的对齐字段（`model`、`pendingWakeups`、`source`、`sourceRef`、`consumedSourceRefs`、`interruptedBy`）；记录 `UsageStats` 并提供 `getUsage()` / `getLastCallOutcome()`。
 

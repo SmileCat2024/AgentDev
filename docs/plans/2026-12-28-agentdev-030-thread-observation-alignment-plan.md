@@ -1,7 +1,7 @@
 # AgentDev 0.3.0：ThreadHost 观测面对标计划
 
 - 日期：2026-12-28
-- 状态：实施中（WO-17 / O1 已验收，提交 `62d1672`；WO-18–WO-20 待实施）
+- 状态：实施中（WO-17 / O1 与 WO-18 / O2 已验收，提交 `62d1672`、`6cae0a8`；WO-19、WO-20 待实施）
 - 依据：[ThreadHost 观测面对标缺口调查](../investigations/2026-12-28-agentdev-030-thread-observation-gap.md)；AgentDevClaw-0.3.0 ADR-0079 与 Claw 接入计划
 - 范围：AgentDev Core `packages/core/src/core/thread-owned/`（`ThreadHost`、`host.ts`）以及 `notification.ts` / `execution-status.ts` / `session-events.ts` / `usage.ts` 的复用；不改持久化与接续语义，不改 Claw 产品代码
 - 目标：ThreadHost 的观测能力与旧 Agent 对等，使 Claw 的流式进度、运行状态条、turn 事件、用量账本能够直接建立在 ThreadHost 上

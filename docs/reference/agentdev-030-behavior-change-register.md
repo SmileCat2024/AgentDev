@@ -131,6 +131,18 @@
 - **验证证据**：V8 TLA 模型基线与九条故障对照；WO-14 Core 持久化与编排、WO-15 ThreadHost 实际请求、决策请求原点、恢复与 Hook 边界测试；`message-blocks-oracle.ts` 独立比较每代及每个请求切点的有序正文和来源。WO-15 修复了输入块先落盘、后继显式省略后新代消费丢失输入的边界，新增 `block.appended` 与双向恢复回归；V7 的旧验收对应全局可见性，已被本契约替代。
 - **后续入口**：[WO-14 验收报告](agentdev-030-wo14-acceptance-report.md)与 [WO-15 验收报告](agentdev-030-wo15-acceptance-report.md)。物理存储后端、旧根自动迁移、块编辑体验、便捷共享 API 和产品 UI 仍不在本阶段。
 
+### BC-010：ThreadHost 以实例 observer 提供与旧 Agent 对齐的观测面
+
+- **影响层**：Core / 宿主适配
+- **影响对象**：宿主平台（Claw）的流式进度、运行状态、turn 事件、用量账本；Feature 的观测型 Hook
+- **旧行为**：旧 `Agent` 运行期间经 LLM 适配器 `emitNotification`、`ExecutionStatus`、`session-events`、`DebugHub` 与 `CallOutcome`/`getUsage()` 持续暴露中间状态。
+- **新行为**：`ThreadHostOptions.observer` 提供 `onNotification` / `onSessionEvent` / `onExecutionStatus` 三个回调与 `scope`（threadId/sessionId/generation/agentId?）；`runInput` 建立通知作用域，`llm.chat` 包 `withObservedModelRequest`，发 `call.start` / `call.finish` / `tool.start` / `tool.complete` / `execution.finish` 通知；`ExecutionStatus` 实时快照与 `readExecutionStatus()`；`SessionEvent` 形状的 turn/item 事件；`ThreadHostCallOutcome` 补 `model`、`pendingWakeups`、`source`、`sourceRef`；`getUsage()` / `getLastCallOutcome()`；补 `PreCallStart` 准入 guard（拒绝 `rejected / admission_denied`，不消费输入）与 `TurnInterrupted`（AbortSignal 取消）。observer 按实例挂载、回调抛错隔离、dispose 后停止；观察事件不写账本。
+- **原因**：Claw 的 UI（流式进度、运行状态条）、turn 事件、ACP 与用量账本都依赖这套观测信号；ThreadHost 原只返回整轮结果，无法承接产品 UI。
+- **依据**：[ThreadHost 观测面对标计划](../plans/2026-12-28-agentdev-030-thread-observation-alignment-plan.md)；[缺口调查](../investigations/2026-12-28-agentdev-030-thread-observation-gap.md)；ADR-0079 D12。
+- **状态**：verified
+- **验证证据**：WO-17（O1，`62d1672`）、WO-18（O2，`6cae0a8`）、WO-19（O3，`83931f1`）、WO-20（O4，`ad2b02c`）；WO-20 用同一确定性场景驱动旧 Agent 与 ThreadHost，场景 1–7 归一化后一致、8–9 新侧通过，已知差异（`llm.requesting` 额外投递、`steps` 口径、模型失败错误码、失败工具 error 文案、`model.providerStopReason` 超集）记录在 [WO-20 验收报告](agentdev-030-wo20-acceptance-report.md)。
+- **后续入口**：Claw 侧仍需把 observer 接入 UI/SSE/用量通道（Claw 接入计划 C3/C5）；TurnAuthority 撤销模型未引入，`TurnInterrupted` 仅由 AbortSignal 触发。
+
 ## 维护记录
 
 | 日期 | 事项 | 证据 |
@@ -149,3 +161,4 @@
 | 2026-12-28 | WO-10 消息块逻辑契约与 Session surface（`c8b4196`）及 WO-11 五条长链路与真实子进程故障证据；V7 语义后被 V8 取代 | `c8b4196`、旧 V7 报告 |
 | 2026-12-28 | V8 改为 Session 内只追加、代间自由编排；WO-14 实现不可变正文、独立编排、原子接续、删除全局退役及根代际 2；BC-009 更新为 `implemented` | `a48944a`、[WO-14 验收报告](agentdev-030-wo14-acceptance-report.md) |
 | 2026-12-28 | WO-15 完成宿主真实请求、输入正文与工具结果持久、请求原点回指、Hook 前缀保护和恢复；修复新 Session 显式省略已提交输入块时的丢失窗口，新增 `block.appended` 与反向恢复；BC-009 标 `verified` | `a334a32`、[WO-15 验收报告](agentdev-030-wo15-acceptance-report.md) |
+| 2026-12-28 | WO-17–WO-20 观测面对齐：observer 接口与通知通道、会话事件/outcome/usage、PreCallStart/TurnInterrupted Hook 补齐与逐字段对照、旧 Agent 与 ThreadHost 对等性 harness；新增 BC-010 并标 `verified` | `62d1672`、`6cae0a8`、`83931f1`、`ad2b02c`、[WO-20 验收报告](agentdev-030-wo20-acceptance-report.md) |

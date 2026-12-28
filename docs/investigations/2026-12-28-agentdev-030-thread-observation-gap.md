@@ -1,7 +1,7 @@
 # AgentDev 0.3.0：ThreadHost 观测面与旧 Agent 的对标缺口
 
 - 日期：2026-12-28
-- 状态：调查，未修复；`ThreadHost` 观测面未对齐旧 Agent，Claw 产品接入（UI/流式）前必须补齐
+- 状态：已对齐（WO-17–WO-20 已验收，提交 `62d1672`、`6cae0a8`、`83931f1`、`ad2b02c`；对等性矩阵与已知差异见 [WO-20 验收报告](../reference/agentdev-030-wo20-acceptance-report.md)）
 - 范围：`packages/core/src/core/thread-owned/`（`ThreadHost`）对照 `packages/core/src/core/`（旧 `Agent`、`notification`、`execution-status`、`session-events`、`debug-hub`）
 - 背景：为 Claw 侧接入做调研时，发现 `ThreadHost` 只返回整轮结果，没有流式/回合级观察；进一步对比旧 `Agent` 发现观测面缺口不止流式一项。
 

@@ -398,6 +398,8 @@ export {
   assembleThreadHost,
   buildOfficialCompositionSpec,
   describeOfficialFeature,
+  sha256Prefixed,
+  stableStringify,
   validateOfficialFeatureAssembly,
   branchThread,
   commitThreadEvent,

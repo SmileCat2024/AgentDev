@@ -77,6 +77,8 @@ export type {
 export {
   buildOfficialCompositionSpec,
   describeOfficialFeature,
+  sha256Prefixed,
+  stableStringify,
   validateOfficialFeatureAssembly,
 } from './official.js';
 export type {

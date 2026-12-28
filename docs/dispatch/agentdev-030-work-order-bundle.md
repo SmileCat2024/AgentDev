@@ -187,7 +187,7 @@
 
 ## WO-22：ThreadHost 接续/分支所需公开接口补齐
 
-**状态**：待执行。来源：Claw 0.3.0 审计（system prompt 接续后错序/重复、分支内容基线、Feature 状态恢复）。
+**状态**：已完成并验收；实现提交见 git log `feat(core): expose previewSystemMessage and hash helpers (WO-22)`。来源：Claw 0.3.0 审计（system prompt 接续后错序/重复、分支内容基线、Feature 状态恢复）。
 
 **目标**：为 Claw 侧在不绕过 Core 契约的前提下修复接续系统提示词顺序与分支初始化，补齐少量只读/纯函数公开导出；不改事件契约、不动旧 Agent 路径。
 

@@ -878,6 +878,24 @@ export class ThreadHost {
     return this.context.getAll();
   }
 
+  /**
+   * 按当前 Feature 数据源注册表与 `systemContext` 预览系统提示词渲染结果。
+   *
+   * 只读：不写任何事实、不提交块。无 `systemMessage` 时返回 `''`；渲染失败按
+   * `context_compile_failed` / `system-prompt` 形状抛出。
+   */
+  async previewSystemMessage(): Promise<string> {
+    try {
+      return await this.renderSystemMessage();
+    } catch (error) {
+      throw new ThreadHostError(
+        'context_compile_failed',
+        `system prompt could not be rendered: ${errorMessage(error)}`,
+        { stage: 'system-prompt', reason: 'system_prompt_render_failed' },
+      );
+    }
+  }
+
   getCompositionRevision(): number {
     return this.effectiveRevision;
   }
@@ -1879,16 +1897,7 @@ export class ThreadHost {
     if (this.contextConstructed) return;
     await this.syncWorkingContext();
     this.pendingContributions = [];
-    let systemMessage: string;
-    try {
-      systemMessage = await this.renderSystemMessage();
-    } catch (error) {
-      throw new ThreadHostError(
-        'context_compile_failed',
-        `system prompt could not be rendered: ${errorMessage(error)}`,
-        { stage: 'system-prompt', reason: 'system_prompt_render_failed' },
-      );
-    }
+    const systemMessage = await this.previewSystemMessage();
     if (systemMessage.trim().length > 0) {
       this.pendingContributions.push({ role: 'system', content: systemMessage });
       this.restoreWorkingContext([...this.committedSurfaceMessages, ...this.pendingContributions]);

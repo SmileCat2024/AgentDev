@@ -2,8 +2,9 @@
 
 - 适用仓库：`D:\code\AgentDev-0.3.0`
 - 上位契约：AgentDevClaw-0.3.0 `docs/adr/0079-thread-owned-persistence-agentdev-030.md`
-- 工单状态：WO-01 至 WO-07 已完成；WO-08 已执行并在返修后通过 V6 长链路、逐包复验与受控并发，结果见 [WO-08 验收报告](../reference/agentdev-030-wo08-acceptance-report.md)（派发方本轮已全量复跑 TLC：退出码 0，六模型八对照通过；额外全仓回归由派发方负责；返修改动保留工作区 diff 等待验收）
-- 规则：每个工单完成后先做阶段验收，再开放依赖它的下一工单
+- 工单状态：WO-01 至 WO-09 已完成既定范围；Feature 状态、装配历史、工具三态和 Binding 已完成其既定契约。消息块 Thread 化尚未实现，不能把现有 Message/Context 回放当作消息块完成证据；WO-10 起改为消息块逻辑契约、Session surface 和相关验证，物理后端 seam 后置。
+- 规则：每个工单完成后先做阶段验收，再开放依赖它的下一工单；当前调查确认 WO-01 至 WO-09 只证明既有生命周期、Feature 状态、装配、Binding 和当前文件 Adapter，未证明消息块 Thread 化；WO-10/WO-11 先负责消息块逻辑契约与长链路，WO-12 后置为按需的物理后端 seam，Claw 隔离探针另行安排；消息块阶段完成前不进入 Claw Thread-Owned 实际运行链路
+- 后续路线：[消息块缺口调查](../investigations/2026-12-28-agentdev-030-message-block-gap.md) → 消息块契约与验证计划；[逻辑存储与物理后端收敛计划](../plans/2026-12-28-agentdev-030-storage-seam-and-backend-plan.md) 后置为独立工程议题
 
 ## 共用验收入口
 
@@ -18,6 +19,73 @@
 | WO-06 | ThreadOwnedPersistence | 分支不改根、结果路由与断连后 Binding 对账 |
 | WO-07 | 官方包适用切片；通知层不以模型替代 | 包清单逐包核销，记录实际加载来源和重连结果 |
 | WO-08 | `node specs/tla/check.mjs --controls` | 同一版本上复验 V6 全场景、行为登记与包级报告 |
+| WO-09 | 存储根格式契约测试 | 根代际初始化、未知代际拒绝和无标记数据根拒绝 |
+| WO-10 | 消息块参考模型与契约测试 | block 身份、来源关系和 Session surface 可重建；不做编辑体验 |
+| WO-11 | 消息块长链路与接续测试 | 接续、精简、恢复、分支和编译失败保持 surface 可回指 |
+| WO-12 | 逻辑存储 seam 与物理基准 | 只有实际数据规模证明必要时才改变物理后端 |
+
+## WO-10：消息块逻辑契约与 Session surface
+
+**状态**：待设计裁决，尚未派发。
+
+**目标**：在不泄漏供应商消息格式、也不重做已完成 Feature 状态契约的前提下，建立 Thread 范围内 ContextBlock 身份、来源关系和 Session surface 的最小逻辑接口。
+
+**前置材料**：消息块缺口调查、ADR-0002 D11、INV-016 至 INV-019、现有 `Message` / `Context` / Thread event contract。
+
+**范围**：
+
+- ContextBlock 与 SessionContextSurface 的最小类型和生命周期；
+- block 身份、Thread/Session/producer 归属、状态和 `derivedFrom`；
+- surface 顺序、可见性和 role projection；
+- 缺失、跨 Thread、乱序和来源循环的拒绝语义；
+- 决策记录对 surface 的引用；
+- 逻辑契约与现有 Message/Context 编译适配的 seam。
+
+**不在范围内**：
+
+- Feature 状态版本重做；
+- SQLite/JSONL/数据库替换；
+- 供应商特有 block 直接进入 Core 类型；
+- 旧 Session 数据迁移；
+- Session 块编辑、重排、拖拽等开发体验；
+- 面向 Feature 作者的便捷共享消息块 API；
+- Claw 产品层接入。
+
+**必须验证**：
+
+- 同一事实前缀可重建相同 block registry 和 Session surface；
+- 摘要、折叠、替代生成新 block 并保留 `derivedFrom`；
+- 跨 Thread 引用、循环来源、乱序 surface 和未知 block 明确拒绝；
+- 重启、接续、分支不改变已提交 block 身份；
+- LLM 编译失败不改变 Thread block 事实；
+- 现有 Feature 状态测试继续通过且不新增 Feature 版本字段。
+
+**退出证据**：INV-016 至 INV-019 的契约测试、性质测试、故障测试和未覆盖边界；更新 BC-009，但不得把消息块状态标为 verified，除非实现和长链路证据齐全。
+
+## WO-11：消息块与接续/精简/恢复/分支长链路
+
+**状态**：WO-10 验收后派发。
+
+**目标**：只验证消息块逻辑在 Session 接续、精简/摘要、Runtime 恢复、分支和模型编译失败时保持可回指；不扩展到块编辑体验或便捷共享 API。
+
+**必须验证**：
+
+- 同一 Thread 连续接续后旧 surface 只读、新 surface 明确；
+- 摘要和工具折叠的来源关系完整；
+- Runtime 重启后 surface、顺序和可见性可重建；
+- 分支只共享不可变祖先 block，不共享可变 surface；
+- 供应商编译失败保留逻辑 block 事实；
+- 旧/缺失/跨 Thread block 引用按契约拒绝或降级。
+
+**退出证据**：V7 全部场景、独立参考模型、进程级故障测试和行为变化登记 BC-009。
+
+## WO-12：逻辑存储 seam 与物理后端基准
+
+**状态**：WO-10/11 完成后按实际需要派发。
+
+**目标**：将逻辑 Thread Store 与当前文件 Adapter 解耦，并基于真实数据规模决定是否需要后端替换或 Feature 状态正文外置。
+
+**约束**：不提前新增 `stateRef`、`stateDigest` 或通用迁移框架；不改变已确认的消息块、Feature 状态和生命周期语义。
 
 ## WO-01：建立 Core 事实模型和事件边界
 

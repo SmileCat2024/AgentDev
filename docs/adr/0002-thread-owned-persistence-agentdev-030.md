@@ -1,7 +1,7 @@
 # ADR-0002：Thread-Owned Persistence 作为 AgentDev 0.3.0 内核契约
 
 - 日期：2026-12-27
-- 状态：Proposed（架构方向已裁决，尚未由本仓库实现证明）
+- 状态：Proposed（Feature 状态与装配历史已实现；消息块 Thread 化尚未实现；物理后端仍不是长期契约）
 - 范围：AgentDev Core、官方运行包和 Core 公共契约
 - 上位文档：[AgentDevClaw-0.3.0 ADR-0079](../../../AgentDevClaw-0.3.0/docs/adr/0079-thread-owned-persistence-agentdev-030.md)
 
@@ -12,8 +12,8 @@ AgentDev 0.3.0 是新的公共 API 世代。它以 Thread-Owned Persistence 作�
 - Thread 是持续工作的逻辑持久化根；
 - Session 是同一 Runtime 内的模型决策阶段；
 - Runtime generation 是运行载体的生命周期事实；
-- Feature 是自身业务状态的语义所有者；
-- 事件账本是框架事实主线，控制投影和快照是可重建读取面；
+- Feature 是自身业务状态的语义所有者；消息块是 Core/Thread 的独立上下文事实，具有稳定身份、来源关系和 Session surface；
+- 事件账本是框架事实主线，控制投影和快照是可重建读取面；逻辑账本不绑定某一种物理后端；
 - 工具副作用必须区分已执行、已交付和未知；
 - 正常 Session 接续不创建新的 Runtime generation；
 - 真正分支创建新的 Thread；
@@ -30,7 +30,7 @@ AgentDev 0.3.0 是新的公共 API 世代。它以 Thread-Owned Persistence 作�
 - [`docs/plans/2026-12-27-agentdev-030-verification-and-dispatch-plan.md`](../plans/2026-12-27-agentdev-030-verification-and-dispatch-plan.md)
 - [`docs/dispatch/agentdev-030-work-order-bundle.md`](../dispatch/agentdev-030-work-order-bundle.md)
 
-本 ADR 只锁定对象所有权、生命周期和不变量，不规定表结构、具体模块拆分或工单顺序。若实现证明这些性质需要改变，必须修订 ADR，不得只修改代码或计划。
+本 ADR 只锁定逻辑对象所有权、生命周期和不变量，不规定表结构、具体模块拆分或当前物理介质。`ThreadEventStore` 的本地目录文件实现属于当前验证后端，不是逻辑契约；逻辑存储必须保留替换物理后端的空间。Feature 状态的业务语义属于 Feature，当前是否把状态正文内嵌事件或外置存储属于未决物理选择。若实现证明这些性质需要改变，必须修订 ADR，不得只修改代码或计划。
 
 ## 必须保持的不变量
 
@@ -41,9 +41,11 @@ AgentDev 0.3.0 是新的公共 API 世代。它以 Thread-Owned Persistence 作�
 5. 事件只表达已提交事实；投影、快照、UI、SSE、IPC 和日志镜像不能成为并行真相。
 6. 控制投影必须可从同一事实前缀确定性重建。
 7. Feature 私有业务状态由 Feature 解释，Core 只保存状态版本、来源、范围和恢复关系。
-8. 工具或外部副作用必须区分已执行、已交付和未知；未知不能静默重做。
-9. 每次模型决策能够回指 Thread、Session、Runtime generation 和 CompositionRevision。
-10. 分支创建新的 Thread，不共享可变 head、Inbox、状态指针或执行权。
+8. ContextBlock 在 Thread 范围内具有稳定身份、来源关系和生命周期；Session surface 的顺序与可见性可从已提交事实重建。
+9. 决策记录能够同时回指实际使用的消息块 surface、Feature 状态版本和 CompositionRevision。
+10. 工具或外部副作用必须区分已执行、已交付和未知；未知不能静默重做。
+11. 每次模型决策能够回指 Thread、Session、Runtime generation 和 CompositionRevision。
+12. 分支创建新的 Thread，不共享可变 head、Inbox、状态指针或执行权。
 
 ## 验证责任
 

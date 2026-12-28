@@ -1,7 +1,7 @@
 # AgentDev 0.3.0 行为变化登记册
 
 - 适用范围：AgentDev Core、官方运行包和 Core 公共契约直接影响的宿主适配
-- 状态：WO-01 至 WO-08 已实现；WO-08 长链路验收、逐包复验与受控并发通过后逐条补齐证据并标 `verified`；派发方本轮已全量复跑 TLC（退出码 0，六模型八对照通过）；额外全仓回归由派发方负责。返修（工作区 diff，未提交）将工具 `tool.result.delivered` 改为下一次包含目标结果的实际模型请求成功取得响应后才确认。逐项证据与限制见 [WO-08 验收报告](agentdev-030-wo08-acceptance-report.md)
+- 状态：WO-01 至 WO-09 已实现并完成既定范围验收；Feature 状态、装配历史、工具三态和 Binding 已有实现证据。消息块 Thread 化尚未实现，新增 BC-009 保持 `accepted`，不能把既有 Message/Context 回放测试算作消息块验证。物理后端 seam 仍是后续议题。
 - 上位依据：AgentDevClaw-0.3.0 ADR-0079；本仓库 ADR-0002
 
 ## 使用规则
@@ -118,6 +118,18 @@
 - **验证证据**：WO-07 提供宿主替身接入和零旧数据读取证据：`ThreadHost` / `official.ts` 仅消费 Thread-Owned 公共契约，不导入旧 `AgentSession` / `FileSessionStore` / `WorkThread`；`scripts/verify-official-packages.mjs` 清除 `AGENTDEV_*` / `PROTOCLAW_*` / `XIAOMI_TTS_API_KEY` 环境变量后逐包 build/严格 typecheck/契约测试；Viewer 仅回环、外部平台使用确定性 metadata + `facade.onCall` 替身、模型与网络使用本地确定性替身，不依赖 Claw UI、真实账号或真实网络，见 [官方运行包接入契约与逐包矩阵](agentdev-030-official-package-contract.md)；WO-08 V6-8 核对 19 个 workspace 与验证脚本清单一致、逐包构建/严格 typecheck/官方契约测试与加载来源核销；`host.ts`/`official.ts` import 行不引用旧 Session/WorkThread；本轮未修改 Claw 仓库，只定义 Claw 尝试接入步骤与判据（见 [WO-08 验收报告](agentdev-030-wo08-acceptance-report.md) 第 9 节）；完整依赖审计与 Claw 产品层仍属后续宿主工程范围。
 - **提交**：`ff79cab`、`f2a45e6`
 - **状态**：verified
+
+### BC-009：模型决策输入由消息数组提升为可回指的 Thread ContextBlock surface
+
+- **影响层**：Core / Feature 变换 / 宿主适配
+- **影响对象**：接续策略作者、精简/摘要实现者、模型编译层、审计与恢复工具
+- **旧行为**：模型上下文主要以 `Message[]`、`ContextSnapshot` 或供应商消息 block 形态传递；这些对象没有 Thread 范围内稳定身份、来源关系和 Session surface 事实。
+- **新行为**：每个进入决策环境的上下文贡献具有 Thread 范围内稳定身份；Session 记录采用的 block 顺序和可见性；摘要、折叠和替代通过 `derivedFrom` 表达；决策可回指实际使用的 surface。
+- **原因**：没有消息块事实，系统只能观察一次模型请求，不能从 Thread 账本还原模型实际看到了什么，也无法解释接续和精简后的来源关系。
+- **依据**：AgentDevClaw ADR-0079 D11；AgentDev-0.3.0 消息块缺口调查；INV-016 至 INV-019。
+- **状态**：accepted
+- **验证证据**：尚未实现。现有 `Message` / `ContextSnapshot` / `session-format` 测试只证明消息数组和供应商兼容格式的编解码，不证明 ContextBlock 身份、来源关系或 Session surface。
+- **后续入口**：V7；先完成 Core 内部消息块逻辑与上下文接续闭环。块编辑体验、便捷共享 API 和产品 UI 不在本阶段；消息块逻辑契约完成前，不进入 Claw Thread-Owned 实际接入。
 
 ## 维护记录
 

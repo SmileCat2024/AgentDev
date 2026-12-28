@@ -3,13 +3,13 @@
 - 日期：2026-12-27
 - 基线：`ff79cab`（WO-07 完成提交）
 - 状态：WO-08 已执行并在返修后复验；V6 九组长链路、逐包 build/严格 typecheck/契约测试与受控并发通过；TLC 已由派发方本轮全量复跑（退出码 0，六模型八对照通过）；额外全仓回归由派发方负责
-- 范围：`packages/core/src/core/thread-owned/` 公共宿主必要修正、`packages/core/test/thread-owned/` 长链路与故障资产、`scripts/verify-wo08-long-chain.mjs` 可重复入口、文档收口
+- 范围：`packages/core/src/core/thread-owned/` 公共宿主必要修正、`packages/core/test/thread-owned/` 长链路与故障资产、`scripts/verify-wo08-long-chain.mjs` 可重复入口、文档收口；不包含 ContextBlock 身份、来源关系或 Session context surface
 - 依据：本仓库 [ADR-0002](../adr/0002-thread-owned-persistence-agentdev-030.md)；AgentDevClaw-0.3.0 `docs/adr/0079-thread-owned-persistence-agentdev-030.md`；[验证与派发计划](../plans/2026-12-27-agentdev-030-verification-and-dispatch-plan.md) V6；[不变量目录](agentdev-030-invariant-catalog.md)；[行为变化登记册](agentdev-030-behavior-change-register.md)；[WO-08 工单](../dispatch/agentdev-030-work-order-bundle.md)
 - 提交：`f2a45e6`（首轮实现、测试与验证入口）、`8987370`（首轮文档收口）；**工具交付证据时序返修、全仓隔离入口与相关夹具修复均保留在工作区 diff，未执行 `git add` / `git commit` / `git push`，等待验收**
 
 ## 1. 结论摘要
 
-- **V6 九组长链路全部通过**（`9/9`）：
+- **V6 九组长链路全部通过**（`9/9`），覆盖既定生命周期、账本、恢复、工具、Feature 状态、装配、Binding 和官方包范围；该结果不覆盖 ContextBlock 身份、来源关系或 Session context surface：
   - 进程内场景（真实 `ThreadHost` / `ThreadEventStore` / 真实临时落盘 / 外部替身）：V6-1、V6-4、V6-5、V6-6、V6-7、V6-8；
   - 真实子进程故障场景（父子控制行屏障、真实进程终止、账本外效果与模型请求见证）：V6-2、V6-3、V6-9。
 - **逐包复验通过**：19/19 构建、19/19 严格类型检查、19/19 官方契约测试通过（含加载来源核销与官方包共享生命周期 fast-check）。
@@ -214,7 +214,7 @@ node scripts/test-workspaces-isolated.mjs --log=.agentdev/temp/isolated-workspac
 
 ## 10. 最终复核（2026-12-28）
 
-**可以在隔离数据根开始 Claw 接入试验，不批准替换生产数据或直接上线。** 以 `3a9e06d` 的交付判据为准：宿主只有在包含目标工具结果的请求取得模型响应后才确认交付。未取得确认不能推断模型一定没收到，更不能据此重新执行工具。
+**消息块 Thread 化完成前，不进入 Claw Thread-Owned 实际接入。** 既有 V6 结果只支持在隔离数据根继续进行已覆盖范围的框架实验，不批准替换生产数据或直接上线。 以 `3a9e06d` 的交付判据为准：宿主只有在包含目标工具结果的请求取得模型响应后才确认交付。未取得确认不能推断模型一定没收到，更不能据此重新执行工具。
 
 - `bd93c6c`：`npm run test:workspaces:isolated` 独立复跑退出 0。具备 test 脚本的六个工作区共 2421 项通过（Core 1882、create-feature 1、LLM 134、MCP 54、Shell 156、Viewer 194），无失败。与官方包契约和 V6 有重叠，不累计。原始环境的失败与夹具修正见[隔离调查](../investigations/2026-12-27-agentdev-030-full-workspaces-isolation.md)。
 - `npx --no-install eslint packages/core/src/core/thread-owned` 通过；全仓 lint 仍有旧模块错误，不作全仓静态检查通过的结论。

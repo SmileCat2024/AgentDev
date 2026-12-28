@@ -4,7 +4,7 @@
 - 适用范围：AgentDev Core、官方运行包和 AgentDev 仓库内的验证资产
 - 上位决策：AgentDevClaw-0.3.0 `docs/adr/0079-thread-owned-persistence-agentdev-030.md`
 - 事实基线：`docs/investigations/2026-12-27-agentdev-030-core-fact-survey.md`
-- 计划状态：WO-01 至 WO-08 已实现；WO-08 已执行 V6 九组长链路、逐包复验与受控并发并在返修后复验（结果见[WO-08 验收报告](../reference/agentdev-030-wo08-acceptance-report.md)）。**派发方本轮已全量复跑 TLC：退出码 0，六模型八对照全部通过**；额外全仓回归由派发方负责。WO-09（存储根格式代际最小边界，代际 `1`，`storage-root.json` 标记与初始化/拒绝契约）已实现，契约与证据见 [Thread-Owned 事件与存储契约](../reference/agentdev-030-thread-owned-event-contract.md) 与 [WO-09 工单](../dispatch/agentdev-030-wo09-storage-root-generation.md)。
+- 计划状态：WO-01 至 WO-09 已实现；Feature 状态、装配历史、Binding 与工具三态已完成其既定范围。调查发现消息块 Thread 化尚未实现，因此此前“可进入 Claw 接入”的结论已收窄。消息块基础契约与验证是新的前置阶段；物理后端 seam 和基准实验排在消息块逻辑契约之后。
 
 ## 1. 文档分工
 
@@ -110,7 +110,7 @@ Observation = {committedPrefix, control, decisions, externalEffectCounts, receip
 
 出口：INV-004、012、015 以及所有官方包的 build/typecheck/contract smoke 通过。
 
-### V6：长链路验收
+### V6：长链路验收（已完成既定范围，不覆盖消息块 Thread 化）
 
 以下场景已由 WO-08 在同一版本上执行并在返修后复验，逐项操作序列、故障前后提交位置、权威事实、读取结果、外部观察、限制与未覆盖项见[WO-08 验收报告](../reference/agentdev-030-wo08-acceptance-report.md)；派发方本轮已全量复跑 TLC（退出码 0，六模型八对照通过），额外全仓回归由派发方负责，本节不以进程成功退出代替断言。
 
@@ -127,6 +127,23 @@ Observation = {committedPrefix, control, decisions, externalEffectCounts, receip
 | 9 账本与投影 | 提交前、已提交未更新投影、投影完成未回执时分别终止，随后丢弃缓存、使用滞后或损坏快照并重放同一命令 | 提交前无可见效果，提交后仅一份事实；相同位置的增量、快照加尾部与零起点投影一致；覆盖两个不同 head 的顺序敏感序列 |
 
 出口：长链路全部通过；未通过项必须有分类和修复/决策入口，不能用重试掩盖。
+
+### V7：消息块 Thread 化与 Session context surface
+
+状态：前置未完成，尚未派发实现工单。
+
+范围：
+
+- Thread 范围内稳定的 ContextBlock 身份、生产者、来源 Session、生命周期状态和 `derivedFrom` 关系；
+- Session 对 ContextBlock 的有序采用关系、可见性和角色投影；
+- 输入、模型输出、工具调用/结果、摘要和折叠块的逻辑事实边界；
+- 接续、精简、恢复和分支中的 block 保留、替代、折叠、失效和缺失语义；
+- 决策记录同时回指实际消息 surface、Feature state refs 和 CompositionRevision；
+- 逻辑消息块到现有模型消息编译器的最小适配；只覆盖当前接续闭环需要的供应商形态，不把供应商 block 结构泄漏为 Core 事实模型；不设计块编辑体验或便捷共享 API。
+
+出口：消息块身份和 Session surface 可从已提交事实确定性重建；来源关系、顺序和可见性在接续/恢复/分支后保持；缺失、乱序、跨 Thread 引用和循环来源有明确拒绝或降级语义；模型请求失败不篡改消息块事实；独立性质测试、故障测试和长链路测试通过。
+
+V7 完成前，WO-10 至 WO-13 不得作为 Claw Thread-Owned 实际接入的充分前置。物理存储 seam 可在 V7 之后按实际数据规模单独安排，不得用它替代 V7。
 
 ## 4. 失败分类
 

@@ -61,6 +61,7 @@ export interface OracleDecision {
     readonly scope: string;
     readonly version: number;
   }[];
+  readonly contextPrefix: number;
 }
 
 export interface OracleHook {
@@ -276,6 +277,7 @@ export function oracleDecisionsProjection(
             source: { ...version.source },
           };
         }),
+        contextPrefix: decision.contextPrefix,
       };
     }),
   };

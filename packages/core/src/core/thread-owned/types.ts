@@ -299,13 +299,90 @@ export interface CompositionRevisionRolledBackPayload {
   readonly generation: number;
 }
 
-/** 模型决策事实：回指 Thread（事件归属）、Session、Runtime generation 与有效 revision。 */
+/** 消息块逻辑类型：只表达框架关系，不泄漏供应商消息格式。 */
+export type ContextBlockKind = string;
+
+export type ContextBlockRole = 'system' | 'user' | 'assistant' | 'tool';
+
+/** 块状态由 retire 事件推导，不单独存储；retained 是未退役默认态。 */
+export type ContextBlockStatus =
+  | 'retained'
+  | 'hidden'
+  | 'replaced'
+  | 'folded'
+  | 'expired'
+  | 'unavailable';
+
+export type ContextBlockRetireStatus = Exclude<ContextBlockStatus, 'retained'>;
+
+/**
+ * Thread 范围内稳定的上下文贡献。
+ *
+ * `derivedFrom` 只允许引用同 Thread 内更早提交的 block；status 由前缀内
+ * 最新 retire 事实推导，不进入持久状态。
+ */
+export interface ContextBlock {
+  readonly blockId: string;
+  readonly threadId: ThreadId;
+  readonly sourceSessionId: SessionId;
+  readonly producer: string;
+  readonly kind: ContextBlockKind;
+  readonly derivedFrom: readonly string[];
+  readonly status: ContextBlockStatus;
+}
+
+/** 提交新消息块事实：身份、归属、producer/kind 与派生来源一次固定。 */
+export interface BlockCommittedPayload {
+  readonly blockId: string;
+  readonly sourceSessionId: SessionId;
+  readonly producer: string;
+  readonly kind: ContextBlockKind;
+  readonly derivedFrom: readonly string[];
+}
+
+/** 退役已有消息块；只改变派生状态，不改变块身份或来源关系。 */
+export interface BlockRetiredPayload {
+  readonly blockId: string;
+  readonly status: ContextBlockRetireStatus;
+}
+
+/** 全部已提交块与当前可见 surface 的读取面。 */
+export interface ContextBlockProjection {
+  readonly threadId: ThreadId;
+  readonly through: number;
+  readonly blocks: readonly ContextBlock[];
+  readonly surface: readonly ContextBlock[];
+}
+
+/** Session surface 条目：顺序、可见性与逻辑 role 投影。 */
+export interface SessionContextSurfaceEntry {
+  readonly blockId: string;
+  readonly role: ContextBlockRole;
+  readonly kind: ContextBlockKind;
+  readonly sourceSessionId: SessionId;
+  readonly producer: string;
+  readonly derivedFrom: readonly string[];
+  readonly status: ContextBlockStatus;
+}
+
+/** 某个前缀处（head Session）可见的消息块有序 surface；不独立持久化。 */
+export interface SessionContextSurface {
+  readonly threadId: ThreadId;
+  readonly sessionId: SessionId;
+  readonly prefix: number;
+  readonly orderedBlockIds: readonly string[];
+  readonly entries: readonly SessionContextSurfaceEntry[];
+}
+
+/** 模型决策事实：回指 Thread（事件归属）、Session、Runtime generation、有效 revision 与账本前缀。 */
 export interface DecisionRecordedPayload {
   readonly decisionId: string;
   readonly sessionId: SessionId;
   readonly generation: number;
   readonly compositionRevision: number;
   readonly featureStateRefs: readonly FeatureStateVersionRef[];
+  /** 提交决策时的账本长度；消息块可见集合由该前缀重建，不记录 block ID 列表。 */
+  readonly contextPrefix: number;
 }
 
 /** 影响行为的 Hook 结果类别；纯观察 Hook 不进入核心事实账本。 */
@@ -354,6 +431,8 @@ export interface ThreadEventPayloads {
   readonly 'composition.revision.rolled_back': CompositionRevisionRolledBackPayload;
   readonly 'decision.recorded': DecisionRecordedPayload;
   readonly 'hook.effect.recorded': HookEffectRecordedPayload;
+  readonly 'block.committed': BlockCommittedPayload;
+  readonly 'block.retired': BlockRetiredPayload;
   readonly 'thread.archived': ThreadArchivedPayload;
 }
 
@@ -565,6 +644,8 @@ export interface DecisionRecordProjection {
   readonly compositionRevision: number;
   readonly composition: CompositionRevision;
   readonly featureStateRefs: readonly FeatureStateRefProjection[];
+  /** 决策时账本前缀长度；可用 rebuildSurface/ledger 前缀重建当时可见 block。 */
+  readonly contextPrefix: number;
 }
 
 export interface DecisionProjection {
@@ -633,7 +714,13 @@ export type ThreadEventRejectionReason =
   | 'composition_candidate_not_staged'
   | 'composition_candidate_mismatch'
   | 'decision_conflict'
-  | 'hook_target_not_found';
+  | 'decision_context_prefix_mismatch'
+  | 'decision_context_surface_empty'
+  | 'hook_target_not_found'
+  | 'block_conflict'
+  | 'block_not_found'
+  | 'block_state_conflict'
+  | 'block_source_missing';
 
 export interface ThreadEventRejection {
   readonly status: 'rejected';

@@ -736,6 +736,7 @@ describe('thread-owned feature state and composition store properties (WO-05)', 
                     generation: oracle.generation,
                     compositionRevision: effective?.revision ?? 1,
                     featureStateRefs: validRefs.map((ref) => ({ ...ref })),
+                    contextPrefix: prefixBefore.length,
                   });
                   reached.decision += 1;
                 }

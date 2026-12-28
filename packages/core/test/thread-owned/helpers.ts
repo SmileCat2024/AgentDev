@@ -7,6 +7,7 @@
 
 import type {
   CompositionRevisionSpec,
+  ContextBlockRetireStatus,
   EventEnvelope,
   FeatureStateSource,
   FeatureStateVersionRef,
@@ -293,6 +294,7 @@ export function decisionRecorded(
     generation: number;
     compositionRevision: number;
     featureStateRefs: readonly FeatureStateVersionRef[];
+    contextPrefix?: number;
   },
 ): ThreadEventCommitRequest {
   return buildRequest(options, 'decision.recorded', {
@@ -305,6 +307,37 @@ export function decisionRecorded(
       scope: ref.scope,
       version: ref.version,
     })),
+    contextPrefix: options.contextPrefix ?? (options.expectedPosition ?? 1) - 1,
+  });
+}
+
+export function blockCommitted(
+  options: RequestOptions & {
+    blockId: string;
+    sourceSessionId: string;
+    producer?: string;
+    kind?: string;
+    derivedFrom?: readonly string[];
+  },
+): ThreadEventCommitRequest {
+  return buildRequest(options, 'block.committed', {
+    blockId: options.blockId,
+    sourceSessionId: options.sourceSessionId,
+    producer: options.producer ?? 'producer-a',
+    kind: options.kind ?? 'original',
+    derivedFrom: (options.derivedFrom ?? []).slice(),
+  });
+}
+
+export function blockRetired(
+  options: RequestOptions & {
+    blockId: string;
+    status: ContextBlockRetireStatus;
+  },
+): ThreadEventCommitRequest {
+  return buildRequest(options, 'block.retired', {
+    blockId: options.blockId,
+    status: options.status,
   });
 }
 

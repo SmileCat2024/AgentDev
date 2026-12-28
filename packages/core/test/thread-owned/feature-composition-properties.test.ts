@@ -789,6 +789,7 @@ describe('thread-owned feature state and composition properties (WO-05)', () => 
                   ];
                   expected = { status: 'rejected', reason: 'feature_state_view_unavailable' };
                 }
+                const decisionContextPrefix = prefix.length;
                 const request = {
                   threadId: THREAD_A,
                   expectedPosition: prefix.length + 1,
@@ -801,6 +802,7 @@ describe('thread-owned feature state and composition properties (WO-05)', () => 
                     generation: oracle.generation,
                     compositionRevision: effective?.revision ?? 1,
                     featureStateRefs: refs,
+                    contextPrefix: decisionContextPrefix,
                   },
                 } as unknown as ThreadEventCommitRequest;
                 const result = commitThreadEvent(prefix, request);
@@ -819,6 +821,7 @@ describe('thread-owned feature state and composition properties (WO-05)', () => 
                     generation: oracle.generation,
                     compositionRevision: effective?.revision ?? 1,
                     featureStateRefs: refs.map((ref) => ({ ...ref })),
+                    contextPrefix: decisionContextPrefix,
                   });
                   reached.decision += 1;
                 }

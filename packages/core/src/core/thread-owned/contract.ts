@@ -17,7 +17,11 @@ import type {
   BindingResultDeliveredPayload,
   BindingResultReceivedPayload,
   BindingStatus,
+  BlockCommittedPayload,
+  BlockRetiredPayload,
   CommittedPrefixValidation,
+  ContextBlockRetireStatus,
+  ContextBlockStatus,
   CompositionDeclaredVersion,
   CompositionRevision,
   CompositionRevisionCommittedPayload,
@@ -138,7 +142,18 @@ export interface DecisionFoldState {
   readonly generation: number;
   readonly compositionRevision: number;
   readonly featureStateRefs: readonly FeatureStateVersionRef[];
+  readonly contextPrefix: number;
   readonly eventId: string;
+}
+
+/** 折叠状态中的消息块；status 只由 block.retired 事实推导，不单独持久化。 */
+export interface ContextBlockFoldState {
+  readonly blockId: string;
+  readonly sourceSessionId: string;
+  readonly producer: string;
+  readonly kind: string;
+  readonly derivedFrom: readonly string[];
+  status: ContextBlockStatus;
 }
 
 export interface HookEffectFoldState {
@@ -215,6 +230,9 @@ export interface ThreadEventFoldState {
   readonly decisions: DecisionFoldState[];
   readonly decisionIds: Set<string>;
   readonly hookEffects: HookEffectFoldState[];
+  /** 消息块按提交顺序保存；blockId 在 Thread 内唯一。 */
+  readonly contextBlocks: ContextBlockFoldState[];
+  readonly contextBlockIds: Set<string>;
   readonly eventIds: Set<string>;
   readonly idempotencyKeys: Set<string>;
   readonly factsByIdempotencyKey: Map<string, EventEnvelope>;
@@ -249,6 +267,8 @@ function createEmptyFoldState(
     decisions: [],
     decisionIds: new Set<string>(),
     hookEffects: [],
+    contextBlocks: [],
+    contextBlockIds: new Set<string>(),
     eventIds: new Set<string>(),
     idempotencyKeys: new Set<string>(),
     factsByIdempotencyKey: new Map<string, EventEnvelope>(),
@@ -483,8 +503,18 @@ const EVENT_KINDS: ReadonlySet<string> = new Set<ThreadEventKind>([
   'composition.revision.rolled_back',
   'decision.recorded',
   'hook.effect.recorded',
+  'block.committed',
+  'block.retired',
   'thread.archived',
 ]);
+
+const CONTEXT_BLOCK_RETIRE_STATUSES: readonly ContextBlockRetireStatus[] = [
+  'hidden',
+  'replaced',
+  'folded',
+  'expired',
+  'unavailable',
+];
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -500,6 +530,10 @@ function isDigestString(value: unknown): value is string {
 
 function isPositiveInteger(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1;
+}
+
+function isNonNegativeInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
 
 function isInputFactPosition(value: unknown): value is number {
@@ -1329,6 +1363,12 @@ function normalizePayload(kind: unknown, payload: unknown): NormalizedPayloadRes
       if (refs.refs.length === 0) {
         return { ok: false, message: 'decision.recorded.featureStateRefs must not be empty' };
       }
+      if (!isNonNegativeInteger(payload.contextPrefix)) {
+        return {
+          ok: false,
+          message: 'decision.recorded.contextPrefix must be a non-negative safe integer',
+        };
+      }
       return {
         ok: true,
         kind,
@@ -1338,6 +1378,7 @@ function normalizePayload(kind: unknown, payload: unknown): NormalizedPayloadRes
           generation: payload.generation,
           compositionRevision: payload.compositionRevision,
           featureStateRefs: refs.refs,
+          contextPrefix: payload.contextPrefix,
         },
       };
     }
@@ -1401,6 +1442,78 @@ function normalizePayload(kind: unknown, payload: unknown): NormalizedPayloadRes
           detail: detail.value,
           sessionId: payload.sessionId,
           generation: payload.generation,
+        },
+      };
+    }
+    case 'block.committed': {
+      if (!isNonEmptyString(payload.blockId)) {
+        return { ok: false, message: 'block.committed.blockId must be a non-empty string' };
+      }
+      if (!isNonEmptyString(payload.sourceSessionId)) {
+        return {
+          ok: false,
+          message: 'block.committed.sourceSessionId must be a non-empty string',
+        };
+      }
+      if (!isNonEmptyString(payload.producer)) {
+        return { ok: false, message: 'block.committed.producer must be a non-empty string' };
+      }
+      if (!isNonEmptyString(payload.kind)) {
+        return { ok: false, message: 'block.committed.kind must be a non-empty string' };
+      }
+      if (!Array.isArray(payload.derivedFrom)) {
+        return { ok: false, message: 'block.committed.derivedFrom must be an array' };
+      }
+      const derivedFrom: string[] = [];
+      const seenSources = new Set<string>();
+      for (let index = 0; index < payload.derivedFrom.length; index++) {
+        const source = payload.derivedFrom[index];
+        if (!isNonEmptyString(source)) {
+          return {
+            ok: false,
+            message: `block.committed.derivedFrom[${index}] must be a non-empty string`,
+          };
+        }
+        if (seenSources.has(source)) {
+          return {
+            ok: false,
+            message: `block.committed.derivedFrom contains duplicate blockId "${source}"`,
+          };
+        }
+        seenSources.add(source);
+        derivedFrom.push(source);
+      }
+      return {
+        ok: true,
+        kind,
+        payload: {
+          blockId: payload.blockId,
+          sourceSessionId: payload.sourceSessionId,
+          producer: payload.producer,
+          kind: payload.kind,
+          derivedFrom,
+        },
+      };
+    }
+    case 'block.retired': {
+      if (!isNonEmptyString(payload.blockId)) {
+        return { ok: false, message: 'block.retired.blockId must be a non-empty string' };
+      }
+      if (
+        typeof payload.status !== 'string'
+        || !CONTEXT_BLOCK_RETIRE_STATUSES.includes(payload.status as ContextBlockRetireStatus)
+      ) {
+        return {
+          ok: false,
+          message: `block.retired.status must be one of ${CONTEXT_BLOCK_RETIRE_STATUSES.join(', ')}`,
+        };
+      }
+      return {
+        ok: true,
+        kind,
+        payload: {
+          blockId: payload.blockId,
+          status: payload.status as ContextBlockRetireStatus,
         },
       };
     }
@@ -1595,6 +1708,7 @@ function payloadSignature(kind: ThreadEventKind, payload: unknown): string {
         value.generation,
         value.compositionRevision,
         value.featureStateRefs.map((ref) => [ref.featureId, ref.scope, ref.version]),
+        value.contextPrefix,
       ]);
     }
     case 'hook.effect.recorded': {
@@ -1608,6 +1722,20 @@ function payloadSignature(kind: ThreadEventKind, payload: unknown): string {
         value.sessionId,
         value.generation,
       ]);
+    }
+    case 'block.committed': {
+      const value = normalized.payload as BlockCommittedPayload;
+      return JSON.stringify([
+        value.blockId,
+        value.sourceSessionId,
+        value.producer,
+        value.kind,
+        value.derivedFrom,
+      ]);
+    }
+    case 'block.retired': {
+      const value = normalized.payload as BlockRetiredPayload;
+      return JSON.stringify([value.blockId, value.status]);
     }
     case 'thread.archived':
       return '{}';
@@ -2139,6 +2267,77 @@ function applyCompositionRevisionRolledBack(
   return { ok: true };
 }
 
+function applyBlockCommitted(
+  state: ThreadEventFoldState,
+  value: BlockCommittedPayload,
+  where: string,
+): ApplyStateResult {
+  const authority = checkRuntimeBoundAuthority(
+    state,
+    state.generation,
+    value.sourceSessionId,
+    where,
+  );
+  if (!authority.ok) return authority;
+  if (state.contextBlockIds.has(value.blockId)) {
+    return {
+      ok: false,
+      reason: 'block_conflict',
+      message: `${where} reuses blockId "${value.blockId}"`,
+    };
+  }
+  for (const source of value.derivedFrom) {
+    if (!state.contextBlockIds.has(source)) {
+      return {
+        ok: false,
+        reason: 'block_source_missing',
+        message: `${where} derives block "${value.blockId}" from "${source}", which is not an earlier committed block in this thread (cross-thread sources are not allowed)`,
+      };
+    }
+  }
+  state.contextBlockIds.add(value.blockId);
+  state.contextBlocks.push({
+    blockId: value.blockId,
+    sourceSessionId: value.sourceSessionId,
+    producer: value.producer,
+    kind: value.kind,
+    derivedFrom: [...value.derivedFrom],
+    status: 'retained',
+  });
+  return { ok: true };
+}
+
+function applyBlockRetired(
+  state: ThreadEventFoldState,
+  value: BlockRetiredPayload,
+  where: string,
+): ApplyStateResult {
+  if (state.runtimeStatus !== 'running') {
+    return {
+      ok: false,
+      reason: 'runtime_not_running',
+      message: `${where} cannot retire a block while runtime is stopped`,
+    };
+  }
+  const block = state.contextBlocks.find((candidate) => candidate.blockId === value.blockId);
+  if (!block) {
+    return {
+      ok: false,
+      reason: 'block_not_found',
+      message: `${where} retires unknown block "${value.blockId}"`,
+    };
+  }
+  if (block.status !== 'retained') {
+    return {
+      ok: false,
+      reason: 'block_state_conflict',
+      message: `${where} cannot retire block "${value.blockId}" while it is "${block.status}"`,
+    };
+  }
+  block.status = value.status;
+  return { ok: true };
+}
+
 function applyDecisionRecorded(
   state: ThreadEventFoldState,
   value: DecisionRecordedPayload,
@@ -2147,6 +2346,26 @@ function applyDecisionRecorded(
 ): ApplyStateResult {
   const authority = checkRuntimeBoundAuthority(state, value.generation, value.sessionId, where);
   if (!authority.ok) return authority;
+  const ledgerLength = state.eventIds.size;
+  if (value.contextPrefix !== ledgerLength) {
+    return {
+      ok: false,
+      reason: 'decision_context_prefix_mismatch',
+      message: `${where} records decision contextPrefix ${value.contextPrefix}, ledger length is ${ledgerLength}`,
+    };
+  }
+  // 一旦 Thread 使用消息块，决策必须能从前缀重建出非空可见 surface（TLA Decide 守卫）。
+  // 未使用消息块的 Feature 状态切片决策仍保持原有契约兼容。
+  if (
+    state.contextBlocks.length > 0
+    && !state.contextBlocks.some((block) => block.status === 'retained')
+  ) {
+    return {
+      ok: false,
+      reason: 'decision_context_surface_empty',
+      message: `${where} records a decision with no retained context block in the prefix`,
+    };
+  }
   if (state.decisionIds.has(value.decisionId)) {
     return {
       ok: false,
@@ -2229,6 +2448,7 @@ function applyDecisionRecorded(
       scope: ref.scope,
       version: ref.version,
     })),
+    contextPrefix: value.contextPrefix,
     eventId,
   });
   return { ok: true };
@@ -2879,6 +3099,12 @@ function applyPayloadToState(
         where,
         eventId,
       );
+    }
+    case 'block.committed': {
+      return applyBlockCommitted(state, payload as BlockCommittedPayload, where);
+    }
+    case 'block.retired': {
+      return applyBlockRetired(state, payload as BlockRetiredPayload, where);
     }
     case 'thread.archived': {
       state.archived = true;

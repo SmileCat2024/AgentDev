@@ -17,6 +17,14 @@ export {
   validateCommittedPrefix,
 } from './contract.js';
 
+export {
+  projectContextBlockRole,
+  projectContextBlocks,
+  projectSessionSurface,
+  rebuildSessionSurface,
+  rebuildSurface,
+} from './message-blocks.js';
+
 export { ThreadBindings, projectBindings } from './bindings.js';
 export type {
   BindingCreateResult,
@@ -170,7 +178,15 @@ export type {
   BindingResultReceivedPayload,
   BindingsProjection,
   BindingStatus,
+  BlockCommittedPayload,
+  BlockRetiredPayload,
   CommittedPrefixValidation,
+  ContextBlock,
+  ContextBlockKind,
+  ContextBlockProjection,
+  ContextBlockRetireStatus,
+  ContextBlockRole,
+  ContextBlockStatus,
   CompositionDeclaredVersion,
   CompositionProjection,
   CompositionRevision,
@@ -208,6 +224,8 @@ export type {
   RuntimeStatus,
   RuntimeStoppedPayload,
   Session,
+  SessionContextSurface,
+  SessionContextSurfaceEntry,
   SessionSuccessorPreparedPayload,
   SessionSuccessorReadyPayload,
   SuccessionFailedPayload,

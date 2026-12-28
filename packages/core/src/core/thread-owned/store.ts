@@ -34,6 +34,7 @@ import {
 import type { ThreadEventFoldState } from './contract.js';
 import { projectBindings } from './bindings.js';
 import { projectThreadBranch } from './branch.js';
+import { projectContextBlocks, projectSessionSurface } from './message-blocks.js';
 import {
   projectComposition,
   projectDecisions,
@@ -48,12 +49,14 @@ import type {
 import type {
   BindingsProjection,
   CompositionProjection,
+  ContextBlockProjection,
   DecisionProjection,
   EventEnvelope,
   FeatureStateProjection,
   FrameworkControlProjection,
   HookEffectProjection,
   RuntimeStatus,
+  SessionContextSurface,
   SessionId,
   SuccessionPhase,
   ThreadBranchProjection,
@@ -226,6 +229,7 @@ const PAYLOAD_KEYS: Record<ThreadEventKind, readonly string[]> = {
     'generation',
     'compositionRevision',
     'featureStateRefs',
+    'contextPrefix',
   ],
   'hook.effect.recorded': [
     'hookName',
@@ -236,6 +240,8 @@ const PAYLOAD_KEYS: Record<ThreadEventKind, readonly string[]> = {
     'sessionId',
     'generation',
   ],
+  'block.committed': ['blockId', 'sourceSessionId', 'producer', 'kind', 'derivedFrom'],
+  'block.retired': ['blockId', 'status'],
   'thread.archived': [],
 };
 const SNAPSHOT_KEYS = ['formatVersion', 'threadId', 'through', 'prefixDigest', 'state', 'digest'] as const;
@@ -1109,6 +1115,18 @@ export class ThreadEventStore {
   async readBranchLineage(threadId: ThreadId): Promise<ThreadBranchProjection> {
     const prefix = await this.readCommittedPrefix(threadId);
     return projectThreadBranch(prefix);
+  }
+
+  /** 消息块读取面：全部已提交块与当前可见 surface，始终从已提交前缀重建。 */
+  async readContextBlocks(threadId: ThreadId): Promise<ContextBlockProjection> {
+    const prefix = await this.readCommittedPrefix(threadId);
+    return projectContextBlocks(prefix);
+  }
+
+  /** Session context surface：从已提交前缀重建，不读取独立缓存。 */
+  async readSessionSurface(threadId: ThreadId): Promise<SessionContextSurface> {
+    const prefix = await this.readCommittedPrefix(threadId);
+    return projectSessionSurface(prefix);
   }
 
   /**

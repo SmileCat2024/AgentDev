@@ -224,6 +224,7 @@ export function projectDecisions(prefix: readonly EventEnvelope[]): DecisionProj
       compositionRevision: decision.compositionRevision,
       composition: cloneCompositionRevision(composition),
       featureStateRefs: Object.freeze(featureStateRefs),
+      contextPrefix: decision.contextPrefix,
     });
   });
   return Object.freeze({
@@ -1041,6 +1042,7 @@ export class ThreadFeatureComposition {
         generation: this.generation,
         compositionRevision: effective.revision,
         featureStateRefs: refs,
+        contextPrefix: prefix.length,
       },
     } as ThreadEventCommitRequest);
     if (result.status === 'rejected') return result;

@@ -14,6 +14,7 @@ import {
   ThreadEventStore,
   ThreadRuntime,
   assembleThreadHost,
+  openFileThreadStore,
   recoverThreadRuntime,
   type AgentFeature,
   type LLMClient,
@@ -118,7 +119,7 @@ export async function createOfficialHarness(
   options: OfficialHarnessOptions,
 ): Promise<OfficialHarness> {
   const root = await makeTempRoot();
-  const store = new ThreadEventStore({ rootDir: root });
+  const store = openFileThreadStore({ rootDir: root });
   const threadId = options.threadId ?? 'thread-official';
   const sessionId = options.sessionId ?? 's0';
   const generation = options.generation ?? 1;

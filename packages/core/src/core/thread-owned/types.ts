@@ -84,15 +84,81 @@ export interface SessionSuccessorPreparedPayload {
   readonly candidateSessionId: SessionId;
 }
 
+/** 消息块正文中的工具调用：保留参数结构化值，不做字符串化。 */
+export interface BlockToolCall {
+  readonly id: string;
+  readonly name: string;
+  readonly arguments: unknown;
+}
+
+export interface BlockThinkingBlock {
+  readonly signature: string;
+  readonly thinking: string;
+}
+
+/** 多模态引用：保留现有 Message 契约的 url/path/base64 等字段及其它附加字段。 */
+export interface BlockImage {
+  readonly url?: string;
+  readonly path?: string;
+  readonly base64?: string;
+  readonly mediaType?: string;
+  readonly source?: string;
+  readonly [key: string]: unknown;
+}
+
+/**
+ * 不可变消息块正文：覆盖现有 Message 契约的回放信息。
+ *
+ * `content` 保留原 JSON 结构（字符串或结构化内容），不做强转；
+ * 其余字段按 JSON 值完整保存，不静默丢弃字段。
+ */
+export interface BlockMessage {
+  readonly role: ContextBlockRole;
+  readonly content: unknown;
+  readonly toolCallId?: string;
+  readonly toolCalls?: readonly BlockToolCall[];
+  readonly reasoning?: string;
+  readonly thinkingBlocks?: readonly BlockThinkingBlock[];
+  readonly images?: readonly BlockImage[];
+  readonly [key: string]: unknown;
+}
+
+/** 接续方案中引入的新块；来源 Session 固定为候选 Session。 */
+export interface NewContextBlockInput {
+  readonly blockId: string;
+  readonly producer: string;
+  readonly kind: ContextBlockKind;
+  readonly derivedFrom: readonly string[];
+  readonly message: BlockMessage;
+}
+
+/**
+ * 接续编排方案。
+ *
+ * - `orderedBlockIds` 缺省表示整序继承当前 head 的完整有序序列；
+ * - 显式 `[]` 表示空序列，与缺省语义不同；
+ * - `newBlocks` 为本次接续原子引入的新块（来源 Session 为候选 Session）。
+ */
+export interface SuccessionArrangementPlan {
+  readonly orderedBlockIds?: readonly string[];
+  readonly newBlocks?: readonly NewContextBlockInput[];
+}
+
 export interface SessionSuccessorReadyPayload {
   readonly successionId: string;
   readonly candidateSessionId: SessionId;
+  /** 可选：就绪确认的接续编排方案；缺省为整序继承。 */
+  readonly plan?: SuccessionArrangementPlan;
 }
 
 export interface ThreadHeadAdvancedPayload {
   readonly successionId: string;
   readonly fromSessionId: SessionId;
   readonly toSessionId: SessionId;
+  /** 可选：确认就绪方案摘要；缺省发布就绪已确认方案，提供时必须与就绪一致。 */
+  readonly planDigest?: string;
+  /** 可选：直接给出最终发布的方案；提供时必须与就绪方案一致。 */
+  readonly plan?: SuccessionArrangementPlan;
 }
 
 export interface SuccessionFailedPayload {
@@ -304,22 +370,12 @@ export type ContextBlockKind = string;
 
 export type ContextBlockRole = 'system' | 'user' | 'assistant' | 'tool';
 
-/** 块状态由 retire 事件推导，不单独存储；retained 是未退役默认态。 */
-export type ContextBlockStatus =
-  | 'retained'
-  | 'hidden'
-  | 'replaced'
-  | 'folded'
-  | 'expired'
-  | 'unavailable';
-
-export type ContextBlockRetireStatus = Exclude<ContextBlockStatus, 'retained'>;
-
 /**
- * Thread 范围内稳定的上下文贡献。
+ * Thread 范围内稳定的不可变上下文贡献。
  *
- * `derivedFrom` 只允许引用同 Thread 内更早提交的 block；status 由前缀内
- * 最新 retire 事实推导，不进入持久状态。
+ * 一个 blockId 绑定一份不可变消息正文；来源 Session、生产者、类型与直接来源
+ * 一次固定。`derivedFrom` 只允许引用同 Thread 内更早提交的 block。
+ * 全局退役编辑语义已移除：Session 之间通过编排选择、省略或替换块。
  */
 export interface ContextBlock {
   readonly blockId: string;
@@ -328,25 +384,20 @@ export interface ContextBlock {
   readonly producer: string;
   readonly kind: ContextBlockKind;
   readonly derivedFrom: readonly string[];
-  readonly status: ContextBlockStatus;
+  readonly message: BlockMessage;
 }
 
-/** 提交新消息块事实：身份、归属、producer/kind 与派生来源一次固定。 */
+/** 提交新的消息块并追加到当前 Session 的有序引用尾部。 */
 export interface BlockCommittedPayload {
   readonly blockId: string;
   readonly sourceSessionId: SessionId;
   readonly producer: string;
   readonly kind: ContextBlockKind;
   readonly derivedFrom: readonly string[];
+  readonly message: BlockMessage;
 }
 
-/** 退役已有消息块；只改变派生状态，不改变块身份或来源关系。 */
-export interface BlockRetiredPayload {
-  readonly blockId: string;
-  readonly status: ContextBlockRetireStatus;
-}
-
-/** 全部已提交块与当前可见 surface 的读取面。 */
+/** 全部已提交块与当前 head Session 有序 surface 的读取面。 */
 export interface ContextBlockProjection {
   readonly threadId: ThreadId;
   readonly through: number;
@@ -354,7 +405,7 @@ export interface ContextBlockProjection {
   readonly surface: readonly ContextBlock[];
 }
 
-/** Session surface 条目：顺序、可见性与逻辑 role 投影。 */
+/** Session surface 条目：顺序、逻辑 role 与不可变消息正文。 */
 export interface SessionContextSurfaceEntry {
   readonly blockId: string;
   readonly role: ContextBlockRole;
@@ -362,10 +413,10 @@ export interface SessionContextSurfaceEntry {
   readonly sourceSessionId: SessionId;
   readonly producer: string;
   readonly derivedFrom: readonly string[];
-  readonly status: ContextBlockStatus;
+  readonly message: BlockMessage;
 }
 
-/** 某个前缀处（head Session）可见的消息块有序 surface；不独立持久化。 */
+/** 某个前缀处指定或 head Session 的有序 surface；不独立持久化。 */
 export interface SessionContextSurface {
   readonly threadId: ThreadId;
   readonly sessionId: SessionId;
@@ -432,7 +483,6 @@ export interface ThreadEventPayloads {
   readonly 'decision.recorded': DecisionRecordedPayload;
   readonly 'hook.effect.recorded': HookEffectRecordedPayload;
   readonly 'block.committed': BlockCommittedPayload;
-  readonly 'block.retired': BlockRetiredPayload;
   readonly 'thread.archived': ThreadArchivedPayload;
 }
 
@@ -715,12 +765,12 @@ export type ThreadEventRejectionReason =
   | 'composition_candidate_mismatch'
   | 'decision_conflict'
   | 'decision_context_prefix_mismatch'
-  | 'decision_context_surface_empty'
   | 'hook_target_not_found'
   | 'block_conflict'
   | 'block_not_found'
-  | 'block_state_conflict'
-  | 'block_source_missing';
+  | 'block_source_missing'
+  | 'block_tool_structure_invalid'
+  | 'succession_plan_conflict';
 
 export interface ThreadEventRejection {
   readonly status: 'rejected';

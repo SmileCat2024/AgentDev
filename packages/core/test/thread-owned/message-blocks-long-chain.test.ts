@@ -1,8 +1,8 @@
 /**
- * WO-11 消息块五条长链路：接续、精简/摘要、Runtime 恢复、分支隔离与供应商编译失败。
- *
- * 全部使用真实 `ThreadEventStore` 与临时落盘，不使用内存事件数组替身；
- * 每条链路都以 WO-10 独立参考判据（`message-blocks-oracle`）复核已提交事实。
+ * WO-14 消息块与 Session 编排长链路（真实文件 Store）：
+ * - 多代追加、选择、重排、省略、折叠与重新选择旧块；
+ * - 默认整序继承、显式空序列与失败方案无泄漏；
+ * - 决策请求切点回放、重开逐字段一致、分支隔离与编译失败不改写事实。
  */
 
 import { afterEach, describe, expect, it } from 'vitest';
@@ -11,16 +11,21 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import {
-  ThreadEventStore,
-  openFileThreadStore,
   branchThread,
+  openFileThreadStore,
+  projectContextBlocks,
+  projectDecisions,
+  projectSessionSurface,
   rebuildSessionSurface,
+  rebuildSessionSurfaceFor,
   rebuildSurface,
+  successionPlanDigest,
 } from '../../src/core/thread-owned/index.js';
 import type {
   CompositionRevisionSpec,
   EventEnvelope,
   SessionContextSurface,
+  SuccessionArrangementPlan,
   ThreadEventCommitRequest,
   ThreadEventCommitResult,
 } from '../../src/core/thread-owned/index.js';
@@ -28,21 +33,27 @@ import {
   THREAD_A,
   THREAD_B,
   blockCommitted,
-  blockRetired,
+  blockMessage,
   compositionRevisionCommitted,
   decisionRecorded,
   featureStateCaptured,
   headAdvanced,
   successorReady,
+  successionFailed,
   successionRequested,
   threadCreated,
 } from './helpers.js';
 import { createFileStoreTestSupport } from './file-store-test-support.js';
 import {
+  assertAppendOnlySessions,
   assertDecisionReconstructible,
   assertOriginAcyclic,
   assertStableIdentity,
-  independentSurface,
+  independentBodies,
+  independentHeadAt,
+  independentModel,
+  independentSessionBlockIds,
+  independentSessionSurfaceAt,
 } from './message-blocks-oracle.js';
 
 const roots: string[] = [];
@@ -53,11 +64,7 @@ afterEach(async () => {
 
 let metaCounter = 0;
 
-function nextMeta(tag: string): {
-  readonly idempotencyKey: string;
-  readonly eventId: string;
-  readonly cause: string;
-} {
+function nextMeta(tag: string) {
   metaCounter += 1;
   return {
     idempotencyKey: `${tag}-k-${metaCounter}`,
@@ -73,6 +80,12 @@ const BASE_SPEC: CompositionRevisionSpec = {
   axSurface: [],
 };
 
+async function freshStore(): Promise<{ readonly root: string; store: ReturnType<typeof openFileThreadStore> }> {
+  const root = await mkdtemp(join(tmpdir(), 'agentdev-message-blocks-long-chain-'));
+  roots.push(root);
+  return { root, store: openFileThreadStore({ rootDir: root }) };
+}
+
 function expectCommitted(result: ThreadEventCommitResult): EventEnvelope {
   expect(result.status).toBe('committed');
   if (result.status !== 'committed') {
@@ -83,562 +96,636 @@ function expectCommitted(result: ThreadEventCommitResult): EventEnvelope {
   return result.fact;
 }
 
-async function freshStore(): Promise<{ readonly root: string; readonly store: ThreadEventStore }> {
-  const root = await mkdtemp(join(tmpdir(), 'agentdev-message-blocks-long-chain-'));
-  roots.push(root);
-  return { root, store: openFileThreadStore({ rootDir: root }) };
-}
-
 async function commitOk(
-  store: ThreadEventStore,
+  store: ReturnType<typeof openFileThreadStore>,
   request: ThreadEventCommitRequest,
 ): Promise<EventEnvelope> {
   return expectCommitted(await store.commit(request));
 }
 
-async function seedDecisionReadyThread(
-  store: ThreadEventStore,
+async function nextPosition(store: ReturnType<typeof openFileThreadStore>): Promise<number> {
+  return (await store.readCommittedPrefix(THREAD_A)).length + 1;
+}
+
+async function appendBlock(
+  store: ReturnType<typeof openFileThreadStore>,
+  options: {
+    readonly blockId: string;
+    readonly sessionId: string;
+    readonly threadId?: string;
+    readonly producer?: string;
+    readonly kind?: string;
+    readonly derivedFrom?: readonly string[];
+    readonly role?: 'user' | 'assistant' | 'system' | 'tool';
+    readonly content?: unknown;
+    readonly message?: ReturnType<typeof blockMessage>;
+  },
+): Promise<EventEnvelope> {
+  const threadId = options.threadId ?? THREAD_A;
+  const position = (await store.readCommittedPrefix(threadId)).length + 1;
+  return commitOk(
+    store,
+    blockCommitted({
+      threadId,
+      expectedPosition: position,
+      ...nextMeta(options.blockId),
+      blockId: options.blockId,
+      sourceSessionId: options.sessionId,
+      producer: options.producer,
+      kind: options.kind,
+      derivedFrom: options.derivedFrom,
+      role: options.role,
+      content: options.content,
+      message: options.message,
+    }),
+  );
+}
+
+async function ensureCompositionAndFeature(
+  store: ReturnType<typeof openThreadStoreType>,
   threadId: string,
   sessionId: string,
+  version: number,
+  parentVersion: number | null,
 ): Promise<void> {
-  await commitOk(
-    store,
-    threadCreated({
-      threadId,
-      expectedPosition: 1,
-      ...nextMeta('create'),
-      initialSessionId: sessionId,
-      generation: 1,
-    }),
-  );
-  await commitOk(
-    store,
-    compositionRevisionCommitted({
-      threadId,
-      expectedPosition: 2,
-      ...nextMeta('composition'),
-      revision: 1,
-      spec: BASE_SPEC,
-      sessionId,
-      generation: 1,
-    }),
-  );
+  const prefix = await store.readCommittedPrefix(threadId);
+  if (!prefix.some((fact) => fact.kind === 'composition.revision.committed')) {
+    await commitOk(
+      store,
+      compositionRevisionCommitted({
+        threadId,
+        expectedPosition: prefix.length + 1,
+        ...nextMeta('composition'),
+        revision: 1,
+        spec: BASE_SPEC,
+        sessionId,
+        generation: 1,
+      }),
+    );
+  }
+  const position = (await store.readCommittedPrefix(threadId)).length + 1;
   await commitOk(
     store,
     featureStateCaptured({
       threadId,
-      expectedPosition: 3,
+      expectedPosition: position,
       ...nextMeta('capture'),
       featureId: 'feature-a',
       scope: 'thread-scope',
-      version: 1,
-      parentVersion: null,
+      version,
+      parentVersion,
       source: { sessionId, generation: 1 },
-      snapshot: { value: 1 },
+      snapshot: { version },
     }),
   );
 }
 
-function entryFields(surface: SessionContextSurface) {
-  return surface.entries.map((entry) => ({
-    blockId: entry.blockId,
-    role: entry.role,
-    kind: entry.kind,
-    sourceSessionId: entry.sourceSessionId,
-    producer: entry.producer,
-    derivedFrom: [...entry.derivedFrom],
-    status: entry.status,
-  }));
+type openThreadStoreType = Awaited<ReturnType<typeof freshStore>>['store'];
+
+async function advance(
+  store: openThreadStoreType,
+  options: {
+    readonly threadId?: string;
+    readonly successionId: string;
+    readonly fromSessionId: string;
+    readonly toSessionId: string;
+    readonly plan?: SuccessionArrangementPlan;
+    readonly planDigest?: string;
+  },
+): Promise<{ readonly facts: EventEnvelope[] }> {
+  const threadId = options.threadId ?? THREAD_A;
+  const facts: EventEnvelope[] = [];
+  facts.push(
+    await commitOk(
+      store,
+      successionRequested({
+        threadId,
+        expectedPosition: (await store.readCommittedPrefix(threadId)).length + 1,
+        ...nextMeta('req'),
+        successionId: options.successionId,
+        candidateSessionId: options.toSessionId,
+      }),
+    ),
+  );
+  facts.push(
+    await commitOk(
+      store,
+      successorReady({
+        threadId,
+        expectedPosition: (await store.readCommittedPrefix(threadId)).length + 1,
+        ...nextMeta('ready'),
+        successionId: options.successionId,
+        candidateSessionId: options.toSessionId,
+        plan: options.plan,
+      }),
+    ),
+  );
+  facts.push(
+    await commitOk(
+      store,
+      headAdvanced({
+        threadId,
+        expectedPosition: (await store.readCommittedPrefix(threadId)).length + 1,
+        ...nextMeta('advance'),
+        successionId: options.successionId,
+        fromSessionId: options.fromSessionId,
+        toSessionId: options.toSessionId,
+        planDigest:
+          options.planDigest
+          ?? (options.plan === undefined ? undefined : successionPlanDigest(options.plan)),
+      }),
+    ),
+  );
+  return { facts };
 }
 
-describe('message block long chains (WO-11)', () => {
-  it('接续：跨 Session 块进入同一决策 surface，旧 Session 提交 block 被拒', async () => {
-    const { store } = await freshStore();
+async function assertStoreAgreement(
+  store: openThreadStoreType,
+  threadId: string,
+  reason: string,
+): Promise<EventEnvelope[]> {
+  const ledger = await store.readCommittedPrefix(threadId);
+  const model = independentModel(ledger);
+  const blocks = await store.readContextBlocks(threadId);
+  expect(blocks.blocks.map((block) => block.blockId), reason).toEqual([...model.blocks.keys()]);
+  for (const block of blocks.blocks) {
+    const expected = model.blocks.get(block.blockId)!;
+    expect(block.message, reason).toEqual(expected.message);
+    expect(block.sourceSessionId, reason).toBe(expected.sourceSessionId);
+    expect(block.producer, reason).toBe(expected.producer);
+    expect(block.kind, reason).toBe(expected.kind);
+    expect(block.derivedFrom, reason).toEqual([...expected.derivedFrom]);
+  }
+  for (const sessionId of model.arrangements.keys()) {
+    for (let prefix = 1; prefix <= ledger.length; prefix++) {
+      const expectedIds = independentSessionBlockIds(model, sessionId, prefix);
+      if (expectedIds === null) continue;
+      const expected = independentSessionSurfaceAt(ledger, model, sessionId, prefix);
+      const actual = rebuildSessionSurfaceFor(ledger, sessionId, prefix);
+      expect(actual.orderedBlockIds, `${reason} ${sessionId}@${prefix}`).toEqual(
+        expected.map((block) => block.blockId),
+      );
+      expect(
+        independentBodies(expected).map((entry) => ({
+          blockId: entry.blockId,
+          role: entry.role,
+          content: entry.content,
+          sourceSessionId: entry.sourceSessionId,
+          producer: entry.producer,
+          kind: entry.kind,
+          derivedFrom: [...entry.derivedFrom],
+        })),
+        `${reason} ${sessionId}@${prefix}`,
+      ).toEqual(
+        actual.entries.map((entry) => ({
+          blockId: entry.blockId,
+          role: entry.role,
+          content: entry.message.content,
+          sourceSessionId: entry.sourceSessionId,
+          producer: entry.producer,
+          kind: entry.kind,
+          derivedFrom: [...entry.derivedFrom],
+        })),
+      );
+    }
+  }
+  const head = independentHeadAt(model, ledger.length)!;
+  const headExpected = independentSessionBlockIds(model, head, ledger.length)!;
+  const headSurface = await store.readSessionSurface(threadId);
+  expect(headSurface.sessionId, reason).toBe(head);
+  expect(headSurface.orderedBlockIds, reason).toEqual([...headExpected]);
+  for (const sessionId of model.arrangements.keys()) {
+    const expected = independentSessionSurfaceAt(ledger, model, sessionId, ledger.length);
+    const actual = await store.readSessionSurface(threadId, { sessionId });
+    expect(actual.orderedBlockIds, reason).toEqual(expected.map((block) => block.blockId));
+  }
+  assertStableIdentity(ledger);
+  assertOriginAcyclic(ledger);
+  assertAppendOnlySessions(ledger);
+  assertDecisionReconstructible(ledger, rebuildSurface);
+  return ledger;
+}
+
+describe('message block long chains (WO-14)', () => {
+  it('executes [A,B,C] -> [A,D,C] -> [B,C] with reordered new folded block, reselected old block and decision cuts', async () => {
+    const { root, store } = await freshStore();
     await commitOk(
       store,
       threadCreated({
-        threadId: THREAD_A,
         expectedPosition: 1,
         ...nextMeta('create'),
         initialSessionId: 's1',
         generation: 1,
       }),
     );
-    await commitOk(
+    await appendBlock(store, { blockId: 'A', sessionId: 's1', content: { text: 'A' } });
+    await appendBlock(store, { blockId: 'B', sessionId: 's1', content: 'B' });
+    await appendBlock(store, { blockId: 'C', sessionId: 's1', content: ['C'] });
+    await ensureCompositionAndFeature(store, THREAD_A, 's1', 1, null);
+    const cutS1 = (await store.readCommittedPrefix(THREAD_A)).length;
+    const d1 = await commitOk(
       store,
-      blockCommitted({
-        threadId: THREAD_A,
-        expectedPosition: 2,
-        ...nextMeta('s1-block'),
-        blockId: 's1-b1',
-        sourceSessionId: 's1',
-        producer: 'user-input',
-        kind: 'user',
+      decisionRecorded({
+        expectedPosition: cutS1 + 1,
+        expectedGeneration: 1,
+        ...nextMeta('d1'),
+        decisionId: 'd1',
+        sessionId: 's1',
+        generation: 1,
+        compositionRevision: 1,
+        featureStateRefs: [{ featureId: 'feature-a', scope: 'thread-scope', version: 1 }],
+        contextPrefix: cutS1,
       }),
     );
+    expect(d1.kind).toBe('decision.recorded');
+
+    const plan2: SuccessionArrangementPlan = {
+      orderedBlockIds: ['A', 'D', 'C'],
+      newBlocks: [
+        {
+          blockId: 'D',
+          producer: 'summarizer',
+          kind: 'folded',
+          derivedFrom: ['B'],
+          message: blockMessage({ role: 'user', content: 'folded-B', kind: 'folded' }),
+        },
+      ],
+    };
+    await advance(store, {
+      successionId: 'succ-2',
+      fromSessionId: 's1',
+      toSessionId: 's2',
+      plan: plan2,
+    });
+    // 旧 head 写被拒。
+    expect(
+      await store.commit(
+        blockCommitted({
+          expectedPosition: (await store.readCommittedPrefix(THREAD_A)).length + 1,
+          ...nextMeta('old-s1'),
+          blockId: 'old-s1',
+          sourceSessionId: 's1',
+        }),
+      ),
+    ).toMatchObject({ status: 'rejected', reason: 'session_not_authority' });
+
+    await ensureCompositionAndFeature(store, THREAD_A, 's2', 2, 1);
+    const cutS2 = (await store.readCommittedPrefix(THREAD_A)).length;
     await commitOk(
       store,
-      compositionRevisionCommitted({
-        threadId: THREAD_A,
-        expectedPosition: 3,
-        ...nextMeta('composition'),
-        revision: 1,
-        spec: BASE_SPEC,
-        sessionId: 's1',
+      decisionRecorded({
+        expectedPosition: cutS2 + 1,
+        expectedGeneration: 1,
+        ...nextMeta('d2'),
+        decisionId: 'd2',
+        sessionId: 's2',
+        generation: 1,
+        compositionRevision: 1,
+        featureStateRefs: [{ featureId: 'feature-a', scope: 'thread-scope', version: 2 }],
+        contextPrefix: cutS2,
+      }),
+    );
+
+    await advance(store, {
+      successionId: 'succ-3',
+      fromSessionId: 's2',
+      toSessionId: 's3',
+      plan: { orderedBlockIds: ['B', 'C'] },
+    });
+    await ensureCompositionAndFeature(store, THREAD_A, 's3', 3, 2);
+    const cutS3BeforeE = (await store.readCommittedPrefix(THREAD_A)).length;
+    await commitOk(
+      store,
+      decisionRecorded({
+        expectedPosition: cutS3BeforeE + 1,
+        expectedGeneration: 1,
+        ...nextMeta('d3'),
+        decisionId: 'd3',
+        sessionId: 's3',
+        generation: 1,
+        compositionRevision: 1,
+        featureStateRefs: [{ featureId: 'feature-a', scope: 'thread-scope', version: 3 }],
+        contextPrefix: cutS3BeforeE,
+      }),
+    );
+    await appendBlock(store, { blockId: 'E', sessionId: 's3', content: 'E' });
+    // 响应后记录：引用请求时更早的切点，不回退成响应时的最新位置。
+    await commitOk(
+      store,
+      decisionRecorded({
+        expectedPosition: (await store.readCommittedPrefix(THREAD_A)).length + 1,
+        expectedGeneration: 1,
+        ...nextMeta('d4-late'),
+        decisionId: 'd4-late',
+        sessionId: 's3',
+        generation: 1,
+        compositionRevision: 1,
+        featureStateRefs: [{ featureId: 'feature-a', scope: 'thread-scope', version: 3 }],
+        contextPrefix: cutS3BeforeE,
+      }),
+    );
+
+    const ledger = await assertStoreAgreement(store, THREAD_A, 'fixed-arrangement');
+    expect(projectSessionSurface(ledger, { sessionId: 's1' }).orderedBlockIds).toEqual([
+      'A',
+      'B',
+      'C',
+    ]);
+    expect(projectSessionSurface(ledger, { sessionId: 's2' }).orderedBlockIds).toEqual([
+      'A',
+      'D',
+      'C',
+    ]);
+    expect(projectSessionSurface(ledger, { sessionId: 's3' }).orderedBlockIds).toEqual([
+      'B',
+      'C',
+      'E',
+    ]);
+    expect(projectDecisions(ledger).decisions.map((d) => d.contextPrefix)).toEqual([
+      cutS1,
+      cutS2,
+      cutS3BeforeE,
+      cutS3BeforeE,
+    ]);
+    expect(rebuildSurface(ledger, cutS2).map((block) => block.blockId)).toEqual(['A', 'D', 'C']);
+    expect(rebuildSurface(ledger, cutS3BeforeE).map((block) => block.blockId)).toEqual(['B', 'C']);
+
+    // 重开同一根，所有 Session / 前缀 / 决策读取面逐字段一致。
+    const reopened = openFileThreadStore({ rootDir: root });
+    const reopenedLedger = await assertStoreAgreement(reopened, THREAD_A, 'fixed-arrangement-reopen');
+    expect(reopenedLedger).toEqual(ledger);
+    expect(await reopened.readDecisions(THREAD_A)).toEqual(projectDecisions(ledger));
+    for (const prefix of [1, cutS1, cutS2, cutS3BeforeE, ledger.length]) {
+      expect(rebuildSessionSurface(ledger, prefix)).toEqual(rebuildSessionSurface(ledger, prefix));
+    }
+  });
+
+  it('folds tool call and result into a new generation without faking a tool result', async () => {
+    const { root, store } = await freshStore();
+    await commitOk(
+      store,
+      threadCreated({
+        expectedPosition: 1,
+        ...nextMeta('create'),
+        initialSessionId: 's1',
         generation: 1,
       }),
     );
+    await appendBlock(store, {
+      blockId: 'call',
+      sessionId: 's1',
+      producer: 'model-output',
+      kind: 'assistant',
+      role: 'assistant',
+      message: {
+        role: 'assistant',
+        content: '',
+        toolCalls: [
+          { id: 'call-1', name: 'read_file', arguments: { path: '/tmp/a.txt', nested: { line: 1 } } },
+        ],
+      },
+    });
+    // 活动阶段未闭合尾部可追加，结果关闭调用。
+    await appendBlock(store, {
+      blockId: 'result',
+      sessionId: 's1',
+      producer: 'tool-runner',
+      kind: 'tool',
+      message: { role: 'tool', content: 'file-body', toolCallId: 'call-1' },
+    });
+    await ensureCompositionAndFeature(store, THREAD_A, 's1', 1, null);
+    const cut = (await store.readCommittedPrefix(THREAD_A)).length;
+    await commitOk(
+      store,
+      decisionRecorded({
+        expectedPosition: cut + 1,
+        expectedGeneration: 1,
+        ...nextMeta('d-tool'),
+        decisionId: 'd-tool',
+        sessionId: 's1',
+        generation: 1,
+        compositionRevision: 1,
+        featureStateRefs: [{ featureId: 'feature-a', scope: 'thread-scope', version: 1 }],
+        contextPrefix: cut,
+      }),
+    );
+
+    await advance(store, {
+      successionId: 'succ-fold',
+      fromSessionId: 's1',
+      toSessionId: 's2',
+      plan: {
+        orderedBlockIds: ['folded'],
+        newBlocks: [
+          {
+            blockId: 'folded',
+            producer: 'summarizer',
+            kind: 'folded',
+            derivedFrom: ['call', 'result'],
+            message: { role: 'user', content: 'read_file returned file-body' },
+          },
+        ],
+      },
+    });
+
+    const ledger = await assertStoreAgreement(store, THREAD_A, 'tool-fold');
+    expect(projectSessionSurface(ledger).orderedBlockIds).toEqual(['folded']);
+    expect(projectSessionSurface(ledger, { sessionId: 's1' }).orderedBlockIds).toEqual([
+      'call',
+      'result',
+    ]);
+    expect(projectContextBlocks(ledger).blocks.map((block) => block.blockId)).toEqual([
+      'call',
+      'result',
+      'folded',
+    ]);
+    const folded = projectContextBlocks(ledger).blocks.find((block) => block.blockId === 'folded')!;
+    expect(folded.derivedFrom).toEqual(['call', 'result']);
+    expect(folded.message.role).toBe('user');
+    // 折叠块不伪装工具结果。
+    expect(
+      await store.commit(
+        blockCommitted({
+          expectedPosition: (await store.readCommittedPrefix(THREAD_A)).length + 1,
+          ...nextMeta('fake-tool-fold'),
+          blockId: 'fake-fold',
+          sourceSessionId: 's2',
+          kind: 'folded',
+          derivedFrom: ['call'],
+          message: { role: 'tool', content: 'fake', toolCallId: 'call-1' },
+        }),
+      ),
+    ).toMatchObject({ status: 'rejected', reason: 'invalid_event' });
+
+    const reopened = openFileThreadStore({ rootDir: root });
+    await assertStoreAgreement(reopened, THREAD_A, 'tool-fold-reopen');
+  });
+
+  it('keeps default inheritance, explicit empty sequence and failed plans leak-free across reopen', async () => {
+    const { root, store } = await freshStore();
+    await commitOk(
+      store,
+      threadCreated({
+        expectedPosition: 1,
+        ...nextMeta('create'),
+        initialSessionId: 's1',
+        generation: 1,
+      }),
+    );
+    await appendBlock(store, { blockId: 'A', sessionId: 's1' });
+    await appendBlock(store, { blockId: 'B', sessionId: 's1' });
+
+    await advance(store, {
+      successionId: 'succ-inherit',
+      fromSessionId: 's1',
+      toSessionId: 's2',
+    });
+    expect((await store.readSessionSurface(THREAD_A)).orderedBlockIds).toEqual(['A', 'B']);
+    await appendBlock(store, { blockId: 'C', sessionId: 's2' });
+    expect((await store.readSessionSurface(THREAD_A)).orderedBlockIds).toEqual(['A', 'B', 'C']);
+
+    await advance(store, {
+      successionId: 'succ-empty',
+      fromSessionId: 's2',
+      toSessionId: 's3',
+      plan: { orderedBlockIds: [] },
+    });
+    expect((await store.readSessionSurface(THREAD_A)).orderedBlockIds).toEqual([]);
+    await appendBlock(store, { blockId: 'D', sessionId: 's3' });
+    expect((await store.readSessionSurface(THREAD_A)).orderedBlockIds).toEqual(['D']);
+    expect((await store.readSessionSurface(THREAD_A, { sessionId: 's2' })).orderedBlockIds).toEqual([
+      'A',
+      'B',
+      'C',
+    ]);
+
+    // 失败方案包含新块 X：不得发布或泄漏到任何可引用集合。
+    const failedPlan: SuccessionArrangementPlan = {
+      orderedBlockIds: ['D', 'X'],
+      newBlocks: [
+        {
+          blockId: 'X',
+          producer: 'summarizer',
+          kind: 'folded',
+          derivedFrom: ['D'],
+          message: blockMessage({ role: 'user', content: 'never-published' }),
+        },
+      ],
+    };
     await commitOk(
       store,
       successionRequested({
-        threadId: THREAD_A,
-        expectedPosition: 4,
-        ...nextMeta('succession-request'),
-        successionId: 'succ-1',
-        candidateSessionId: 's2',
+        expectedPosition: (await store.readCommittedPrefix(THREAD_A)).length + 1,
+        ...nextMeta('req-fail-plan'),
+        successionId: 'succ-fail-plan',
+        candidateSessionId: 's4',
       }),
     );
     await commitOk(
       store,
       successorReady({
-        threadId: THREAD_A,
-        expectedPosition: 5,
-        ...nextMeta('succession-ready'),
-        successionId: 'succ-1',
-        candidateSessionId: 's2',
+        expectedPosition: (await store.readCommittedPrefix(THREAD_A)).length + 1,
+        ...nextMeta('ready-fail-plan'),
+        successionId: 'succ-fail-plan',
+        candidateSessionId: 's4',
+        plan: failedPlan,
+      }),
+    );
+    await commitOk(
+      store,
+      successionFailed({
+        expectedPosition: (await store.readCommittedPrefix(THREAD_A)).length + 1,
+        ...nextMeta('fail-plan'),
+        successionId: 'succ-fail-plan',
+        candidateSessionId: 's4',
+        reason: 'cancelled',
+      }),
+    );
+    expect((await store.readSessionSurface(THREAD_A)).sessionId).toBe('s3');
+    expect((await store.readContextBlocks(THREAD_A)).blocks.map((b) => b.blockId)).not.toContain('X');
+    expect((await store.readSessionSurface(THREAD_A)).orderedBlockIds).toEqual(['D']);
+
+    // 已被拒绝的失败方案新块不能被后续方案引用（不进入已提交块集合）。
+    expect(
+      await store.commit(
+        successionRequested({
+          expectedPosition: (await store.readCommittedPrefix(THREAD_A)).length + 1,
+          ...nextMeta('req-after-fail'),
+          successionId: 'succ-after-fail',
+          candidateSessionId: 's4',
+        }),
+      ),
+    ).toMatchObject({ status: 'committed' });
+    expect(
+      await store.commit(
+        successorReady({
+          expectedPosition: (await store.readCommittedPrefix(THREAD_A)).length + 1,
+          ...nextMeta('ready-after-fail'),
+          successionId: 'succ-after-fail',
+          candidateSessionId: 's4',
+          plan: { orderedBlockIds: ['D', 'X'] },
+        }),
+      ),
+    ).toMatchObject({ status: 'rejected', reason: 'block_not_found' });
+    await commitOk(
+      store,
+      successorReady({
+        expectedPosition: (await store.readCommittedPrefix(THREAD_A)).length + 1,
+        ...nextMeta('ready-after-fail-settle'),
+        successionId: 'succ-after-fail',
+        candidateSessionId: 's4',
+        plan: { orderedBlockIds: ['D'] },
       }),
     );
     await commitOk(
       store,
       headAdvanced({
-        threadId: THREAD_A,
-        expectedPosition: 6,
-        ...nextMeta('succession-advance'),
-        successionId: 'succ-1',
-        fromSessionId: 's1',
-        toSessionId: 's2',
+        expectedPosition: (await store.readCommittedPrefix(THREAD_A)).length + 1,
+        ...nextMeta('advance-after-fail'),
+        successionId: 'succ-after-fail',
+        fromSessionId: 's3',
+        toSessionId: 's4',
+        planDigest: successionPlanDigest({ orderedBlockIds: ['D'] }),
       }),
     );
 
-    const beforeOldWrite = await store.readCommittedPrefix(THREAD_A);
-    expect(beforeOldWrite).toHaveLength(6);
-    const oldWrite = await store.commit(
-      blockCommitted({
-        threadId: THREAD_A,
-        expectedPosition: 7,
-        ...nextMeta('old-session-write'),
-        blockId: 's1-b-old',
-        sourceSessionId: 's1',
-        producer: 'user-input',
-        kind: 'user',
-      }),
-    );
-    expect(oldWrite).toMatchObject({ status: 'rejected', reason: 'session_not_authority' });
-    expect(await store.readCommittedPrefix(THREAD_A)).toHaveLength(6);
-
-    await commitOk(
-      store,
-      featureStateCaptured({
-        threadId: THREAD_A,
-        expectedPosition: 7,
-        ...nextMeta('capture'),
-        featureId: 'feature-a',
-        scope: 'thread-scope',
-        version: 1,
-        parentVersion: null,
-        source: { sessionId: 's2', generation: 1 },
-        snapshot: { value: 1 },
-      }),
-    );
-
-    await commitOk(
-      store,
-      blockCommitted({
-        threadId: THREAD_A,
-        expectedPosition: 8,
-        ...nextMeta('s2-block'),
-        blockId: 's2-b2',
-        sourceSessionId: 's2',
-        producer: 'model-output',
-        kind: 'assistant',
-      }),
-    );
-    const contextPrefix = (await store.readCommittedPrefix(THREAD_A)).length;
-    expect(contextPrefix).toBe(8);
-    await commitOk(
-      store,
-      decisionRecorded({
-        threadId: THREAD_A,
-        expectedPosition: 9,
-        expectedGeneration: 1,
-        ...nextMeta('decision'),
-        decisionId: 'd-1',
-        sessionId: 's2',
-        generation: 1,
-        compositionRevision: 1,
-        featureStateRefs: [{ featureId: 'feature-a', scope: 'thread-scope', version: 1 }],
-        contextPrefix,
-      }),
-    );
-
-    const ledger = await store.readCommittedPrefix(THREAD_A);
-    expect(ledger[8]).toMatchObject({
-      kind: 'decision.recorded',
-      payload: { decisionId: 'd-1', contextPrefix },
-    });
-
-    const surface = rebuildSessionSurface(ledger, contextPrefix);
-    expect(surface).toMatchObject({
-      threadId: THREAD_A,
-      sessionId: 's2',
-      prefix: contextPrefix,
-      orderedBlockIds: ['s1-b1', 's2-b2'],
-    });
-    expect(surface.entries.map((entry) => [entry.blockId, entry.sourceSessionId, entry.role])).toEqual(
-      [
-        ['s1-b1', 's1', 'user'],
-        ['s2-b2', 's2', 'assistant'],
-      ],
-    );
-    const independent = independentSurface(ledger, contextPrefix);
-    expect(independent.map((block) => block.blockId)).toEqual(['s1-b1', 's2-b2']);
-    expect(independent[0]).toMatchObject({
-      sourceSessionId: 's1',
-      producer: 'user-input',
-      kind: 'user',
-      derivedFrom: [],
-    });
-    expect(entryFields(surface)).toEqual(
-      independent.map((block) => ({
-        blockId: block.blockId,
-        role: block.kind === 'assistant' ? 'assistant' : 'user',
-        kind: block.kind,
-        sourceSessionId: block.sourceSessionId,
-        producer: block.producer,
-        derivedFrom: [...block.derivedFrom],
-        status: 'retained',
-      })),
-    );
-
-    const storedSurface = await store.readSessionSurface(THREAD_A);
-    expect(storedSurface.sessionId).toBe('s2');
-    expect(storedSurface.orderedBlockIds).toEqual(['s1-b1', 's2-b2']);
-
-    assertStableIdentity(ledger);
-    assertOriginAcyclic(ledger);
-    assertDecisionReconstructible(ledger, rebuildSurface);
-  });
-
-  it('精简/摘要：retire 隐藏旧块，派生摘要保留完整 derivedFrom 且旧块仍在账本', async () => {
-    const { store } = await freshStore();
-    await seedDecisionReadyThread(store, THREAD_A, 's1');
-
-    await commitOk(
-      store,
-      blockCommitted({
-        threadId: THREAD_A,
-        expectedPosition: 4,
-        ...nextMeta('b1'),
-        blockId: 'b1',
-        sourceSessionId: 's1',
-        producer: 'user-input',
-        kind: 'user',
-      }),
-    );
-    await commitOk(
-      store,
-      blockCommitted({
-        threadId: THREAD_A,
-        expectedPosition: 5,
-        ...nextMeta('b2'),
-        blockId: 'b2',
-        sourceSessionId: 's1',
-        producer: 'model-output',
-        kind: 'assistant',
-      }),
-    );
-    await commitOk(
-      store,
-      blockRetired({
-        threadId: THREAD_A,
-        expectedPosition: 6,
-        ...nextMeta('retire-b1'),
-        blockId: 'b1',
-        status: 'folded',
-      }),
-    );
-    await commitOk(
-      store,
-      blockCommitted({
-        threadId: THREAD_A,
-        expectedPosition: 7,
-        ...nextMeta('b3'),
-        blockId: 'b3',
-        sourceSessionId: 's1',
-        producer: 'summarizer',
-        kind: 'summary',
-        derivedFrom: ['b1', 'b2'],
-      }),
-    );
-    const contextPrefix = (await store.readCommittedPrefix(THREAD_A)).length;
-    expect(contextPrefix).toBe(7);
-    await commitOk(
-      store,
-      decisionRecorded({
-        threadId: THREAD_A,
-        expectedPosition: 8,
-        expectedGeneration: 1,
-        ...nextMeta('decision'),
-        decisionId: 'd-1',
-        sessionId: 's1',
-        generation: 1,
-        compositionRevision: 1,
-        featureStateRefs: [{ featureId: 'feature-a', scope: 'thread-scope', version: 1 }],
-        contextPrefix,
-      }),
-    );
-
-    const ledger = await store.readCommittedPrefix(THREAD_A);
-    const blocks = await store.readContextBlocks(THREAD_A);
-    expect(blocks.blocks.map((block) => [block.blockId, block.status])).toEqual([
-      ['b1', 'folded'],
-      ['b2', 'retained'],
-      ['b3', 'retained'],
+    const ledger = await assertStoreAgreement(store, THREAD_A, 'inherit-empty-fail');
+    expect(projectSessionSurface(ledger, { sessionId: 's1' }).orderedBlockIds).toEqual(['A', 'B']);
+    expect(projectSessionSurface(ledger, { sessionId: 's2' }).orderedBlockIds).toEqual([
+      'A',
+      'B',
+      'C',
     ]);
-    expect(blocks.blocks.find((block) => block.blockId === 'b1')).toMatchObject({
-      blockId: 'b1',
-      sourceSessionId: 's1',
-      derivedFrom: [],
-    });
-    expect(blocks.blocks[2]).toMatchObject({
-      blockId: 'b3',
-      sourceSessionId: 's1',
-      producer: 'summarizer',
-      kind: 'summary',
-      derivedFrom: ['b1', 'b2'],
-    });
-    expect(blocks.surface.map((block) => block.blockId)).toEqual(['b2', 'b3']);
-    expect(
-      ledger
-        .filter((fact) => fact.kind === 'block.committed')
-        .map((fact) => fact.payload.blockId),
-    ).toEqual(['b1', 'b2', 'b3']);
+    expect(projectSessionSurface(ledger, { sessionId: 's3' }).orderedBlockIds).toEqual(['D']);
+    expect(projectSessionSurface(ledger, { sessionId: 's4' }).orderedBlockIds).toEqual(['D']);
+    expect(projectContextBlocks(ledger).blocks.map((b) => b.blockId)).not.toContain('X');
 
-    const surface = rebuildSessionSurface(ledger, contextPrefix);
-    expect(surface.orderedBlockIds).toEqual(['b2', 'b3']);
-    expect(surface.entries.map((entry) => [entry.blockId, entry.role])).toEqual([
-      ['b2', 'assistant'],
-      ['b3', 'system'],
-    ]);
-    expect(surface.entries[1]?.derivedFrom).toEqual(['b1', 'b2']);
-
-    const independent = independentSurface(ledger, contextPrefix);
-    expect(independent.map((block) => block.blockId)).toEqual(['b2', 'b3']);
-    expect(independent[1]).toMatchObject({ derivedFrom: ['b1', 'b2'] });
-    expect(entryFields(surface)).toEqual(
-      independent.map((block) => ({
-        blockId: block.blockId,
-        role: block.kind === 'summary' ? 'system' : block.kind === 'assistant' ? 'assistant' : 'user',
-        kind: block.kind,
-        sourceSessionId: block.sourceSessionId,
-        producer: block.producer,
-        derivedFrom: [...block.derivedFrom],
-        status: 'retained',
-      })),
-    );
-
-    assertStableIdentity(ledger);
-    assertOriginAcyclic(ledger);
-    assertDecisionReconstructible(ledger, rebuildSurface);
+    // 重开后无泄漏；新代表面保持。
+    const reopened = openFileThreadStore({ rootDir: root });
+    const reopenedLedger = await assertStoreAgreement(reopened, THREAD_A, 'inherit-empty-fail-reopen');
+    expect(reopenedLedger).toEqual(ledger);
+    expect((await reopened.readContextBlocks(THREAD_A)).blocks.map((b) => b.blockId)).not.toContain('X');
   });
 
-  it('Runtime 恢复：重开 store 后 surface 逐字段相等，blockId 集合不变', async () => {
-    const { root, store: initialStore } = await freshStore();
-    let store = initialStore;
-    await seedDecisionReadyThread(store, THREAD_A, 's1');
-    await commitOk(
-      store,
-      blockCommitted({
-        threadId: THREAD_A,
-        expectedPosition: 4,
-        ...nextMeta('b1'),
-        blockId: 'b1',
-        sourceSessionId: 's1',
-        producer: 'user-input',
-        kind: 'user',
-      }),
-    );
-    await commitOk(
-      store,
-      blockCommitted({
-        threadId: THREAD_A,
-        expectedPosition: 5,
-        ...nextMeta('b2'),
-        blockId: 'b2',
-        sourceSessionId: 's1',
-        producer: 'model-output',
-        kind: 'assistant',
-      }),
-    );
-    await commitOk(
-      store,
-      blockRetired({
-        threadId: THREAD_A,
-        expectedPosition: 6,
-        ...nextMeta('retire-b1'),
-        blockId: 'b1',
-        status: 'replaced',
-      }),
-    );
-    await commitOk(
-      store,
-      blockCommitted({
-        threadId: THREAD_A,
-        expectedPosition: 7,
-        ...nextMeta('b3'),
-        blockId: 'b3',
-        sourceSessionId: 's1',
-        producer: 'summarizer',
-        kind: 'summary',
-        derivedFrom: ['b1', 'b2'],
-      }),
-    );
-    await commitOk(
-      store,
-      decisionRecorded({
-        threadId: THREAD_A,
-        expectedPosition: 8,
-        expectedGeneration: 1,
-        ...nextMeta('decision'),
-        decisionId: 'd-1',
-        sessionId: 's1',
-        generation: 1,
-        compositionRevision: 1,
-        featureStateRefs: [{ featureId: 'feature-a', scope: 'thread-scope', version: 1 }],
-        contextPrefix: 7,
-      }),
-    );
-
-    const prefixBefore = await store.readCommittedPrefix(THREAD_A);
-    const blocksBefore = await store.readContextBlocks(THREAD_A);
-    const surfaceBefore = await store.readSessionSurface(THREAD_A);
-    const rebuiltBefore = rebuildSessionSurface(prefixBefore, prefixBefore.length);
-    const blockIdsBefore = new Set(blocksBefore.blocks.map((block) => block.blockId));
-
-    // 关闭旧实例，用同一磁盘根创建全新 store 实例模拟 Runtime 重启。
-    store = openFileThreadStore({ rootDir: root });
-    const prefixAfter = await store.readCommittedPrefix(THREAD_A);
-    const blocksAfter = await store.readContextBlocks(THREAD_A);
-    const surfaceAfter = await store.readSessionSurface(THREAD_A);
-    const rebuiltAfter = rebuildSessionSurface(prefixAfter, prefixAfter.length);
-
-    expect(prefixAfter).toEqual(prefixBefore);
-    expect(blocksAfter).toEqual(blocksBefore);
-    expect(surfaceAfter).toEqual(surfaceBefore);
-    expect(rebuiltAfter).toEqual(rebuiltBefore);
-    expect(rebuiltAfter.threadId).toBe(rebuiltBefore.threadId);
-    expect(rebuiltAfter.sessionId).toBe(rebuiltBefore.sessionId);
-    expect(rebuiltAfter.prefix).toBe(rebuiltBefore.prefix);
-    expect(rebuiltAfter.orderedBlockIds).toEqual(rebuiltBefore.orderedBlockIds);
-    expect(rebuiltAfter.entries).toHaveLength(rebuiltBefore.entries.length);
-    for (let index = 0; index < rebuiltBefore.entries.length; index++) {
-      const before = rebuiltBefore.entries[index]!;
-      const after = rebuiltAfter.entries[index]!;
-      expect({
-        blockId: after.blockId,
-        role: after.role,
-        kind: after.kind,
-        sourceSessionId: after.sourceSessionId,
-        producer: after.producer,
-        derivedFrom: [...after.derivedFrom],
-        status: after.status,
-      }).toEqual({
-        blockId: before.blockId,
-        role: before.role,
-        kind: before.kind,
-        sourceSessionId: before.sourceSessionId,
-        producer: before.producer,
-        derivedFrom: [...before.derivedFrom],
-        status: before.status,
-      });
-    }
-    expect(new Set(rebuiltAfter.orderedBlockIds)).toEqual(
-      new Set(rebuiltBefore.orderedBlockIds),
-    );
-    expect(new Set(blocksAfter.blocks.map((block) => block.blockId))).toEqual(blockIdsBefore);
-    expect(rebuiltAfter.orderedBlockIds).toEqual(['b2', 'b3']);
-    expect(rebuiltAfter.entries[1]).toMatchObject({
-      blockId: 'b3',
-      derivedFrom: ['b1', 'b2'],
-      status: 'retained',
-    });
-
-    const independentAfter = independentSurface(prefixAfter, prefixAfter.length);
-    expect(independentAfter.map((block) => block.blockId)).toEqual(['b2', 'b3']);
-    expect(entryFields(rebuiltAfter)).toEqual(
-      independentAfter.map((block) => ({
-        blockId: block.blockId,
-        role: block.kind === 'summary' ? 'system' : block.kind === 'assistant' ? 'assistant' : 'user',
-        kind: block.kind,
-        sourceSessionId: block.sourceSessionId,
-        producer: block.producer,
-        derivedFrom: [...block.derivedFrom],
-        status: 'retained',
-      })),
-    );
-
-    assertStableIdentity(prefixAfter);
-    assertOriginAcyclic(prefixAfter);
-    assertDecisionReconstructible(prefixAfter, rebuildSurface);
-  });
-
-  it('分支隔离：分支 contextBlockIds 独立，根 surface 不变，跨 Thread 派生被拒', async () => {
-    const { store } = await freshStore();
+  it('isolates branch thread blocks and rejects cross-thread plan/source references', async () => {
+    const { root, store } = await freshStore();
     await commitOk(
       store,
       threadCreated({
-        threadId: THREAD_A,
         expectedPosition: 1,
         ...nextMeta('root-create'),
         initialSessionId: 's1',
         generation: 1,
       }),
     );
-    await commitOk(
-      store,
-      blockCommitted({
-        threadId: THREAD_A,
-        expectedPosition: 2,
-        ...nextMeta('root-b1'),
-        blockId: 'root-b1',
-        sourceSessionId: 's1',
-        producer: 'user-input',
-        kind: 'user',
-      }),
-    );
-    await commitOk(
-      store,
-      blockCommitted({
-        threadId: THREAD_A,
-        expectedPosition: 3,
-        ...nextMeta('root-b2'),
-        blockId: 'root-b2',
-        sourceSessionId: 's1',
-        producer: 'model-output',
-        kind: 'assistant',
-      }),
-    );
+    await appendBlock(store, { blockId: 'root-A', sessionId: 's1' });
+    await appendBlock(store, { blockId: 'root-B', sessionId: 's1' });
 
-    const rootPrefixBefore = await store.readCommittedPrefix(THREAD_A);
-    const rootBlocksBefore = await store.readContextBlocks(THREAD_A);
-    const rootSurfaceBefore = rebuildSessionSurface(rootPrefixBefore, rootPrefixBefore.length);
-    expect(rootSurfaceBefore.orderedBlockIds).toEqual(['root-b1', 'root-b2']);
-
-    const branchResult = await branchThread({
+    const branch = await branchThread({
       store,
       sourceThreadId: THREAD_A,
       newThreadId: THREAD_B,
-      initialSessionId: 'branch-s1',
+      initialSessionId: 'bs1',
       generation: 1,
       createdMeta: {
         eventId: 'branch-e-create',
@@ -646,223 +733,255 @@ describe('message block long chains (WO-11)', () => {
         cause: 'branch',
       },
     });
-    expect(branchResult.status).toBe('branched');
-    if (branchResult.status !== 'branched') {
-      throw new Error(`expected branched, got ${branchResult.status}`);
-    }
-    expect(branchResult.lineage).toMatchObject({
+    expect(branch.status).toBe('branched');
+    expect((await store.readSessionSurface(THREAD_B)).orderedBlockIds).toEqual([]);
+
+    await appendBlock(store, {
+      blockId: 'branch-A',
+      sessionId: 'bs1',
       threadId: THREAD_B,
-      isBranch: true,
-      sourceThreadId: THREAD_A,
-      sourceThrough: rootPrefixBefore.length,
     });
+    expect(
+      await store.commit(
+        blockCommitted({
+          threadId: THREAD_B,
+          expectedPosition: (await store.readCommittedPrefix(THREAD_B)).length + 1,
+          ...nextMeta('branch-cross'),
+          blockId: 'branch-cross',
+          sourceSessionId: 'bs1',
+          derivedFrom: ['root-A'],
+        }),
+      ),
+    ).toMatchObject({ status: 'rejected', reason: 'block_source_missing' });
 
+    // 分支计划不能引用根 Thread 块。
     await commitOk(
       store,
-      blockCommitted({
+      successionRequested({
         threadId: THREAD_B,
-        expectedPosition: 2,
-        ...nextMeta('branch-b1'),
-        blockId: 'branch-b1',
-        sourceSessionId: 'branch-s1',
-        producer: 'user-input',
-        kind: 'user',
+        expectedPosition: (await store.readCommittedPrefix(THREAD_B)).length + 1,
+        ...nextMeta('branch-req'),
+        successionId: 'branch-succ',
+        candidateSessionId: 'bs2',
       }),
     );
-
-    const branchPrefixBeforeReject = await store.readCommittedPrefix(THREAD_B);
-    expect(branchPrefixBeforeReject).toHaveLength(2);
-    const crossThreadDerive = await store.commit(
-      blockCommitted({
-        threadId: THREAD_B,
-        expectedPosition: 3,
-        ...nextMeta('branch-cross-derive'),
-        blockId: 'branch-cross',
-        sourceSessionId: 'branch-s1',
-        derivedFrom: ['root-b1'],
-      }),
-    );
-    expect(crossThreadDerive).toMatchObject({
-      status: 'rejected',
-      reason: 'block_source_missing',
-    });
-    expect(await store.readCommittedPrefix(THREAD_B)).toEqual(branchPrefixBeforeReject);
-
-    const retireRootBlock = await store.commit(
-      blockRetired({
-        threadId: THREAD_B,
-        expectedPosition: 3,
-        ...nextMeta('branch-retire-missing'),
-        blockId: 'root-b1',
-        status: 'hidden',
-      }),
-    );
-    expect(retireRootBlock).toMatchObject({ status: 'rejected', reason: 'block_not_found' });
-
+    expect(
+      await store.commit(
+        successorReady({
+          threadId: THREAD_B,
+          expectedPosition: (await store.readCommittedPrefix(THREAD_B)).length + 1,
+          ...nextMeta('branch-ready-cross'),
+          successionId: 'branch-succ',
+          candidateSessionId: 'bs2',
+          plan: { orderedBlockIds: ['root-A'] },
+        }),
+      ),
+    ).toMatchObject({ status: 'rejected', reason: 'block_not_found' });
     await commitOk(
       store,
-      blockCommitted({
+      successorReady({
         threadId: THREAD_B,
-        expectedPosition: 3,
-        ...nextMeta('branch-b2'),
-        blockId: 'branch-b2',
-        sourceSessionId: 'branch-s1',
-        producer: 'summarizer',
-        kind: 'summary',
-        derivedFrom: ['branch-b1'],
+        expectedPosition: (await store.readCommittedPrefix(THREAD_B)).length + 1,
+        ...nextMeta('branch-ready'),
+        successionId: 'branch-succ',
+        candidateSessionId: 'bs2',
+        plan: { orderedBlockIds: ['branch-A'] },
+      }),
+    );
+    await commitOk(
+      store,
+      headAdvanced({
+        threadId: THREAD_B,
+        expectedPosition: (await store.readCommittedPrefix(THREAD_B)).length + 1,
+        ...nextMeta('branch-advance'),
+        successionId: 'branch-succ',
+        fromSessionId: 'bs1',
+        toSessionId: 'bs2',
+        planDigest: successionPlanDigest({ orderedBlockIds: ['branch-A'] }),
       }),
     );
 
-    const branchPrefix = await store.readCommittedPrefix(THREAD_B);
-    const branchBlocks = await store.readContextBlocks(THREAD_B);
-    expect(branchBlocks.blocks.map((block) => block.blockId)).toEqual(['branch-b1', 'branch-b2']);
-    expect(branchBlocks.surface.map((block) => block.blockId)).toEqual(['branch-b1', 'branch-b2']);
-    expect(branchBlocks.blocks.some((block) => block.blockId === 'root-b1')).toBe(false);
-    expect(branchBlocks.blocks[1]).toMatchObject({ derivedFrom: ['branch-b1'] });
-    expect(branchBlocks.surface.map((block) => block.blockId)).not.toContain('root-b1');
+    const rootLedger = await assertStoreAgreement(store, THREAD_A, 'branch-root');
+    const branchLedger = await assertStoreAgreement(store, THREAD_B, 'branch-isolated');
+    expect(projectContextBlocks(branchLedger).blocks.map((b) => b.blockId)).toEqual(['branch-A']);
+    expect(projectSessionSurface(rootLedger).orderedBlockIds).toEqual(['root-A', 'root-B']);
 
-    const rootPrefixAfter = await store.readCommittedPrefix(THREAD_A);
-    expect(rootPrefixAfter).toEqual(rootPrefixBefore);
-    expect(await store.readContextBlocks(THREAD_A)).toEqual(rootBlocksBefore);
-    expect(rebuildSessionSurface(rootPrefixAfter, rootPrefixAfter.length)).toEqual(rootSurfaceBefore);
-    expect(independentSurface(rootPrefixAfter, rootPrefixAfter.length).map((block) => block.blockId)).toEqual(
-      ['root-b1', 'root-b2'],
-    );
-    expect(independentSurface(branchPrefix, branchPrefix.length).map((block) => block.blockId)).toEqual(
-      ['branch-b1', 'branch-b2'],
-    );
-    expect(entryFields(rebuildSessionSurface(branchPrefix, branchPrefix.length))).toEqual(
-      independentSurface(branchPrefix, branchPrefix.length).map((block) => ({
-        blockId: block.blockId,
-        role: block.kind === 'summary' ? 'system' : block.kind === 'assistant' ? 'assistant' : 'user',
-        kind: block.kind,
-        sourceSessionId: block.sourceSessionId,
-        producer: block.producer,
-        derivedFrom: [...block.derivedFrom],
-        status: 'retained',
-      })),
-    );
-
-    assertStableIdentity(rootPrefixAfter);
-    assertOriginAcyclic(rootPrefixAfter);
-    assertDecisionReconstructible(rootPrefixAfter, rebuildSurface);
-    assertStableIdentity(branchPrefix);
-    assertOriginAcyclic(branchPrefix);
-    assertDecisionReconstructible(branchPrefix, rebuildSurface);
+    const reopened = openFileThreadStore({ rootDir: root });
+    await assertStoreAgreement(reopened, THREAD_A, 'branch-root-reopen');
+    await assertStoreAgreement(reopened, THREAD_B, 'branch-reopen');
   });
 
-  it('编译失败：假 provider 编译函数抛错前后账本逐字节相同且读取面一致', async () => {
+  it('publishes new blocks and head atomically under competing head.advanced writers', async () => {
     const { root, store } = await freshStore();
-    await seedDecisionReadyThread(store, THREAD_A, 's1');
     await commitOk(
       store,
-      blockCommitted({
-        threadId: THREAD_A,
-        expectedPosition: 4,
-        ...nextMeta('b1'),
-        blockId: 'b1',
-        sourceSessionId: 's1',
-        producer: 'user-input',
-        kind: 'user',
+      threadCreated({
+        expectedPosition: 1,
+        ...nextMeta('create-race'),
+        initialSessionId: 's1',
+        generation: 1,
+      }),
+    );
+    await appendBlock(store, { blockId: 'A', sessionId: 's1' });
+    await appendBlock(store, { blockId: 'B', sessionId: 's1' });
+    const plan: SuccessionArrangementPlan = {
+      orderedBlockIds: ['A', 'B', 'D'],
+      newBlocks: [
+        {
+          blockId: 'D',
+          producer: 'summarizer',
+          kind: 'folded',
+          derivedFrom: ['B'],
+          message: blockMessage({ role: 'user', content: 'D', kind: 'folded' }),
+        },
+      ],
+    };
+    await commitOk(
+      store,
+      successionRequested({
+        expectedPosition: (await store.readCommittedPrefix(THREAD_A)).length + 1,
+        ...nextMeta('race-req'),
+        successionId: 'succ-race-plan',
+        candidateSessionId: 's2',
       }),
     );
     await commitOk(
       store,
-      blockCommitted({
-        threadId: THREAD_A,
-        expectedPosition: 5,
-        ...nextMeta('b2'),
-        blockId: 'b2',
-        sourceSessionId: 's1',
-        producer: 'model-output',
-        kind: 'assistant',
+      successorReady({
+        expectedPosition: (await store.readCommittedPrefix(THREAD_A)).length + 1,
+        ...nextMeta('race-ready'),
+        successionId: 'succ-race-plan',
+        candidateSessionId: 's2',
+        plan,
       }),
     );
+    const nextPosition = (await store.readCommittedPrefix(THREAD_A)).length + 1;
+
+    let releaseFirst!: () => void;
+    let releaseSecond!: () => void;
+    const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    const secondGate = new Promise<void>((resolve) => { releaseSecond = resolve; });
+    let arrived = 0;
+    let bothArrived!: () => void;
+    const both = new Promise<void>((resolve) => { bothArrived = resolve; });
+    const racingStore = (gate: Promise<void>) =>
+      openFileThreadStore({
+        rootDir: root,
+        async commitBarrier(phase) {
+          if (phase === 'before-publish') {
+            arrived += 1;
+            if (arrived === 2) bothArrived();
+            await gate;
+          }
+        },
+      });
+    const requestA = headAdvanced({
+      expectedPosition: nextPosition,
+      ...nextMeta('race-advance-a'),
+      successionId: 'succ-race-plan',
+      fromSessionId: 's1',
+      toSessionId: 's2',
+      planDigest: successionPlanDigest(plan),
+    });
+    const requestB = headAdvanced({
+      expectedPosition: nextPosition,
+      ...nextMeta('race-advance-b'),
+      successionId: 'succ-race-plan',
+      fromSessionId: 's1',
+      toSessionId: 's2',
+      planDigest: successionPlanDigest(plan),
+    });
+    const first = racingStore(firstGate).commit(requestA);
+    const second = racingStore(secondGate).commit(requestB);
+    await both;
+    releaseFirst();
+    releaseSecond();
+    const [resultA, resultB] = await Promise.all([first, second]);
+    const committed = [resultA, resultB].filter((result) => result.status === 'committed');
+    const rejected = [resultA, resultB].filter((result) => result.status === 'rejected');
+    expect(committed).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect(rejected[0]).toMatchObject({ status: 'rejected', reason: 'out_of_order' });
+
+    const ledger = await assertStoreAgreement(store, THREAD_A, 'race-plan');
+    expect(ledger.filter((fact) => fact.kind === 'thread.head.advanced')).toHaveLength(1);
+    expect(
+      ledger.filter(
+        (fact) => fact.kind === 'block.committed' && (fact.payload as { blockId: string }).blockId === 'D',
+      ),
+    ).toHaveLength(0);
+    expect(projectContextBlocks(ledger).blocks.map((block) => block.blockId)).toEqual([
+      'A',
+      'B',
+      'D',
+    ]);
+    expect((await store.readProjection(THREAD_A)).headSessionId).toBe('s2');
+    expect(projectSessionSurface(ledger).orderedBlockIds).toEqual(['A', 'B', 'D']);
+    // 竞争败者或胜者请求重放均幂等，不重建块。
+    const winnerRequest = resultA.status === 'committed' ? requestA : requestB;
+    const replay = await store.commit(winnerRequest);
+    expect(replay.status).toBe('duplicate');
+    expect((await store.readContextBlocks(THREAD_A)).blocks.map((block) => block.blockId)).toEqual([
+      'A',
+      'B',
+      'D',
+    ]);
+  });
+
+  it('keeps event bytes and logical reads unchanged when provider compilation fails', async () => {
+    const { root, store } = await freshStore();
     await commitOk(
       store,
-      blockRetired({
-        threadId: THREAD_A,
-        expectedPosition: 6,
-        ...nextMeta('retire-b1'),
-        blockId: 'b1',
-        status: 'folded',
+      threadCreated({
+        expectedPosition: 1,
+        ...nextMeta('create'),
+        initialSessionId: 's1',
+        generation: 1,
       }),
     );
-    await commitOk(
-      store,
-      blockCommitted({
-        threadId: THREAD_A,
-        expectedPosition: 7,
-        ...nextMeta('b3'),
-        blockId: 'b3',
-        sourceSessionId: 's1',
-        producer: 'summarizer',
-        kind: 'summary',
-        derivedFrom: ['b1', 'b2'],
-      }),
-    );
+    await appendBlock(store, { blockId: 'A', sessionId: 's1', content: 'A' });
+    await appendBlock(store, { blockId: 'B', sessionId: 's1', content: 'B' });
+    await ensureCompositionAndFeature(store, THREAD_A, 's1', 1, null);
+    const cut = (await store.readCommittedPrefix(THREAD_A)).length;
     await commitOk(
       store,
       decisionRecorded({
-        threadId: THREAD_A,
-        expectedPosition: 8,
+        expectedPosition: cut + 1,
         expectedGeneration: 1,
         ...nextMeta('decision'),
-        decisionId: 'd-1',
+        decisionId: 'd-compile',
         sessionId: 's1',
         generation: 1,
         compositionRevision: 1,
         featureStateRefs: [{ featureId: 'feature-a', scope: 'thread-scope', version: 1 }],
-        contextPrefix: 7,
+        contextPrefix: cut,
       }),
     );
 
-    const eventBytes = async (): Promise<readonly { readonly name: string; readonly hex: string }[]> => {
-      const raw = await createFileStoreTestSupport(root).readEventFilesRaw(THREAD_A);
-      return Object.entries(raw)
-        .sort(([left], [right]) => Number.parseInt(left, 10) - Number.parseInt(right, 10))
-        .map(([name, base64]) => ({
-          name,
-          hex: Buffer.from(base64, 'base64').toString('hex'),
-        }));
-    };
-
-    const bytesBefore = await eventBytes();
-    const prefixBefore = await store.readCommittedPrefix(THREAD_A);
+    const readRawBytes = async (): Promise<Record<string, string>> =>
+      createFileStoreTestSupport(root).readEventFilesRaw(THREAD_A);
+    const bytesBefore = await readRawBytes();
+    const ledgerBefore = await assertStoreAgreement(store, THREAD_A, 'before-compile');
+    const decisionsBefore = await store.readDecisions(THREAD_A);
     const blocksBefore = await store.readContextBlocks(THREAD_A);
     const surfaceBefore = await store.readSessionSurface(THREAD_A);
-    const decisionsBefore = await store.readDecisions(THREAD_A);
 
-    // 假供应商编译层：只消费逻辑 surface/role 投影，遇到目标 block 抛错。
-    const compileForProvider = (
-      surface: SessionContextSurface,
-    ): readonly { readonly role: string; readonly blockId: string }[] =>
+    const compile = (surface: SessionContextSurface) =>
       surface.entries.map((entry) => {
-        if (entry.blockId === 'b2') {
-          throw new Error(`provider compile failed on block ${entry.blockId}`);
-        }
-        return { role: entry.role, blockId: entry.blockId };
+        if (entry.blockId === 'B') throw new Error('provider compile failed on B');
+        return { role: entry.role, content: entry.message.content };
       });
+    expect(() => compile(rebuildSessionSurface(ledgerBefore, ledgerBefore.length))).toThrow(
+      /provider compile failed on B/,
+    );
 
-    const attempt = () => compileForProvider(rebuildSessionSurface(prefixBefore, prefixBefore.length));
-    expect(attempt).toThrow(/provider compile failed on block b2/);
-    expect(attempt).toThrow(/provider compile failed on block b2/);
-
-    const bytesAfter = await eventBytes();
-    expect(bytesAfter).toEqual(bytesBefore);
-    expect(await store.readCommittedPrefix(THREAD_A)).toEqual(prefixBefore);
+    expect(await readRawBytes()).toEqual(bytesBefore);
+    expect(await assertStoreAgreement(store, THREAD_A, 'after-compile')).toEqual(ledgerBefore);
+    expect(await store.readDecisions(THREAD_A)).toEqual(decisionsBefore);
     expect(await store.readContextBlocks(THREAD_A)).toEqual(blocksBefore);
     expect(await store.readSessionSurface(THREAD_A)).toEqual(surfaceBefore);
-    expect(await store.readDecisions(THREAD_A)).toEqual(decisionsBefore);
-    expect(blocksBefore.surface.map((block) => block.blockId)).toEqual(['b2', 'b3']);
-    expect(blocksBefore.blocks.map((block) => [block.blockId, block.status])).toEqual([
-      ['b1', 'folded'],
-      ['b2', 'retained'],
-      ['b3', 'retained'],
-    ]);
 
-    assertStableIdentity(prefixBefore);
-    assertOriginAcyclic(prefixBefore);
-    assertDecisionReconstructible(prefixBefore, rebuildSurface);
+    const reopened = openFileThreadStore({ rootDir: root });
+    await assertStoreAgreement(reopened, THREAD_A, 'compile-reopen');
   });
 });

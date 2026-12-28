@@ -1,19 +1,30 @@
 /**
- * Thread-Owned Persistence 0.3.0 消息块逻辑契约与 Session surface（WO-10）。
+ * Thread-Owned Persistence 0.3.0 不可变消息块与 Session 编排读取面（WO-14）。
  *
- * 账本是唯一持久状态：`block.committed` 固定 block 身份与 derivedFrom，
- * `block.retired` 只派生状态；Session surface 由重建器从前缀事实导出，
- * 不是独立存储。重建器只读取给定前缀，不读取任何前缀之外的事实。
+ * 账本是唯一持久状态：
+ * - `block.committed` 固定块身份、来源、正文，并追加到当前 Session 的有序引用尾部；
+ * - 接续在 `session.successor.ready` 确认方案，在 `thread.head.advanced` 原子发布
+ *   新块、整份初始有序引用与新 head；
+ * - 同一 Session 内只追加，旧代永不变化；接续可自由选择、重排、省略旧块。
+ * 不存在全局退役编辑语义，也不独立持久化 surface。
  */
 
-import { ThreadOwnedValidationError, scanCommittedPrefix } from './contract.js';
+import {
+  ThreadOwnedValidationError,
+  cloneJsonValue,
+  resolveSessionArrangementBlockIds,
+  scanCommittedPrefix,
+} from './contract.js';
+import type { ThreadEventFoldState } from './contract.js';
 import type {
+  BlockMessage,
   ContextBlock,
   ContextBlockProjection,
   ContextBlockRole,
   EventEnvelope,
   SessionContextSurface,
   SessionContextSurfaceEntry,
+  SessionId,
   ThreadId,
 } from './types.js';
 
@@ -33,28 +44,65 @@ function assertPrefixBound(ledger: readonly EventEnvelope[], prefix: number): vo
   }
 }
 
+function deepFreeze<T>(value: T): T {
+  if (Array.isArray(value)) {
+    for (const item of value) deepFreeze(item);
+    return Object.freeze(value);
+  }
+  if (typeof value === 'object' && value !== null) {
+    for (const key of Object.keys(value as Record<string, unknown>)) {
+      deepFreeze((value as Record<string, unknown>)[key]);
+    }
+    return Object.freeze(value);
+  }
+  return value;
+}
+
+/** 读取面克隆块正文：调用方修改读回对象不能改变账本事实。 */
+function cloneBlockMessage(message: BlockMessage): BlockMessage {
+  const cloned = cloneJsonValue(message);
+  if (!cloned.ok) {
+    throw new ThreadOwnedValidationError(
+      'invalid_event',
+      `stored block message is not valid JSON: ${cloned.message}`,
+    );
+  }
+  return deepFreeze(cloned.value) as BlockMessage;
+}
+
 function freezeDerivedFrom(derivedFrom: readonly string[]): readonly string[] {
   return Object.freeze([...derivedFrom]);
 }
 
-function freezeBlock(block: ContextBlock): ContextBlock {
+function cloneBlock(
+  state: ThreadEventFoldState,
+  threadId: ThreadId,
+  blockId: string,
+): ContextBlock {
+  const block = state.contextBlocksById.get(blockId);
+  if (!block) {
+    throw new ThreadOwnedValidationError(
+      'block_not_found',
+      `session arrangement references missing block "${blockId}"`,
+    );
+  }
   return Object.freeze({
     blockId: block.blockId,
-    threadId: block.threadId,
+    threadId,
     sourceSessionId: block.sourceSessionId,
     producer: block.producer,
     kind: block.kind,
     derivedFrom: freezeDerivedFrom(block.derivedFrom),
-    status: block.status,
+    message: cloneBlockMessage(block.message),
   });
 }
 
-/** 逻辑 role 投影：供应商编译层只消费该投影，不反向泄漏供应商 block 结构。 */
+/** 逻辑 role 映射（仅兼容旧调用方；surface 条目角色以消息正文 role 为准）。 */
 export function projectContextBlockRole(kind: string): ContextBlockRole {
   if (kind === 'system' || kind === 'summary' || kind === 'replacement') {
     return 'system';
   }
-  if (kind === 'tool' || kind === 'folded') {
+  if (kind === 'tool') {
     return 'tool';
   }
   if (kind === 'assistant' || kind === 'model-output') {
@@ -63,86 +111,38 @@ export function projectContextBlockRole(kind: string): ContextBlockRole {
   return 'user';
 }
 
-/**
- * 消息块重建器（TLA `Rebuild(xs, n)` 对应）：
- * 返回前缀内已提交且在该前缀内未退役的 block，按提交顺序。
- * 只读取 `ledger[0..prefix)`，不读取任何前缀之外的事实。
- */
-export function rebuildSurface(
-  ledger: readonly EventEnvelope[],
+function blocksForSession(
+  state: ThreadEventFoldState,
+  threadId: ThreadId,
+  sessionId: SessionId,
   prefix: number,
 ): readonly ContextBlock[] {
-  assertPrefixBound(ledger, prefix);
-  const committed: ContextBlock[] = [];
-  const retired = new Set<string>();
-  for (let index = 0; index < prefix; index++) {
-    const fact = ledger[index];
-    if (!fact) continue;
-    if (fact.kind === 'block.committed') {
-      const payload = fact.payload;
-      committed.push({
-        blockId: payload.blockId,
-        threadId: fact.threadId,
-        sourceSessionId: payload.sourceSessionId,
-        producer: payload.producer,
-        kind: payload.kind,
-        derivedFrom: payload.derivedFrom,
-        status: 'retained',
-      });
-    } else if (fact.kind === 'block.retired') {
-      retired.add(fact.payload.blockId);
-    }
+  const ids = resolveSessionArrangementBlockIds(state, sessionId, prefix);
+  if (ids === null) {
+    throw new ThreadOwnedValidationError(
+      'invalid_event',
+      `session "${sessionId}" has no arrangement at prefix ${prefix}`,
+    );
   }
-  return Object.freeze(
-    committed
-      .filter((block) => !retired.has(block.blockId))
-      .map((block) => freezeBlock(block)),
-  );
-}
-
-/** 全部已提交块（含派生状态）与当前 surface 的读取面；从已提交前缀重建。 */
-export function projectContextBlocks(
-  prefix: readonly EventEnvelope[],
-): ContextBlockProjection {
-  const scan = scanCommittedPrefix(prefix);
-  if (!scan.ok) {
-    throw new ThreadOwnedValidationError(scan.reason, scan.message);
-  }
-  const blocks = scan.state.contextBlocks.map((block) =>
-    freezeBlock({
-      blockId: block.blockId,
-      threadId: scan.threadId,
-      sourceSessionId: block.sourceSessionId,
-      producer: block.producer,
-      kind: block.kind,
-      derivedFrom: block.derivedFrom,
-      status: block.status,
-    }),
-  );
-  return Object.freeze({
-    threadId: scan.threadId,
-    through: prefix.length,
-    blocks: Object.freeze(blocks),
-    surface: rebuildSurface(prefix, prefix.length),
-  });
+  return Object.freeze(ids.map((blockId) => cloneBlock(state, threadId, blockId)));
 }
 
 function buildSessionSurface(
+  state: ThreadEventFoldState,
   threadId: ThreadId,
-  sessionId: string,
-  ledger: readonly EventEnvelope[],
+  sessionId: SessionId,
   prefix: number,
 ): SessionContextSurface {
-  const blocks = rebuildSurface(ledger, prefix);
+  const blocks = blocksForSession(state, threadId, sessionId, prefix);
   const entries: SessionContextSurfaceEntry[] = blocks.map((block) =>
     Object.freeze({
       blockId: block.blockId,
-      role: projectContextBlockRole(block.kind),
+      role: block.message.role,
       kind: block.kind,
       sourceSessionId: block.sourceSessionId,
       producer: block.producer,
       derivedFrom: freezeDerivedFrom(block.derivedFrom),
-      status: block.status,
+      message: block.message,
     }),
   );
   return Object.freeze({
@@ -151,6 +151,48 @@ function buildSessionSurface(
     prefix,
     orderedBlockIds: Object.freeze(blocks.map((block) => block.blockId)),
     entries: Object.freeze(entries),
+  });
+}
+
+/**
+ * 从任意前缀重建该前缀 head Session 的有序正文序列。
+ * 只校验并读取 `ledger[0..prefix)`；前缀之外的事实不参与结果。
+ */
+export function rebuildSurface(
+  ledger: readonly EventEnvelope[],
+  prefix: number,
+): readonly ContextBlock[] {
+  if (prefix === 0) return Object.freeze([]);
+  assertPrefixBound(ledger, prefix);
+  const slice = ledger.slice(0, prefix);
+  const scan = scanCommittedPrefix(slice);
+  if (!scan.ok) {
+    throw new ThreadOwnedValidationError(scan.reason, scan.message);
+  }
+  return blocksForSession(scan.state, scan.threadId, scan.state.headSessionId, prefix);
+}
+
+/** 全部已提交块（含不可变正文与来源）与当前 head surface 的读取面。 */
+export function projectContextBlocks(
+  prefix: readonly EventEnvelope[],
+): ContextBlockProjection {
+  const scan = scanCommittedPrefix(prefix);
+  if (!scan.ok) {
+    throw new ThreadOwnedValidationError(scan.reason, scan.message);
+  }
+  const blocks = Object.freeze(
+    scan.state.contextBlocks.map((block) => cloneBlock(scan.state, scan.threadId, block.blockId)),
+  );
+  return Object.freeze({
+    threadId: scan.threadId,
+    through: prefix.length,
+    blocks,
+    surface: blocksForSession(
+      scan.state,
+      scan.threadId,
+      scan.state.headSessionId,
+      prefix.length,
+    ),
   });
 }
 
@@ -168,16 +210,35 @@ export function rebuildSessionSurface(
   if (!scan.ok) {
     throw new ThreadOwnedValidationError(scan.reason, scan.message);
   }
-  return buildSessionSurface(scan.threadId, scan.state.headSessionId, ledger, prefix);
+  return buildSessionSurface(scan.state, scan.threadId, scan.state.headSessionId, prefix);
 }
 
-/** 已提交前缀的当前 Session surface。 */
+/**
+ * 按指定 Session 在某个前缀处重建有序正文序列（可读取已离开的旧代历史）。
+ */
+export function rebuildSessionSurfaceFor(
+  ledger: readonly EventEnvelope[],
+  sessionId: SessionId,
+  prefix: number,
+): SessionContextSurface {
+  assertPrefixBound(ledger, prefix);
+  const slice = ledger.slice(0, prefix);
+  const scan = scanCommittedPrefix(slice);
+  if (!scan.ok) {
+    throw new ThreadOwnedValidationError(scan.reason, scan.message);
+  }
+  return buildSessionSurface(scan.state, scan.threadId, sessionId, prefix);
+}
+
+/** 已提交前缀的当前 head 或指定 Session surface。 */
 export function projectSessionSurface(
   prefix: readonly EventEnvelope[],
+  options: { readonly sessionId?: SessionId } = {},
 ): SessionContextSurface {
   const scan = scanCommittedPrefix(prefix);
   if (!scan.ok) {
     throw new ThreadOwnedValidationError(scan.reason, scan.message);
   }
-  return buildSessionSurface(scan.threadId, scan.state.headSessionId, prefix, prefix.length);
+  const sessionId = options.sessionId ?? scan.state.headSessionId;
+  return buildSessionSurface(scan.state, scan.threadId, sessionId, prefix.length);
 }

@@ -1,37 +1,46 @@
 /**
- * WO-10 三条固定回归：对应 TLA MessageBlocks 模型的故障对照
- * ff111d7f077d（重建器忽略 retire）、1be2b073056a（允许重复提交）、
- * 21f566855c55（派生来源未提交）。
+ * WO-14 固定回归：对应 V8 编排模型故障对照与既有风险覆盖。
  *
- * 每条回归用故意写错的副本制造反例，证明判据能够抓住该缺陷；生产实现
- * 同时由 message-blocks-contract / properties 测试验证拒绝。
+ * 生产实现由契约/性质测试验证拒绝；这里为每条风险保留一个“故意写错的副本”，
+ * 证明独立判据确实能抓住忽略编排、用最终日志回放旧决策、重复块、非法来源、
+ * 旧写者与非法工具结构等缺陷。
  */
 
 import { describe, expect, it } from 'vitest';
 
 import {
   commitThreadEvent,
+  compositionRevisionDigest,
   rebuildSurface,
+  successionPlanDigest,
 } from '../../src/core/thread-owned/index.js';
 import type {
+  BlockMessage,
   CompositionRevisionSpec,
   EventEnvelope,
+  SuccessionArrangementPlan,
   ThreadEventCommitRequest,
 } from '../../src/core/thread-owned/index.js';
 import {
   blockCommitted,
-  blockRetired,
+  blockMessage,
   compositionRevisionCommitted,
   decisionRecorded,
   featureStateCaptured,
+  headAdvanced,
+  successorReady,
+  successionRequested,
   threadCreated,
 } from './helpers.js';
 import {
+  assertAppendOnlySessions,
   assertDecisionReconstructible,
   assertOriginAcyclic,
   assertStableIdentity,
   faultyAppendRawFact,
-  faultyRebuildSurfaceIgnoresRetire,
+  faultyRebuildSurfaceIgnoresArrangement,
+  faultyRebuildSurfaceUsesLatestLedger,
+  independentToolStructureError,
 } from './message-blocks-oracle.js';
 
 const BASE_SPEC: CompositionRevisionSpec = {
@@ -40,6 +49,16 @@ const BASE_SPEC: CompositionRevisionSpec = {
   behaviorIdentity: 'behavior-1',
   axSurface: [],
 };
+
+let counter = 0;
+function meta(tag: string) {
+  counter += 1;
+  return {
+    idempotencyKey: `${tag}-k-${counter}`,
+    eventId: `${tag}-e-${counter}`,
+    cause: tag,
+  };
+}
 
 function commitOk(prefix: readonly EventEnvelope[], request: ThreadEventCommitRequest) {
   const result = commitThreadEvent(prefix, request);
@@ -50,247 +69,416 @@ function commitOk(prefix: readonly EventEnvelope[], request: ThreadEventCommitRe
   return result.fact;
 }
 
-function createPrefix(): EventEnvelope[] {
+function createPrefix(sessionId = 's1'): EventEnvelope[] {
   return [
     commitOk(
       [],
       threadCreated({
         expectedPosition: 1,
-        idempotencyKey: 'k-create',
-        eventId: 'e-create',
-        cause: 'create',
-        initialSessionId: 's1',
+        ...meta('create'),
+        initialSessionId: sessionId,
         generation: 1,
       }),
     ),
   ];
 }
 
-describe('message block fixed regressions (WO-10)', () => {
-  it('ff111d7f077d: catches a rebuilder that ignores retire facts', () => {
-    let prefix: EventEnvelope[] = createPrefix();
-    prefix = [
-      ...prefix,
-      commitOk(
-        prefix,
-        blockCommitted({
-          expectedPosition: prefix.length + 1,
-          idempotencyKey: 'k-b1',
-          eventId: 'e-b1',
-          cause: 'commit-block',
-          blockId: 'b1',
-          sourceSessionId: 's1',
-        }),
-      ),
-    ];
-    prefix = [
-      ...prefix,
-      commitOk(
-        prefix,
-        blockCommitted({
-          expectedPosition: prefix.length + 1,
-          idempotencyKey: 'k-b2',
-          eventId: 'e-b2',
-          cause: 'commit-block',
-          blockId: 'b2',
-          sourceSessionId: 's1',
-        }),
-      ),
-    ];
-    prefix = [
-      ...prefix,
-      commitOk(
-        prefix,
-        compositionRevisionCommitted({
-          expectedPosition: prefix.length + 1,
-          idempotencyKey: 'k-comp',
-          eventId: 'e-comp',
-          cause: 'composition',
-          revision: 1,
-          spec: BASE_SPEC,
-          sessionId: 's1',
-          generation: 1,
-        }),
-      ),
-    ];
-    prefix = [
-      ...prefix,
-      commitOk(
-        prefix,
-        featureStateCaptured({
-          expectedPosition: prefix.length + 1,
-          idempotencyKey: 'k-state',
-          eventId: 'e-state',
-          cause: 'capture',
-          featureId: 'feature-a',
-          scope: 'thread-scope',
-          version: 1,
-          parentVersion: null,
-          source: { sessionId: 's1', generation: 1 },
-          snapshot: { value: 1 },
-        }),
-      ),
-    ];
-    prefix = [
-      ...prefix,
-      commitOk(
-        prefix,
-        blockRetired({
-          expectedPosition: prefix.length + 1,
-          idempotencyKey: 'k-retire-b1',
-          eventId: 'e-retire-b1',
-          cause: 'retire',
-          blockId: 'b1',
-          status: 'hidden',
-        }),
-      ),
-    ];
-    const contextPrefix = prefix.length;
-    prefix = [
-      ...prefix,
-      commitOk(
-        prefix,
-        decisionRecorded({
-          expectedPosition: prefix.length + 1,
-          expectedGeneration: 1,
-          idempotencyKey: 'k-dec',
-          eventId: 'e-dec',
-          cause: 'decision',
-          decisionId: 'd-1',
-          sessionId: 's1',
-          generation: 1,
-          compositionRevision: 1,
-          featureStateRefs: [{ featureId: 'feature-a', scope: 'thread-scope', version: 1 }],
-          contextPrefix,
-        }),
-      ),
-    ];
-
-    expect(rebuildSurface(prefix, contextPrefix).map((block) => block.blockId)).toEqual(['b2']);
-    expect(() => assertDecisionReconstructible(prefix, rebuildSurface)).not.toThrow();
-    expect(() => assertDecisionReconstructible(prefix, faultyRebuildSurfaceIgnoresRetire)).toThrow(
-      /DecisionReconstructible/,
-    );
-
-    // 与 TLA 对照一致的轨迹：提交 b1 → 退役 b1 → 决策；正确期望集合为空，
-    // 忽略 retire 的重建器会错误地返回 b1，同样被同一判据抓住。
-    const retiredOnly = createPrefix();
-    const b1 = commitOk(
-      retiredOnly,
+function append(
+  prefix: EventEnvelope[],
+  blockId: string,
+  sessionId: string,
+  options: {
+    readonly kind?: string;
+    readonly derivedFrom?: readonly string[];
+    readonly role?: BlockMessage['role'];
+    readonly content?: unknown;
+    readonly message?: BlockMessage;
+  } = {},
+): EventEnvelope[] {
+  return [
+    ...prefix,
+    commitOk(
+      prefix,
       blockCommitted({
-        expectedPosition: 2,
-        idempotencyKey: 'k-b1-only',
-        eventId: 'e-b1-only',
-        cause: 'commit-block',
-        blockId: 'b1',
-        sourceSessionId: 's1',
+        expectedPosition: prefix.length + 1,
+        ...meta(blockId),
+        blockId,
+        sourceSessionId: sessionId,
+        kind: options.kind,
+        derivedFrom: options.derivedFrom,
+        role: options.role,
+        content: options.content,
+        message: options.message,
       }),
-    );
-    const withRetire = [
-      ...retiredOnly,
-      b1,
-      commitOk(
-        [...retiredOnly, b1],
-        blockRetired({
-          expectedPosition: 3,
-          idempotencyKey: 'k-retire-only',
-          eventId: 'e-retire-only',
-          cause: 'retire',
-          blockId: 'b1',
-          status: 'hidden',
-        }),
-      ),
-    ];
-    const rawDecisionLedger = [
-      ...withRetire,
+    ),
+  ];
+}
+
+function buildFixedArrangementLedger(): EventEnvelope[] {
+  let prefix = createPrefix('s1');
+  prefix = append(prefix, 'A', 's1', { content: 'A' });
+  prefix = append(prefix, 'B', 's1', { content: 'B' });
+  prefix = append(prefix, 'C', 's1', { content: 'C' });
+  prefix = [
+    ...prefix,
+    commitOk(
+      prefix,
+      compositionRevisionCommitted({
+        expectedPosition: prefix.length + 1,
+        ...meta('comp'),
+        revision: 1,
+        spec: BASE_SPEC,
+        sessionId: 's1',
+        generation: 1,
+      }),
+    ),
+  ];
+  const plan: SuccessionArrangementPlan = {
+    orderedBlockIds: ['A', 'D', 'C'],
+    newBlocks: [
       {
-        ...withRetire[0]!,
-        position: 4,
-        eventId: 'faulty-decision',
-        idempotencyKey: 'faulty-decision-key',
-        cause: 'faulty-copy',
-        kind: 'decision.recorded',
-        payload: { decisionId: 'd-empty', contextPrefix: 3 },
+        blockId: 'D',
+        producer: 'summarizer',
+        kind: 'folded',
+        derivedFrom: ['B'],
+        message: blockMessage({ role: 'user', content: 'D', kind: 'folded' }),
       },
-    ] as unknown as EventEnvelope[];
-    expect(() => assertDecisionReconstructible(rawDecisionLedger, rebuildSurface)).toThrow(
-      /DecisionReconstructible/,
-    );
+    ],
+  };
+  prefix = [
+    ...prefix,
+    commitOk(
+      prefix,
+      featureStateCaptured({
+        expectedPosition: prefix.length + 1,
+        ...meta('state-s1'),
+        featureId: 'feature-a',
+        scope: 'thread-scope',
+        version: 1,
+        parentVersion: null,
+        source: { sessionId: 's1', generation: 1 },
+        snapshot: { value: 1 },
+      }),
+    ),
+  ];
+  prefix = [
+    ...prefix,
+    commitOk(
+      prefix,
+      successionRequested({
+        expectedPosition: prefix.length + 1,
+        ...meta('req'),
+        successionId: 'succ-2',
+        candidateSessionId: 's2',
+      }),
+    ),
+  ];
+  prefix = [
+    ...prefix,
+    commitOk(
+      prefix,
+      successorReady({
+        expectedPosition: prefix.length + 1,
+        ...meta('ready'),
+        successionId: 'succ-2',
+        candidateSessionId: 's2',
+        plan,
+      }),
+    ),
+  ];
+  prefix = [
+    ...prefix,
+    commitOk(
+      prefix,
+      headAdvanced({
+        expectedPosition: prefix.length + 1,
+        ...meta('advance'),
+        successionId: 'succ-2',
+        fromSessionId: 's1',
+        toSessionId: 's2',
+        planDigest: successionPlanDigest(plan),
+      }),
+    ),
+  ];
+  prefix = [
+    ...prefix,
+    commitOk(
+      prefix,
+      featureStateCaptured({
+        expectedPosition: prefix.length + 1,
+        ...meta('state-s2'),
+        featureId: 'feature-a',
+        scope: 'thread-scope',
+        version: 2,
+        parentVersion: 1,
+        source: { sessionId: 's2', generation: 1 },
+        snapshot: { value: 2 },
+      }),
+    ),
+  ];
+  const cut = prefix.length;
+  prefix = [
+    ...prefix,
+    commitOk(
+      prefix,
+      decisionRecorded({
+        expectedPosition: prefix.length + 1,
+        expectedGeneration: 1,
+        ...meta('decision-s2'),
+        decisionId: 'd-s2',
+        sessionId: 's2',
+        generation: 1,
+        compositionRevision: 1,
+        featureStateRefs: [{ featureId: 'feature-a', scope: 'thread-scope', version: 2 }],
+        contextPrefix: cut,
+      }),
+    ),
+  ];
+  // 决策后继续追加：最终日志的 head surface 已不同，旧决策仍须回放 [A,D,C]。
+  prefix = append(prefix, 'E', 's2', { content: 'E' });
+  return prefix;
+}
+
+describe('message block fixed regressions (WO-14)', () => {
+  it('catches a rebuilder that ignores session arrangement and a replayer that uses the latest ledger for old decisions', () => {
+    const prefix = buildFixedArrangementLedger();
+    const decision = prefix.find((fact) => fact.kind === 'decision.recorded')!;
+    const cut = (decision.payload as { contextPrefix: number }).contextPrefix;
+
+    expect(rebuildSurface(prefix, cut).map((block) => block.blockId)).toEqual(['A', 'D', 'C']);
+    expect(() => assertDecisionReconstructible(prefix, rebuildSurface)).not.toThrow();
     expect(() =>
-      assertDecisionReconstructible(rawDecisionLedger, faultyRebuildSurfaceIgnoresRetire),
+      assertDecisionReconstructible(prefix, faultyRebuildSurfaceIgnoresArrangement),
+    ).toThrow(/DecisionReconstructible/);
+    expect(() =>
+      assertDecisionReconstructible(prefix, faultyRebuildSurfaceUsesLatestLedger),
     ).toThrow(/DecisionReconstructible/);
   });
 
-  it('1be2b073056a: catches a faulty duplicate-commit copy via StableIdentity', () => {
-    const base = createPrefix();
-    const b1 = commitOk(
-      base,
-      blockCommitted({
-        expectedPosition: 2,
-        idempotencyKey: 'k-b1',
-        eventId: 'e-b1',
-        cause: 'commit-block',
-        blockId: 'b1',
-        sourceSessionId: 's1',
-      }),
-    );
-    const prefix = [...base, b1];
-    // 生产契约拒绝同一 blockId 的再次提交。
+  it('catches a faulty duplicate-commit copy via StableIdentity while production rejects blockId reuse', () => {
+    const prefix = append(createPrefix(), 'A', 's1');
     expect(
       commitThreadEvent(
         prefix,
         blockCommitted({
-          expectedPosition: 3,
-          idempotencyKey: 'k-b1-again',
-          eventId: 'e-b1-again',
-          cause: 'commit-block-again',
-          blockId: 'b1',
+          expectedPosition: prefix.length + 1,
+          ...meta('dup'),
+          blockId: 'A',
           sourceSessionId: 's1',
         }),
       ),
     ).toMatchObject({ status: 'rejected', reason: 'block_conflict' });
-    // 故意写错副本跳过重复检查，判据必须检出。
     const faultyLedger = [
       ...prefix,
       faultyAppendRawFact(prefix, 'block.committed', {
-        blockId: 'b1',
+        blockId: 'A',
         sourceSessionId: 's1',
         producer: 'producer-a',
         kind: 'original',
         derivedFrom: [],
+        message: { role: 'user', content: 'duplicate' },
       }),
     ];
     expect(() => assertStableIdentity(faultyLedger)).toThrow(/StableIdentity/);
   });
 
-  it('21f566855c55: catches a faulty dangling-source commit copy via OriginAcyclic', () => {
+  it('catches a faulty dangling-source commit copy via OriginAcyclic while production rejects uncommitted sources', () => {
     const prefix = createPrefix();
-    // 生产契约拒绝尚未提交的来源。
     expect(
       commitThreadEvent(
         prefix,
         blockCommitted({
           expectedPosition: 2,
-          idempotencyKey: 'k-b3',
-          eventId: 'e-b3',
-          cause: 'derive-block',
-          blockId: 'b3',
+          ...meta('dangling'),
+          blockId: 'B',
           sourceSessionId: 's1',
-          derivedFrom: ['b1'],
+          derivedFrom: ['A'],
         }),
       ),
     ).toMatchObject({ status: 'rejected', reason: 'block_source_missing' });
-    // 故意写错副本跳过来源检查，判据必须检出。
     const faultyLedger = [
       ...prefix,
       faultyAppendRawFact(prefix, 'block.committed', {
-        blockId: 'b3',
+        blockId: 'B',
         sourceSessionId: 's1',
         producer: 'summarizer',
         kind: 'summary',
-        derivedFrom: ['b1'],
+        derivedFrom: ['A'],
+        message: { role: 'system', content: 'summary' },
       }),
     ];
     expect(() => assertOriginAcyclic(faultyLedger)).toThrow(/OriginAcyclic/);
+  });
+
+  it('catches an old-generation writer copy via append-only session source checks', () => {
+    let prefix = createPrefix('s1');
+    prefix = append(prefix, 'A', 's1');
+    prefix = [
+      ...prefix,
+      commitOk(
+        prefix,
+        successionRequested({
+          expectedPosition: prefix.length + 1,
+          ...meta('req-old'),
+          successionId: 'succ-old',
+          candidateSessionId: 's2',
+        }),
+      ),
+    ];
+    prefix = [
+      ...prefix,
+      commitOk(
+        prefix,
+        successorReady({
+          expectedPosition: prefix.length + 1,
+          ...meta('ready-old'),
+          successionId: 'succ-old',
+          candidateSessionId: 's2',
+        }),
+      ),
+    ];
+    prefix = [
+      ...prefix,
+      commitOk(
+        prefix,
+        headAdvanced({
+          expectedPosition: prefix.length + 1,
+          ...meta('advance-old'),
+          successionId: 'succ-old',
+          fromSessionId: 's1',
+          toSessionId: 's2',
+        }),
+      ),
+    ];
+    expect(
+      commitThreadEvent(
+        prefix,
+        blockCommitted({
+          expectedPosition: prefix.length + 1,
+          ...meta('old-write'),
+          blockId: 'old-write',
+          sourceSessionId: 's1',
+        }),
+      ),
+    ).toMatchObject({ status: 'rejected', reason: 'session_not_authority' });
+
+    const faultyLedger = [
+      ...prefix,
+      faultyAppendRawFact(prefix, 'block.committed', {
+        blockId: 'old-write',
+        sourceSessionId: 's1',
+        producer: 'producer-a',
+        kind: 'original',
+        derivedFrom: [],
+        message: { role: 'user', content: 'stale' },
+      }),
+    ];
+    expect(() => assertAppendOnlySessions(faultyLedger)).toThrow(/AppendOnly/);
+  });
+
+  it('catches invalid tool structure independently while production rejects orphan results', () => {
+    const prefix = append(createPrefix(), 'call', 's1', {
+      message: {
+        role: 'assistant',
+        content: '',
+        toolCalls: [{ id: 'call-1', name: 'read', arguments: { path: '/a' } }],
+      },
+    });
+    const orphanRequest = blockCommitted({
+      expectedPosition: prefix.length + 1,
+      ...meta('orphan'),
+      blockId: 'orphan',
+      sourceSessionId: 's1',
+      message: { role: 'tool', content: 'bad', toolCallId: 'call-unknown' },
+    });
+    expect(commitThreadEvent(prefix, orphanRequest)).toMatchObject({
+      status: 'rejected',
+      reason: 'block_tool_structure_invalid',
+    });
+
+    const faultyMessages: BlockMessage[] = [
+      {
+        role: 'assistant',
+        content: '',
+        toolCalls: [{ id: 'call-1', name: 'read', arguments: {} }],
+      },
+      { role: 'tool', content: 'bad', toolCallId: 'call-unknown' },
+    ];
+    expect(independentToolStructureError(faultyMessages, true)).toMatch(/orphan/);
+    expect(
+      independentToolStructureError(faultyMessages.slice(0, 1), false),
+    ).toMatch(/unclosed/);
+    expect(independentToolStructureError(faultyMessages.slice(0, 1), true)).toBeNull();
+  });
+
+  it('catches a faulty ready-plan confirmation copy and preserves the old arrangement on rejection', () => {
+    let prefix = createPrefix('s1');
+    prefix = append(prefix, 'A', 's1');
+    const plan: SuccessionArrangementPlan = {
+      orderedBlockIds: ['A', 'D'],
+      newBlocks: [
+        {
+          blockId: 'D',
+          producer: 'summarizer',
+          kind: 'summary',
+          derivedFrom: ['A'],
+          message: blockMessage({ role: 'system', content: 'summary' }),
+        },
+      ],
+    };
+    prefix = [
+      ...prefix,
+      commitOk(
+        prefix,
+        successionRequested({
+          expectedPosition: prefix.length + 1,
+          ...meta('req-plan'),
+          successionId: 'succ-plan',
+          candidateSessionId: 's2',
+        }),
+      ),
+    ];
+    prefix = [
+      ...prefix,
+      commitOk(
+        prefix,
+        successorReady({
+          expectedPosition: prefix.length + 1,
+          ...meta('ready-plan'),
+          successionId: 'succ-plan',
+          candidateSessionId: 's2',
+          plan,
+        }),
+      ),
+    ];
+    const wrongAdvance = headAdvanced({
+      expectedPosition: prefix.length + 1,
+      ...meta('advance-wrong'),
+      successionId: 'succ-plan',
+      fromSessionId: 's1',
+      toSessionId: 's2',
+      planDigest: `sha256:${'1'.repeat(64)}`,
+    });
+    expect(commitThreadEvent(prefix, wrongAdvance)).toMatchObject({
+      status: 'rejected',
+      reason: 'succession_plan_conflict',
+    });
+    // 拒绝不改变原编排，也不发布方案新块。
+    const rebuilt = rebuildSurface(prefix, prefix.length);
+    expect(rebuilt.map((block) => block.blockId)).toEqual(['A']);
+    expect(() =>
+      assertStableIdentity([
+        ...prefix,
+        faultyAppendRawFact(prefix, 'block.committed', {
+          blockId: 'A',
+          sourceSessionId: 's1',
+          producer: 'p',
+          kind: 'original',
+          derivedFrom: [],
+          message: { role: 'user', content: 'dup' },
+        }),
+      ]),
+    ).toThrow(/StableIdentity/);
+    void compositionRevisionDigest;
   });
 });

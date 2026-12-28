@@ -1,7 +1,7 @@
 /**
- * WO-11 进程级故障：block.committed 发布前/发布后真实子进程被终止，
- * 重新打开同一磁盘根后只能看到“完整事件存在”或“完整事件不存在”两种事实状态，
- * 不存在半条 block 事实。复用 WO-03 的子进程屏障替身，不使用 sleep 猜时序。
+ * WO-14 进程级故障：block.committed（同代追加）与 thread.head.advanced（接续
+ * 原子发布新块/编排/head）在发布前/发布后真实子进程被终止，重新打开同一磁盘根
+ * 只能看到完整旧编排或完整新编排，不存在孤儿块或半条事实；重试幂等且不重复建块。
  */
 
 import { afterEach, describe, expect, it } from 'vitest';
@@ -17,10 +17,13 @@ import {
   ThreadEventStore,
   openFileThreadStore,
   rebuildSessionSurface,
+  rebuildSessionSurfaceFor,
   rebuildSurface,
+  successionPlanDigest,
 } from '../../src/core/thread-owned/index.js';
 import type {
   EventEnvelope,
+  SuccessionArrangementPlan,
   ThreadEventCommitPhase,
   ThreadEventCommitRequest,
   ThreadEventCommitResult,
@@ -28,14 +31,22 @@ import type {
 import {
   THREAD_A,
   blockCommitted,
+  blockMessage,
+  headAdvanced,
+  successorReady,
+  successionRequested,
   threadCreated,
 } from './helpers.js';
 import { createFileStoreTestSupport } from './file-store-test-support.js';
 import {
+  assertAppendOnlySessions,
   assertDecisionReconstructible,
   assertOriginAcyclic,
   assertStableIdentity,
-  independentSurface,
+  independentHeadAt,
+  independentModel,
+  independentSessionBlockIds,
+  independentSessionSurfaceAt,
 } from './message-blocks-oracle.js';
 
 const LINE_PREFIX = '@@WO03@@';
@@ -197,6 +208,16 @@ function expectCommitted(result: ThreadEventCommitResult): EventEnvelope {
   return result.fact;
 }
 
+let counter = 0;
+function meta(tag: string) {
+  counter += 1;
+  return {
+    idempotencyKey: `${tag}-k-${counter}`,
+    eventId: `${tag}-e-${counter}`,
+    cause: tag,
+  };
+}
+
 async function seedRoot(rootDir: string): Promise<readonly EventEnvelope[]> {
   const store = openFileThreadStore({ rootDir });
   const facts: EventEnvelope[] = [];
@@ -204,35 +225,55 @@ async function seedRoot(rootDir: string): Promise<readonly EventEnvelope[]> {
     expectCommitted(
       await store.commit(
         threadCreated({
-          threadId: THREAD_A,
           expectedPosition: 1,
-          idempotencyKey: 'k-create',
-          eventId: 'e-create',
-          cause: 'create',
+          ...meta('create'),
           initialSessionId: 's1',
           generation: 1,
         }),
       ),
     ),
   );
-  facts.push(
-    expectCommitted(
-      await store.commit(
-        blockCommitted({
-          threadId: THREAD_A,
-          expectedPosition: 2,
-          idempotencyKey: 'k-root-b1',
-          eventId: 'e-root-b1',
-          cause: 'commit-block',
-          blockId: 'root-b1',
-          sourceSessionId: 's1',
-          producer: 'user-input',
-          kind: 'user',
-        }),
+  for (const id of ['A', 'B', 'C']) {
+    facts.push(
+      expectCommitted(
+        await store.commit(
+          blockCommitted({
+            expectedPosition: facts.length + 1,
+            ...meta(id),
+            blockId: id,
+            sourceSessionId: 's1',
+            content: `body-${id}`,
+          }),
+        ),
       ),
-    ),
-  );
+    );
+  }
   return facts;
+}
+
+async function listEventFiles(rootDir: string): Promise<string[]> {
+  return await createFileStoreTestSupport(rootDir).listEventFileNames(THREAD_A);
+}
+
+function assertAgreement(ledger: readonly EventEnvelope[], reason: string): void {
+  const model = independentModel(ledger);
+  const head = independentHeadAt(model, ledger.length)!;
+  const expectedHeadIds = independentSessionBlockIds(model, head, ledger.length)!;
+  expect(rebuildSurface(ledger, ledger.length).map((b) => b.blockId), reason).toEqual([
+    ...expectedHeadIds,
+  ]);
+  for (const sessionId of model.arrangements.keys()) {
+    const expected = independentSessionSurfaceAt(ledger, model, sessionId, ledger.length);
+    const actual = rebuildSessionSurfaceFor(ledger, sessionId, ledger.length);
+    expect(actual.orderedBlockIds, reason).toEqual(expected.map((b) => b.blockId));
+    expect(actual.entries.map((entry) => entry.message), reason).toEqual(
+      expected.map((block) => block.message),
+    );
+  }
+  assertStableIdentity(ledger);
+  assertOriginAcyclic(ledger);
+  assertAppendOnlySessions(ledger);
+  assertDecisionReconstructible(ledger, rebuildSurface);
 }
 
 function blockCommitRequest(input: {
@@ -241,24 +282,79 @@ function blockCommitRequest(input: {
 } = {}): ThreadEventCommitRequest {
   return blockCommitted({
     threadId: THREAD_A,
-    expectedPosition: 3,
+    expectedPosition: 5,
     idempotencyKey: input.idempotencyKey ?? 'k-b2',
     eventId: input.eventId ?? 'e-b2',
     cause: 'commit-block',
-    blockId: 'b2',
+    blockId: 'D',
     sourceSessionId: 's1',
     producer: 'summarizer',
-    kind: 'summary',
-    derivedFrom: ['root-b1'],
+    kind: 'folded',
+    derivedFrom: ['B'],
+    message: blockMessage({ role: 'user', content: 'body-D', kind: 'folded' }),
   });
 }
 
-async function listEventFiles(rootDir: string): Promise<string[]> {
-  return await createFileStoreTestSupport(rootDir).listEventFileNames(THREAD_A);
+const successionPlan: SuccessionArrangementPlan = {
+  orderedBlockIds: ['A', 'D', 'C'],
+  newBlocks: [
+    {
+      blockId: 'D',
+      producer: 'summarizer',
+      kind: 'folded',
+      derivedFrom: ['B'],
+      message: blockMessage({ role: 'user', content: 'body-D', kind: 'folded' }),
+    },
+  ],
+};
+
+async function seedReadySuccession(rootDir: string): Promise<{
+  readonly facts: EventEnvelope[];
+  readonly advanceRequest: ThreadEventCommitRequest;
+}> {
+  const store = openFileThreadStore({ rootDir });
+  const facts = [...(await seedRoot(rootDir))];
+  facts.push(
+    expectCommitted(
+      await store.commit(
+        successionRequested({
+          expectedPosition: facts.length + 1,
+          ...meta('req-process'),
+          successionId: 'succ-process',
+          candidateSessionId: 's2',
+        }),
+      ),
+    ),
+  );
+  facts.push(
+    expectCommitted(
+      await store.commit(
+        successorReady({
+          expectedPosition: facts.length + 1,
+          ...meta('ready-process'),
+          successionId: 'succ-process',
+          candidateSessionId: 's2',
+          plan: successionPlan,
+        }),
+      ),
+    ),
+  );
+  const advanceRequest = headAdvanced({
+    threadId: THREAD_A,
+    expectedPosition: facts.length + 1,
+    idempotencyKey: 'k-advance-process',
+    eventId: 'e-advance-process',
+    cause: 'advance-process',
+    successionId: 'succ-process',
+    fromSessionId: 's1',
+    toSessionId: 's2',
+    planDigest: successionPlanDigest(successionPlan),
+  });
+  return { facts, advanceRequest };
 }
 
-describe('message block long chain process fault (WO-11)', () => {
-  it('block.committed 发布前进程被终止：事件不存在，重开账本没有半条事实', async () => {
+describe('message block long chain process fault (WO-14)', () => {
+  it('block.committed 发布前进程被终止：追加块不存在，重试后只追加一次', async () => {
     const root = await freshRoot();
     const seedFacts = await seedRoot(root);
     const worker = spawnWorker(root, blockCommitRequest(), ['before-publish']);
@@ -269,38 +365,40 @@ describe('message block long chain process fault (WO-11)', () => {
     const reopened = openFileThreadStore({ rootDir: root });
     const prefix = await reopened.readCommittedPrefix(THREAD_A);
     expect(prefix).toEqual(seedFacts);
-    expect(await listEventFiles(root)).toEqual(['1.json', '2.json']);
-    expect(
-      prefix.some((fact) => fact.kind === 'block.committed' && fact.payload.blockId === 'b2'),
-    ).toBe(false);
-
-    const blocks = await reopened.readContextBlocks(THREAD_A);
-    expect(blocks.blocks.map((block) => block.blockId)).toEqual(['root-b1']);
-    expect(blocks.surface.map((block) => block.blockId)).toEqual(['root-b1']);
-    expect(rebuildSessionSurface(prefix, prefix.length).orderedBlockIds).toEqual(['root-b1']);
-    expect(independentSurface(prefix, prefix.length).map((block) => block.blockId)).toEqual([
-      'root-b1',
+    expect(await listEventFiles(root)).toEqual(['1.json', '2.json', '3.json', '4.json']);
+    expect(independentModel(prefix).blocks.has('D')).toBe(false);
+    expect((await reopened.readContextBlocks(THREAD_A)).blocks.map((b) => b.blockId)).toEqual([
+      'A',
+      'B',
+      'C',
     ]);
-    assertStableIdentity(prefix);
-    assertOriginAcyclic(prefix);
-    assertDecisionReconstructible(prefix, rebuildSurface);
+    expect(rebuildSessionSurface(prefix, prefix.length).orderedBlockIds).toEqual(['A', 'B', 'C']);
+    assertAgreement(prefix, 'after-before-publish-block');
 
-    // 缺失事件可在同一位置重新提交，证明账本没有留下不可恢复的半状态。
     const retried = await reopened.commit(
       blockCommitRequest({ idempotencyKey: 'k-b2-retry', eventId: 'e-b2-retry' }),
     );
-    expect(retried.status).toBe('committed');
-    expect(await listEventFiles(root)).toEqual(['1.json', '2.json', '3.json']);
+    expect(expectCommitted(retried).payload).toMatchObject({
+      blockId: 'D',
+      message: { role: 'user', content: 'body-D' },
+    });
+    expect(await listEventFiles(root)).toEqual(['1.json', '2.json', '3.json', '4.json', '5.json']);
     const afterRetry = await reopened.readCommittedPrefix(THREAD_A);
     expect(rebuildSessionSurface(afterRetry, afterRetry.length).orderedBlockIds).toEqual([
-      'root-b1',
-      'b2',
+      'A',
+      'B',
+      'C',
+      'D',
     ]);
-    assertStableIdentity(afterRetry);
-    assertOriginAcyclic(afterRetry);
+    const replay = await reopened.commit(
+      blockCommitRequest({ idempotencyKey: 'k-b2-retry', eventId: 'e-b2-retry-2' }),
+    );
+    expect(replay.status).toBe('duplicate');
+    expect(await listEventFiles(root)).toEqual(['1.json', '2.json', '3.json', '4.json', '5.json']);
+    assertAgreement(afterRetry, 'after-retry-block');
   });
 
-  it('block.committed 发布后进程被终止：事件完整存在，重开只有一份事实', async () => {
+  it('block.committed 发布后进程被终止：追加块完整存在且重放幂等', async () => {
     const root = await freshRoot();
     const seedFacts = await seedRoot(root);
     const worker = spawnWorker(root, blockCommitRequest(), ['after-publish']);
@@ -310,41 +408,138 @@ describe('message block long chain process fault (WO-11)', () => {
 
     const reopened = openFileThreadStore({ rootDir: root });
     const prefix = await reopened.readCommittedPrefix(THREAD_A);
-    expect(prefix).toHaveLength(3);
-    expect(prefix.slice(0, 2)).toEqual(seedFacts);
-    expect(prefix[2]).toMatchObject({
-      threadId: THREAD_A,
-      position: 3,
+    expect(prefix).toHaveLength(5);
+    expect(prefix.slice(0, 4)).toEqual(seedFacts);
+    expect(prefix[4]).toMatchObject({
       kind: 'block.committed',
-      payload: {
-        blockId: 'b2',
-        sourceSessionId: 's1',
-        producer: 'summarizer',
-        kind: 'summary',
-        derivedFrom: ['root-b1'],
-      },
+      payload: { blockId: 'D', message: { role: 'user', content: 'body-D' } },
     });
-    expect(await listEventFiles(root)).toEqual(['1.json', '2.json', '3.json']);
-    const blockFacts = prefix.filter((fact) => fact.kind === 'block.committed');
-    expect(blockFacts).toHaveLength(2);
-    expect(blockFacts.filter((fact) => fact.payload.blockId === 'b2')).toHaveLength(1);
+    expect(await listEventFiles(root)).toEqual(['1.json', '2.json', '3.json', '4.json', '5.json']);
+    expect(
+      prefix.filter((fact) => fact.kind === 'block.committed' && (fact.payload as { blockId: string }).blockId === 'D'),
+    ).toHaveLength(1);
+    expect((await reopened.readContextBlocks(THREAD_A)).blocks.map((b) => b.blockId)).toEqual([
+      'A',
+      'B',
+      'C',
+      'D',
+    ]);
+    expect(rebuildSessionSurface(prefix, prefix.length).orderedBlockIds).toEqual([
+      'A',
+      'B',
+      'C',
+      'D',
+    ]);
+    assertAgreement(prefix, 'after-publish-block');
 
-    const blocks = await reopened.readContextBlocks(THREAD_A);
-    expect(blocks.blocks.map((block) => block.blockId)).toEqual(['root-b1', 'b2']);
-    expect(blocks.surface.map((block) => block.blockId)).toEqual(['root-b1', 'b2']);
-    expect(blocks.blocks[1]).toMatchObject({ derivedFrom: ['root-b1'] });
-    expect(rebuildSessionSurface(prefix, prefix.length).orderedBlockIds).toEqual(['root-b1', 'b2']);
-    const independent = independentSurface(prefix, prefix.length);
-    expect(independent.map((block) => block.blockId)).toEqual(['root-b1', 'b2']);
-    expect(independent[1]).toMatchObject({ derivedFrom: ['root-b1'] });
-
-    assertStableIdentity(prefix);
-    assertOriginAcyclic(prefix);
-    assertDecisionReconstructible(prefix, rebuildSurface);
-
-    // 同一幂等键重放只返回已提交事实，不产生第二份 block 事实。
     const replay = await reopened.commit(blockCommitRequest());
     expect(replay.status).toBe('duplicate');
-    expect(await listEventFiles(root)).toEqual(['1.json', '2.json', '3.json']);
+    expect(await listEventFiles(root)).toEqual(['1.json', '2.json', '3.json', '4.json', '5.json']);
+    assertAgreement(await reopened.readCommittedPrefix(THREAD_A), 'after-replay-block');
+  });
+
+  it('thread.head.advanced 发布前进程被终止：旧编排与新块都不可见，重试原子发布', async () => {
+    const root = await freshRoot();
+    const { facts, advanceRequest } = await seedReadySuccession(root);
+    const worker = spawnWorker(root, advanceRequest, ['before-publish']);
+    await worker.waitBarrier('before-publish');
+    await worker.kill();
+    await worker.waitExit();
+
+    const reopened = openFileThreadStore({ rootDir: root });
+    const prefix = await reopened.readCommittedPrefix(THREAD_A);
+    expect(prefix).toEqual(facts);
+    expect(await listEventFiles(root)).toEqual(
+      facts.map((_, index) => `${index + 1}.json`),
+    );
+    const blocks = await reopened.readContextBlocks(THREAD_A);
+    expect(blocks.blocks.map((b) => b.blockId)).toEqual(['A', 'B', 'C']);
+    expect(blocks.blocks.some((b) => b.blockId === 'D')).toBe(false);
+    expect(rebuildSessionSurface(prefix, prefix.length)).toMatchObject({
+      sessionId: 's1',
+      orderedBlockIds: ['A', 'B', 'C'],
+    });
+    expect((await reopened.readProjection(THREAD_A)).headSessionId).toBe('s1');
+    assertAgreement(prefix, 'after-before-publish-advance');
+
+    const retried = await reopened.commit(advanceRequest);
+    expect(expectCommitted(retried).kind).toBe('thread.head.advanced');
+    expect(await listEventFiles(root)).toEqual(
+      [...facts, retried].map((_, index) => `${index + 1}.json`),
+    );
+    const afterRetry = await reopened.readCommittedPrefix(THREAD_A);
+    expect((await reopened.readProjection(THREAD_A)).headSessionId).toBe('s2');
+    expect(rebuildSessionSurface(afterRetry, afterRetry.length).orderedBlockIds).toEqual([
+      'A',
+      'D',
+      'C',
+    ]);
+    const afterBlocks = await reopened.readContextBlocks(THREAD_A);
+    expect(afterBlocks.blocks.map((b) => b.blockId)).toEqual(['A', 'B', 'C', 'D']);
+    assertAgreement(afterRetry, 'after-retry-advance');
+
+    const replay = await reopened.commit(advanceRequest);
+    expect(replay.status).toBe('duplicate');
+    expect(await listEventFiles(root)).toEqual(
+      [...facts, retried].map((_, index) => `${index + 1}.json`),
+    );
+    assertAgreement(await reopened.readCommittedPrefix(THREAD_A), 'after-replay-advance');
+  });
+
+  it('thread.head.advanced 发布后进程被终止：新编排与新块完整可见且无孤儿', async () => {
+    const root = await freshRoot();
+    const { facts, advanceRequest } = await seedReadySuccession(root);
+    const worker = spawnWorker(root, advanceRequest, ['after-publish']);
+    await worker.waitBarrier('after-publish');
+    await worker.kill();
+    await worker.waitExit();
+
+    const reopened = openFileThreadStore({ rootDir: root });
+    const prefix = await reopened.readCommittedPrefix(THREAD_A);
+    expect(prefix).toHaveLength(facts.length + 1);
+    expect(prefix.slice(0, facts.length)).toEqual(facts);
+    expect(prefix[facts.length]).toMatchObject({ kind: 'thread.head.advanced' });
+    expect(await listEventFiles(root)).toEqual(
+      prefix.map((_, index) => `${index + 1}.json`),
+    );
+    const recovered = await reopened.recoverProjection(THREAD_A);
+    expect(recovered.projection.headSessionId).toBe('s2');
+    const blocks = await reopened.readContextBlocks(THREAD_A);
+    expect(blocks.blocks.map((b) => b.blockId)).toEqual(['A', 'B', 'C', 'D']);
+    const surface = rebuildSessionSurface(prefix, prefix.length);
+    expect(surface).toMatchObject({
+      sessionId: 's2',
+      orderedBlockIds: ['A', 'D', 'C'],
+    });
+    expect(surface.entries[1]).toMatchObject({
+      blockId: 'D',
+      role: 'user',
+      derivedFrom: ['B'],
+      sourceSessionId: 's2',
+      message: { content: 'body-D' },
+    });
+    assertAgreement(prefix, 'after-publish-advance');
+
+    const replay = await reopened.commit(advanceRequest);
+    expect(replay.status).toBe('duplicate');
+    expect(await listEventFiles(root)).toEqual(
+      prefix.map((_, index) => `${index + 1}.json`),
+    );
+    const afterReplay = await reopened.readCommittedPrefix(THREAD_A);
+    expect(afterReplay).toEqual(prefix);
+    expect(
+      afterReplay.filter(
+        (fact) => fact.kind === 'block.committed' && (fact.payload as { blockId: string }).blockId === 'D',
+      ),
+    ).toHaveLength(0);
+    expect((await reopened.readContextBlocks(THREAD_A)).blocks.map((b) => b.blockId)).toEqual([
+      'A',
+      'B',
+      'C',
+      'D',
+    ]);
+    assertAgreement(afterReplay, 'after-replay-publish-advance');
+    // 关闭临时 store 变量避免未使用提示。
+    void ThreadEventStore;
   });
 });

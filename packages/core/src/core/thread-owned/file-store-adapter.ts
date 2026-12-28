@@ -59,8 +59,8 @@ export interface FileThreadStoreLayout {
 
 /** 存储根格式标记文件名（位于存储根，不进入任何 Thread 目录）。 */
 export const THREAD_STORE_ROOT_MARKER_FILE = 'storage-root.json';
-/** 当前 Thread-Owned 文件存储根格式代际。 */
-export const THREAD_STORE_ROOT_FORMAT_GENERATION = 1;
+/** 当前 Thread-Owned 文件存储根格式代际（WO-14 升级：不可变块正文与 Session 编排）。 */
+export const THREAD_STORE_ROOT_FORMAT_GENERATION = 2;
 const ROOT_MARKER_KEYS = ['formatGeneration'] as const;
 const ROOT_MARKER_KEY_PATTERN = /"formatGeneration"\s*:/g;
 const ROOT_MARKER_TMP_PATTERN = /^\.storage-root\.json\.[0-9]+-[0-9a-f-]+\.tmp$/;
@@ -161,8 +161,7 @@ const PAYLOAD_KEYS: Record<ThreadEventKind, readonly string[]> = {
     'sessionId',
     'generation',
   ],
-  'block.committed': ['blockId', 'sourceSessionId', 'producer', 'kind', 'derivedFrom'],
-  'block.retired': ['blockId', 'status'],
+  'block.committed': ['blockId', 'sourceSessionId', 'producer', 'kind', 'derivedFrom', 'message'],
   'thread.archived': [],
 };
 const SNAPSHOT_KEYS = ['formatVersion', 'threadId', 'through', 'prefixDigest', 'state', 'digest'] as const;
@@ -600,6 +599,27 @@ function buildSnapshotFile(snapshot: ThreadProjectionSnapshot): SnapshotFile {
 }
 
 const THREAD_CREATED_BRANCH_KEYS = ['initialSessionId', 'generation', 'branchOf'] as const;
+const SUCCESSOR_READY_PLAN_KEYS = ['successionId', 'candidateSessionId', 'plan'] as const;
+const HEAD_ADVANCED_BASE_KEYS = ['successionId', 'fromSessionId', 'toSessionId'] as const;
+const HEAD_ADVANCED_DIGEST_KEYS = [
+  'successionId',
+  'fromSessionId',
+  'toSessionId',
+  'planDigest',
+] as const;
+const HEAD_ADVANCED_PLAN_KEYS = [
+  'successionId',
+  'fromSessionId',
+  'toSessionId',
+  'plan',
+] as const;
+const HEAD_ADVANCED_PLAN_DIGEST_KEYS = [
+  'successionId',
+  'fromSessionId',
+  'toSessionId',
+  'planDigest',
+  'plan',
+] as const;
 
 function storedPayloadShapeError(kind: ThreadEventKind, payload: Record<string, unknown>): string | null {
   if (kind === 'thread.created') {
@@ -610,6 +630,26 @@ function storedPayloadShapeError(kind: ThreadEventKind, payload: Record<string, 
       return null;
     }
     return 'stored payload for thread.created has unexpected or missing fields';
+  }
+  if (kind === 'session.successor.ready') {
+    if (
+      hasExactKeys(payload, PAYLOAD_KEYS['session.successor.ready'])
+      || hasExactKeys(payload, SUCCESSOR_READY_PLAN_KEYS)
+    ) {
+      return null;
+    }
+    return 'stored payload for session.successor.ready has unexpected or missing fields';
+  }
+  if (kind === 'thread.head.advanced') {
+    if (
+      hasExactKeys(payload, HEAD_ADVANCED_BASE_KEYS)
+      || hasExactKeys(payload, HEAD_ADVANCED_DIGEST_KEYS)
+      || hasExactKeys(payload, HEAD_ADVANCED_PLAN_KEYS)
+      || hasExactKeys(payload, HEAD_ADVANCED_PLAN_DIGEST_KEYS)
+    ) {
+      return null;
+    }
+    return 'stored payload for thread.head.advanced has unexpected or missing fields';
   }
   if (!hasExactKeys(payload, PAYLOAD_KEYS[kind])) {
     return `stored payload for ${kind} has unexpected or missing fields`;

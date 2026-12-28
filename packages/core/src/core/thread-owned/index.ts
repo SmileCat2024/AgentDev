@@ -13,6 +13,7 @@ export {
   createInputReceipt,
   projectToolOutcomes,
   rebuildFrameworkControlProjection,
+  successionPlanDigest,
   threadPrefixDigest,
   validateCommittedPrefix,
 } from './contract.js';
@@ -22,6 +23,7 @@ export {
   projectContextBlocks,
   projectSessionSurface,
   rebuildSessionSurface,
+  rebuildSessionSurfaceFor,
   rebuildSurface,
 } from './message-blocks.js';
 
@@ -132,6 +134,7 @@ export type {
   ThreadProjectionSnapshotState,
   ThreadProjectionSnapshotStatus,
   ThreadProjectionSnapshotSuccession,
+  ThreadSessionSurfaceOptions,
   ThreadStoreAdapter,
 } from './store.js';
 
@@ -190,14 +193,15 @@ export type {
   BindingsProjection,
   BindingStatus,
   BlockCommittedPayload,
-  BlockRetiredPayload,
+  BlockImage,
+  BlockMessage,
+  BlockThinkingBlock,
+  BlockToolCall,
   CommittedPrefixValidation,
   ContextBlock,
   ContextBlockKind,
   ContextBlockProjection,
-  ContextBlockRetireStatus,
   ContextBlockRole,
-  ContextBlockStatus,
   CompositionDeclaredVersion,
   CompositionProjection,
   CompositionRevision,
@@ -230,6 +234,7 @@ export type {
   InputAcceptedPayload,
   InputConsumedPayload,
   InputReceipt,
+  NewContextBlockInput,
   RuntimeGeneration,
   RuntimeRecoveredPayload,
   RuntimeStatus,
@@ -239,6 +244,7 @@ export type {
   SessionContextSurfaceEntry,
   SessionSuccessorPreparedPayload,
   SessionSuccessorReadyPayload,
+  SuccessionArrangementPlan,
   SuccessionFailedPayload,
   SuccessionPhase,
   SuccessionProjection,

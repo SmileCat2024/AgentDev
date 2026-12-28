@@ -26,7 +26,12 @@ import {
 import type { ThreadEventFoldState } from './contract.js';
 import { projectBindings } from './bindings.js';
 import { projectThreadBranch } from './branch.js';
-import { projectContextBlocks, projectSessionSurface } from './message-blocks.js';
+import {
+  projectContextBlocks,
+  projectSessionSurface,
+  rebuildSessionSurface,
+  rebuildSessionSurfaceFor,
+} from './message-blocks.js';
 import {
   projectComposition,
   projectDecisions,
@@ -92,6 +97,12 @@ export class ThreadOwnedStoreError extends Error {
     this.threadId = options.threadId ?? null;
     this.reason = options.reason ?? null;
   }
+}
+
+/** 读取指定 Session 或指定历史前缀处 head Session 的 surface 选项。 */
+export interface ThreadSessionSurfaceOptions {
+  readonly sessionId?: SessionId;
+  readonly prefix?: number;
 }
 
 export type ThreadProjectionRecoverySource = 'snapshot-tail' | 'rebuild';
@@ -228,6 +239,30 @@ function assertThreadId(threadId: ThreadId): void {
  * 调用方随后修改请求对象、替换/修改 payload 或改变 threadId，都不能影响
  * 本次调用的布局选择、契约判定和并发竞争后的重新判定。
  */
+function deepCaptureValue(value: unknown, seen: Map<object, unknown>): unknown {
+  if (Array.isArray(value)) {
+    const existing = seen.get(value);
+    if (existing !== undefined) return existing;
+    const copy: unknown[] = [];
+    seen.set(value, copy);
+    for (const item of value) copy.push(deepCaptureValue(item, seen));
+    return copy;
+  }
+  if (isRecord(value)) {
+    const prototype = Object.getPrototypeOf(value);
+    if (prototype !== Object.prototype && prototype !== null) return value;
+    const existing = seen.get(value);
+    if (existing !== undefined) return existing;
+    const copy: Record<string, unknown> = {};
+    seen.set(value, copy);
+    for (const key of Object.keys(value)) {
+      copy[key] = deepCaptureValue(value[key], seen);
+    }
+    return copy;
+  }
+  return value;
+}
+
 function captureCommitRequest(request: unknown): unknown {
   if (!isRecord(request)) return request;
   const payload = request.payload;
@@ -236,10 +271,15 @@ function captureCommitRequest(request: unknown): unknown {
     payloadSnapshot = payload.slice();
   } else if (isRecord(payload)) {
     try {
-      payloadSnapshot = { ...payload };
+      const deep = deepCaptureValue(payload, new Map<object, unknown>());
+      payloadSnapshot = isRecord(deep) ? deep : { ...payload };
     } catch {
-      // 抛错 getter 等异常载荷保留原值，由契约层按既有诊断拒绝。
-      payloadSnapshot = payload;
+      try {
+        payloadSnapshot = { ...payload };
+      } catch {
+        // 抛错 getter 等异常载荷保留原值，由契约层按既有诊断拒绝。
+        payloadSnapshot = payload;
+      }
     }
   }
   return {
@@ -640,9 +680,34 @@ export class ThreadEventStore {
     return projectContextBlocks(prefix);
   }
 
-  /** Session context surface：从已提交前缀重建，不读取独立缓存。 */
-  async readSessionSurface(threadId: ThreadId): Promise<SessionContextSurface> {
+  /**
+   * Session context surface：从已提交前缀重建，不读取独立缓存。
+   * 可指定 `sessionId` 读取指定代历史，或指定 `prefix` 读取当时 head 序列。
+   */
+  async readSessionSurface(
+    threadId: ThreadId,
+    options: ThreadSessionSurfaceOptions = {},
+  ): Promise<SessionContextSurface> {
     const prefix = await this.readCommittedPrefix(threadId);
+    if (options.prefix !== undefined) {
+      if (
+        typeof options.prefix !== 'number'
+        || !Number.isSafeInteger(options.prefix)
+        || options.prefix < 0
+        || options.prefix > prefix.length
+      ) {
+        throw new ThreadOwnedValidationError(
+          'invalid_event',
+          `context prefix must be an integer in 0..${prefix.length}`,
+        );
+      }
+      return options.sessionId === undefined
+        ? rebuildSessionSurface(prefix, options.prefix)
+        : rebuildSessionSurfaceFor(prefix, options.sessionId, options.prefix);
+    }
+    if (options.sessionId !== undefined) {
+      return rebuildSessionSurfaceFor(prefix, options.sessionId, prefix.length);
+    }
     return projectSessionSurface(prefix);
   }
 

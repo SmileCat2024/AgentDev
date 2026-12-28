@@ -18,10 +18,8 @@ import type {
   BindingResultReceivedPayload,
   BindingStatus,
   BlockCommittedPayload,
-  BlockRetiredPayload,
+  BlockMessage,
   CommittedPrefixValidation,
-  ContextBlockRetireStatus,
-  ContextBlockStatus,
   CompositionDeclaredVersion,
   CompositionRevision,
   CompositionRevisionCommittedPayload,
@@ -46,10 +44,13 @@ import type {
   InputConsumedPayload,
   InputReceipt,
   RuntimeRecoveredPayload,
+  ContextBlockRole,
+  NewContextBlockInput,
   RuntimeStatus,
   RuntimeStoppedPayload,
   SessionSuccessorPreparedPayload,
   SessionSuccessorReadyPayload,
+  SuccessionArrangementPlan,
   SuccessionFailedPayload,
   SuccessionPhase,
   SuccessionProjection,
@@ -96,10 +97,20 @@ type NormalizedPayloadResult =
  *
  * 供前缀扫描与 WO-02 快照尾部重放共用；不从包入口公开导出。
  */
+/** 规范化后的接续编排方案；newBlocks 始终为数组，orderedBlockIds 缺省表示整序继承。 */
+export interface NormalizedSuccessionPlan {
+  readonly orderedBlockIds?: readonly string[];
+  readonly newBlocks: readonly NewContextBlockInput[];
+}
+
 export interface SuccessionFoldState {
   readonly successionId: string;
   readonly candidateSessionId: string;
   phase: SuccessionPhase;
+  /** 就绪确认的编排方案；null 表示未指定方案（整序继承）。 */
+  plan: NormalizedSuccessionPlan | null;
+  /** 就绪方案摘要；未指定方案时为 null。 */
+  planDigest: string | null;
 }
 
 /** 折叠状态中的工具调用原始事实；unknown 不在事实中伪造，只由读取面派生。 */
@@ -146,14 +157,28 @@ export interface DecisionFoldState {
   readonly eventId: string;
 }
 
-/** 折叠状态中的消息块；status 只由 block.retired 事实推导，不单独持久化。 */
+/** 折叠状态中的不可变消息块：身份、来源与正文一次固定，没有全局退役状态。 */
 export interface ContextBlockFoldState {
   readonly blockId: string;
   readonly sourceSessionId: string;
   readonly producer: string;
   readonly kind: string;
   readonly derivedFrom: readonly string[];
-  status: ContextBlockStatus;
+  readonly message: BlockMessage;
+}
+
+/**
+ * 单个 Session 的编排状态：一次性初始有序引用 + 本代按位置追加。
+ * 旧代离开 head 后不再允许追加，因此任意前缀序列可确定重建。
+ */
+export interface SessionArrangementFoldState {
+  readonly sessionId: string;
+  readonly initialBlockIds: readonly string[];
+  readonly initialPosition: number;
+  appended: {
+    readonly blockId: string;
+    readonly position: number;
+  }[];
 }
 
 export interface HookEffectFoldState {
@@ -233,6 +258,11 @@ export interface ThreadEventFoldState {
   /** 消息块按提交顺序保存；blockId 在 Thread 内唯一。 */
   readonly contextBlocks: ContextBlockFoldState[];
   readonly contextBlockIds: Set<string>;
+  readonly contextBlocksById: Map<string, ContextBlockFoldState>;
+  /** 每个 Session 的初始有序引用与此前本代追加（含位置）。 */
+  readonly arrangements: Map<string, SessionArrangementFoldState>;
+  /** head 变更时间线：position 为 head 切换事实的位置（首个为 1）。 */
+  readonly sessionTimeline: Array<{ readonly position: number; readonly sessionId: string }>;
   readonly eventIds: Set<string>;
   readonly idempotencyKeys: Set<string>;
   readonly factsByIdempotencyKey: Map<string, EventEnvelope>;
@@ -269,6 +299,19 @@ function createEmptyFoldState(
     hookEffects: [],
     contextBlocks: [],
     contextBlockIds: new Set<string>(),
+    contextBlocksById: new Map<string, ContextBlockFoldState>(),
+    arrangements: new Map<string, SessionArrangementFoldState>([
+      [
+        initialSessionId,
+        {
+          sessionId: initialSessionId,
+          initialBlockIds: [],
+          initialPosition: 1,
+          appended: [],
+        },
+      ],
+    ]),
+    sessionTimeline: [{ position: 1, sessionId: initialSessionId }],
     eventIds: new Set<string>(),
     idempotencyKeys: new Set<string>(),
     factsByIdempotencyKey: new Map<string, EventEnvelope>(),
@@ -418,6 +461,328 @@ function canonicalJsonText(value: unknown): string {
 const PREFIX_DIGEST_PATTERN = /^sha256:[0-9a-f]{64}$/;
 
 /** 已提交事实前缀的规范摘要（对象键排序），用于分支不可变祖先引用。 */
+/**
+ * 规范化块正文 JSON：保留全部已定义字段与结构化内容，跳过对象中的 undefined
+ * （等价 JSON 语义），拒绝函数、符号、非有限数、环与不可序列化原型。
+ */
+function normalizeBlockJsonValue(
+  value: unknown,
+  path: string,
+  stack: Set<object>,
+): { readonly ok: true; readonly value: unknown } | { readonly ok: false; readonly message: string } {
+  if (value === null) return { ok: true, value: null };
+  if (typeof value === 'string' || typeof value === 'boolean') return { ok: true, value };
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) {
+      return { ok: false, message: `${path} must be a finite JSON number` };
+    }
+    return { ok: true, value };
+  }
+  if (Array.isArray(value)) {
+    if (stack.has(value)) {
+      return { ok: false, message: `${path} contains a circular reference` };
+    }
+    stack.add(value);
+    const items: unknown[] = [];
+    for (let index = 0; index < value.length; index++) {
+      if (value[index] === undefined) {
+        stack.delete(value);
+        return { ok: false, message: `${path}[${index}] must be JSON-serializable` };
+      }
+      const item = normalizeBlockJsonValue(value[index], `${path}[${index}]`, stack);
+      if (!item.ok) {
+        stack.delete(value);
+        return item;
+      }
+      items.push(item.value);
+    }
+    stack.delete(value);
+    return { ok: true, value: items };
+  }
+  if (typeof value === 'object') {
+    const prototype = Object.getPrototypeOf(value);
+    if (prototype !== Object.prototype && prototype !== null) {
+      return { ok: false, message: `${path} must be a JSON object, array or primitive` };
+    }
+    if (Object.getOwnPropertySymbols(value).length > 0) {
+      return { ok: false, message: `${path} must not contain symbol keys` };
+    }
+    if (stack.has(value)) {
+      return { ok: false, message: `${path} contains a circular reference` };
+    }
+    stack.add(value);
+    const record = value as Record<string, unknown>;
+    const keys = Object.keys(record).sort();
+    const result: Record<string, unknown> = {};
+    for (const key of keys) {
+      if (record[key] === undefined) continue;
+      const child = normalizeBlockJsonValue(record[key], `${path}.${key}`, stack);
+      if (!child.ok) {
+        stack.delete(value);
+        return child;
+      }
+      result[key] = child.value;
+    }
+    stack.delete(value);
+    return { ok: true, value: result };
+  }
+  return { ok: false, message: `${path} must be JSON-serializable` };
+}
+
+function normalizeBlockMessage(
+  raw: unknown,
+  path: string,
+): { readonly ok: true; readonly message: BlockMessage } | { readonly ok: false; readonly message: string } {
+  if (!isRecord(raw)) {
+    return { ok: false, message: `${path} must be an object` };
+  }
+  const cloned = normalizeBlockJsonValue(raw, path, new Set<object>());
+  if (!cloned.ok) return cloned;
+  const message = cloned.value as Record<string, unknown>;
+  if (typeof message.role !== 'string' || !CONTEXT_BLOCK_ROLES.includes(message.role as ContextBlockRole)) {
+    return {
+      ok: false,
+      message: `${path}.role must be one of ${CONTEXT_BLOCK_ROLES.join(', ')}`,
+    };
+  }
+  const role = message.role as ContextBlockRole;
+  if (!Object.prototype.hasOwnProperty.call(message, 'content')) {
+    return { ok: false, message: `${path}.content is required` };
+  }
+  if (message.toolCallId !== undefined) {
+    if (!isNonEmptyString(message.toolCallId)) {
+      return { ok: false, message: `${path}.toolCallId must be a non-empty string` };
+    }
+    if (role !== 'tool') {
+      return { ok: false, message: `${path}.toolCallId is only valid on tool messages` };
+    }
+  }
+  if (role === 'tool' && !isNonEmptyString(message.toolCallId)) {
+    return { ok: false, message: `${path}.toolCallId is required for tool messages` };
+  }
+  if (message.toolCalls !== undefined) {
+    if (!Array.isArray(message.toolCalls)) {
+      return { ok: false, message: `${path}.toolCalls must be an array` };
+    }
+    if (message.toolCalls.length > 0 && role !== 'assistant') {
+      return { ok: false, message: `${path}.toolCalls are only valid on assistant messages` };
+    }
+    const seenIds = new Set<string>();
+    for (let index = 0; index < message.toolCalls.length; index++) {
+      const call = message.toolCalls[index];
+      if (!isRecord(call)) {
+        return { ok: false, message: `${path}.toolCalls[${index}] must be an object` };
+      }
+      if (!isNonEmptyString(call.id)) {
+        return { ok: false, message: `${path}.toolCalls[${index}].id must be a non-empty string` };
+      }
+      if (!isNonEmptyString(call.name)) {
+        return { ok: false, message: `${path}.toolCalls[${index}].name must be a non-empty string` };
+      }
+      if (!isRecord(call.arguments)) {
+        return {
+          ok: false,
+          message: `${path}.toolCalls[${index}].arguments must be a JSON object`,
+        };
+      }
+      if (seenIds.has(call.id)) {
+        return {
+          ok: false,
+          message: `${path}.toolCalls contains duplicate id "${call.id}"`,
+        };
+      }
+      seenIds.add(call.id);
+    }
+  }
+  if (message.reasoning !== undefined && typeof message.reasoning !== 'string') {
+    return { ok: false, message: `${path}.reasoning must be a string` };
+  }
+  if (message.thinkingBlocks !== undefined) {
+    if (!Array.isArray(message.thinkingBlocks)) {
+      return { ok: false, message: `${path}.thinkingBlocks must be an array` };
+    }
+    for (let index = 0; index < message.thinkingBlocks.length; index++) {
+      const block = message.thinkingBlocks[index];
+      if (!isRecord(block) || typeof block.signature !== 'string' || typeof block.thinking !== 'string') {
+        return {
+          ok: false,
+          message: `${path}.thinkingBlocks[${index}] requires string signature and thinking`,
+        };
+      }
+    }
+  }
+  if (message.images !== undefined) {
+    if (!Array.isArray(message.images)) {
+      return { ok: false, message: `${path}.images must be an array` };
+    }
+    for (let index = 0; index < message.images.length; index++) {
+      const image = message.images[index];
+      if (!isRecord(image)) {
+        return { ok: false, message: `${path}.images[${index}] must be an object` };
+      }
+      for (const field of ['url', 'path', 'base64', 'mediaType', 'source'] as const) {
+        if (image[field] !== undefined && typeof image[field] !== 'string') {
+          return {
+            ok: false,
+            message: `${path}.images[${index}].${field} must be a string`,
+          };
+        }
+      }
+    }
+  }
+  return { ok: true, message: message as unknown as BlockMessage };
+}
+
+function normalizeDerivedFrom(
+  raw: unknown,
+  path: string,
+): { readonly ok: true; readonly derivedFrom: string[] } | { readonly ok: false; readonly message: string } {
+  if (!Array.isArray(raw)) {
+    return { ok: false, message: `${path} must be an array` };
+  }
+  const derivedFrom: string[] = [];
+  const seen = new Set<string>();
+  for (let index = 0; index < raw.length; index++) {
+    const source = raw[index];
+    if (!isNonEmptyString(source)) {
+      return { ok: false, message: `${path}[${index}] must be a non-empty string` };
+    }
+    if (seen.has(source)) {
+      return { ok: false, message: `${path} contains duplicate blockId "${source}"` };
+    }
+    seen.add(source);
+    derivedFrom.push(source);
+  }
+  return { ok: true, derivedFrom };
+}
+
+function assertBlockKindSourceRule(
+  kind: string,
+  derivedFrom: readonly string[],
+  role: ContextBlockRole,
+  path: string,
+): string | null {
+  if (DERIVED_BLOCK_KINDS.includes(kind) && derivedFrom.length === 0) {
+    return `${path}.derivedFrom must not be empty for kind "${kind}"`;
+  }
+  if (DERIVED_BLOCK_KINDS.includes(kind) && role === 'tool') {
+    return `${path}.message.role must not be "tool" for derived records`;
+  }
+  return null;
+}
+
+function normalizeNewBlockInput(
+  raw: unknown,
+  path: string,
+): { readonly ok: true; readonly block: NewContextBlockInput } | { readonly ok: false; readonly message: string } {
+  if (!isRecord(raw)) {
+    return { ok: false, message: `${path} must be an object` };
+  }
+  if (!isNonEmptyString(raw.blockId)) {
+    return { ok: false, message: `${path}.blockId must be a non-empty string` };
+  }
+  if (!isNonEmptyString(raw.producer)) {
+    return { ok: false, message: `${path}.producer must be a non-empty string` };
+  }
+  if (!isNonEmptyString(raw.kind)) {
+    return { ok: false, message: `${path}.kind must be a non-empty string` };
+  }
+  const derived = normalizeDerivedFrom(raw.derivedFrom, `${path}.derivedFrom`);
+  if (!derived.ok) return derived;
+  const message = normalizeBlockMessage(raw.message, `${path}.message`);
+  if (!message.ok) return message;
+  const ruleError = assertBlockKindSourceRule(
+    raw.kind,
+    derived.derivedFrom,
+    message.message.role,
+    path,
+  );
+  if (ruleError !== null) return { ok: false, message: ruleError };
+  return {
+    ok: true,
+    block: {
+      blockId: raw.blockId,
+      producer: raw.producer,
+      kind: raw.kind,
+      derivedFrom: derived.derivedFrom,
+      message: message.message,
+    },
+  };
+}
+
+function normalizeSuccessionPlan(
+  raw: unknown,
+  path: string,
+): { readonly ok: true; readonly plan: NormalizedSuccessionPlan } | { readonly ok: false; readonly message: string } {
+  if (!isRecord(raw)) {
+    return { ok: false, message: `${path} must be an object` };
+  }
+  let orderedBlockIds: string[] | undefined;
+  if (Object.prototype.hasOwnProperty.call(raw, 'orderedBlockIds') && raw.orderedBlockIds !== undefined) {
+    if (!Array.isArray(raw.orderedBlockIds)) {
+      return { ok: false, message: `${path}.orderedBlockIds must be an array` };
+    }
+    const seen = new Set<string>();
+    const ids: string[] = [];
+    for (let index = 0; index < raw.orderedBlockIds.length; index++) {
+      const id = raw.orderedBlockIds[index];
+      if (!isNonEmptyString(id)) {
+        return { ok: false, message: `${path}.orderedBlockIds[${index}] must be a non-empty string` };
+      }
+      if (seen.has(id)) {
+        return {
+          ok: false,
+          message: `${path}.orderedBlockIds contains duplicate blockId "${id}"`,
+        };
+      }
+      seen.add(id);
+      ids.push(id);
+    }
+    orderedBlockIds = ids;
+  }
+  const newBlocks: NewContextBlockInput[] = [];
+  if (Object.prototype.hasOwnProperty.call(raw, 'newBlocks') && raw.newBlocks !== undefined) {
+    if (!Array.isArray(raw.newBlocks)) {
+      return { ok: false, message: `${path}.newBlocks must be an array` };
+    }
+    const seenBlockIds = new Set<string>();
+    for (let index = 0; index < raw.newBlocks.length; index++) {
+      const normalized = normalizeNewBlockInput(raw.newBlocks[index], `${path}.newBlocks[${index}]`);
+      if (!normalized.ok) return normalized;
+      if (seenBlockIds.has(normalized.block.blockId)) {
+        return {
+          ok: false,
+          message: `${path}.newBlocks contains duplicate blockId "${normalized.block.blockId}"`,
+        };
+      }
+      seenBlockIds.add(normalized.block.blockId);
+      newBlocks.push(normalized.block);
+    }
+  }
+  return {
+    ok: true,
+    plan: {
+      ...(orderedBlockIds === undefined ? {} : { orderedBlockIds }),
+      newBlocks,
+    },
+  };
+}
+
+function planDigestOf(plan: NormalizedSuccessionPlan): string {
+  const hash = createHash('sha256');
+  hash.update(canonicalJsonText(plan));
+  return `sha256:${hash.digest('hex')}`;
+}
+
+/** 计算接续编排方案的稳定摘要；用于 head.advanced 确认就绪方案一致。 */
+export function successionPlanDigest(plan: SuccessionArrangementPlan): string {
+  const normalized = normalizeSuccessionPlan(plan, 'plan');
+  if (!normalized.ok) {
+    throw new ThreadOwnedValidationError('invalid_event', normalized.message);
+  }
+  return planDigestOf(normalized.plan);
+}
+
 export function threadPrefixDigest(prefix: readonly EventEnvelope[]): string {
   const hash = createHash('sha256');
   hash.update(
@@ -504,17 +869,11 @@ const EVENT_KINDS: ReadonlySet<string> = new Set<ThreadEventKind>([
   'decision.recorded',
   'hook.effect.recorded',
   'block.committed',
-  'block.retired',
   'thread.archived',
 ]);
 
-const CONTEXT_BLOCK_RETIRE_STATUSES: readonly ContextBlockRetireStatus[] = [
-  'hidden',
-  'replaced',
-  'folded',
-  'expired',
-  'unavailable',
-];
+const CONTEXT_BLOCK_ROLES: readonly ContextBlockRole[] = ['system', 'user', 'assistant', 'tool'];
+const DERIVED_BLOCK_KINDS: readonly string[] = ['summary', 'replacement', 'folded'];
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -817,13 +1176,41 @@ function normalizePayload(kind: unknown, payload: unknown): NormalizedPayloadRes
         },
       };
     }
-    case 'session.successor.prepared':
+    case 'session.successor.prepared': {
+      if (!isNonEmptyString(payload.successionId)) {
+        return { ok: false, message: `${kind}.successionId must be a non-empty string` };
+      }
+      if (!isNonEmptyString(payload.candidateSessionId)) {
+        return { ok: false, message: `${kind}.candidateSessionId must be a non-empty string` };
+      }
+      return {
+        ok: true,
+        kind,
+        payload: {
+          successionId: payload.successionId,
+          candidateSessionId: payload.candidateSessionId,
+        },
+      };
+    }
     case 'session.successor.ready': {
       if (!isNonEmptyString(payload.successionId)) {
         return { ok: false, message: `${kind}.successionId must be a non-empty string` };
       }
       if (!isNonEmptyString(payload.candidateSessionId)) {
         return { ok: false, message: `${kind}.candidateSessionId must be a non-empty string` };
+      }
+      if (Object.prototype.hasOwnProperty.call(payload, 'plan') && payload.plan !== undefined) {
+        const normalizedPlan = normalizeSuccessionPlan(payload.plan, `${kind}.plan`);
+        if (!normalizedPlan.ok) return normalizedPlan;
+        return {
+          ok: true,
+          kind,
+          payload: {
+            successionId: payload.successionId,
+            candidateSessionId: payload.candidateSessionId,
+            plan: normalizedPlan.plan,
+          },
+        };
       }
       return {
         ok: true,
@@ -847,6 +1234,22 @@ function normalizePayload(kind: unknown, payload: unknown): NormalizedPayloadRes
       if (!isNonEmptyString(payload.toSessionId)) {
         return { ok: false, message: 'thread.head.advanced.toSessionId must be a non-empty string' };
       }
+      let planDigest: string | undefined;
+      let plan: NormalizedSuccessionPlan | undefined;
+      if (payload.planDigest !== undefined) {
+        if (!isDigestString(payload.planDigest)) {
+          return {
+            ok: false,
+            message: 'thread.head.advanced.planDigest must be a sha256 digest',
+          };
+        }
+        planDigest = payload.planDigest;
+      }
+      if (payload.plan !== undefined) {
+        const normalizedPlan = normalizeSuccessionPlan(payload.plan, 'thread.head.advanced.plan');
+        if (!normalizedPlan.ok) return normalizedPlan;
+        plan = normalizedPlan.plan;
+      }
       return {
         ok: true,
         kind,
@@ -854,6 +1257,8 @@ function normalizePayload(kind: unknown, payload: unknown): NormalizedPayloadRes
           successionId: payload.successionId,
           fromSessionId: payload.fromSessionId,
           toSessionId: payload.toSessionId,
+          ...(planDigest === undefined ? {} : { planDigest }),
+          ...(plan === undefined ? {} : { plan }),
         },
       };
     }
@@ -1461,28 +1866,17 @@ function normalizePayload(kind: unknown, payload: unknown): NormalizedPayloadRes
       if (!isNonEmptyString(payload.kind)) {
         return { ok: false, message: 'block.committed.kind must be a non-empty string' };
       }
-      if (!Array.isArray(payload.derivedFrom)) {
-        return { ok: false, message: 'block.committed.derivedFrom must be an array' };
-      }
-      const derivedFrom: string[] = [];
-      const seenSources = new Set<string>();
-      for (let index = 0; index < payload.derivedFrom.length; index++) {
-        const source = payload.derivedFrom[index];
-        if (!isNonEmptyString(source)) {
-          return {
-            ok: false,
-            message: `block.committed.derivedFrom[${index}] must be a non-empty string`,
-          };
-        }
-        if (seenSources.has(source)) {
-          return {
-            ok: false,
-            message: `block.committed.derivedFrom contains duplicate blockId "${source}"`,
-          };
-        }
-        seenSources.add(source);
-        derivedFrom.push(source);
-      }
+      const derived = normalizeDerivedFrom(payload.derivedFrom, 'block.committed.derivedFrom');
+      if (!derived.ok) return derived;
+      const message = normalizeBlockMessage(payload.message, 'block.committed.message');
+      if (!message.ok) return message;
+      const ruleError = assertBlockKindSourceRule(
+        payload.kind,
+        derived.derivedFrom,
+        message.message.role,
+        'block.committed',
+      );
+      if (ruleError !== null) return { ok: false, message: ruleError };
       return {
         ok: true,
         kind,
@@ -1491,29 +1885,8 @@ function normalizePayload(kind: unknown, payload: unknown): NormalizedPayloadRes
           sourceSessionId: payload.sourceSessionId,
           producer: payload.producer,
           kind: payload.kind,
-          derivedFrom,
-        },
-      };
-    }
-    case 'block.retired': {
-      if (!isNonEmptyString(payload.blockId)) {
-        return { ok: false, message: 'block.retired.blockId must be a non-empty string' };
-      }
-      if (
-        typeof payload.status !== 'string'
-        || !CONTEXT_BLOCK_RETIRE_STATUSES.includes(payload.status as ContextBlockRetireStatus)
-      ) {
-        return {
-          ok: false,
-          message: `block.retired.status must be one of ${CONTEXT_BLOCK_RETIRE_STATUSES.join(', ')}`,
-        };
-      }
-      return {
-        ok: true,
-        kind,
-        payload: {
-          blockId: payload.blockId,
-          status: payload.status as ContextBlockRetireStatus,
+          derivedFrom: derived.derivedFrom,
+          message: message.message,
         },
       };
     }
@@ -1557,16 +1930,30 @@ function payloadSignature(kind: ThreadEventKind, payload: unknown): string {
       const value = normalized.payload as SuccessionRequestedPayload;
       return JSON.stringify([value.successionId, value.candidateSessionId]);
     }
-    case 'session.successor.prepared':
-    case 'session.successor.ready': {
-      const value = normalized.payload as
-        | SessionSuccessorPreparedPayload
-        | SessionSuccessorReadyPayload;
+    case 'session.successor.prepared': {
+      const value = normalized.payload as SessionSuccessorPreparedPayload;
       return JSON.stringify([value.successionId, value.candidateSessionId]);
     }
+    case 'session.successor.ready': {
+      const value = normalized.payload as SessionSuccessorReadyPayload;
+      const plan = (normalized.payload as { readonly plan?: NormalizedSuccessionPlan }).plan;
+      return JSON.stringify([
+        value.successionId,
+        value.candidateSessionId,
+        plan === undefined ? null : plan,
+      ]);
+    }
     case 'thread.head.advanced': {
-      const value = normalized.payload as ThreadHeadAdvancedPayload;
-      return JSON.stringify([value.successionId, value.fromSessionId, value.toSessionId]);
+      const value = normalized.payload as ThreadHeadAdvancedPayload & {
+        readonly plan?: NormalizedSuccessionPlan;
+      };
+      return JSON.stringify([
+        value.successionId,
+        value.fromSessionId,
+        value.toSessionId,
+        value.planDigest ?? null,
+        value.plan ?? null,
+      ]);
     }
     case 'succession.failed': {
       const value = normalized.payload as SuccessionFailedPayload;
@@ -1731,11 +2118,8 @@ function payloadSignature(kind: ThreadEventKind, payload: unknown): string {
         value.producer,
         value.kind,
         value.derivedFrom,
+        value.message,
       ]);
-    }
-    case 'block.retired': {
-      const value = normalized.payload as BlockRetiredPayload;
-      return JSON.stringify([value.blockId, value.status]);
     }
     case 'thread.archived':
       return '{}';
@@ -2267,6 +2651,225 @@ function applyCompositionRevisionRolledBack(
   return { ok: true };
 }
 
+/** 指定 Session 在某个已提交前缀处的有序块序列；Session 尚未出现或未创建为 head 时返回 null。 */
+export function resolveSessionArrangementBlockIds(
+  state: ThreadEventFoldState,
+  sessionId: string,
+  prefix: number,
+): readonly string[] | null {
+  const arrangement = state.arrangements.get(sessionId);
+  if (!arrangement || prefix < arrangement.initialPosition) return null;
+  const ids = [...arrangement.initialBlockIds];
+  for (const entry of arrangement.appended) {
+    if (entry.position <= prefix) ids.push(entry.blockId);
+  }
+  return ids;
+}
+
+/** 某个已提交前缀处的权威 head Session（首个 thread.created 事实后为初始 Session）。 */
+export function headSessionAtPrefix(state: ThreadEventFoldState, prefix: number): string | null {
+  let head: string | null = null;
+  for (const entry of state.sessionTimeline) {
+    if (entry.position <= prefix) head = entry.sessionId;
+    else break;
+  }
+  return head;
+}
+
+function currentArrangementBlockIds(state: ThreadEventFoldState, sessionId: string): string[] {
+  const ids = resolveSessionArrangementBlockIds(state, sessionId, Number.MAX_SAFE_INTEGER);
+  return ids === null ? [] : [...ids];
+}
+
+/**
+ * 校验一条有序消息序列的工具调用 / 结果配对。
+ *
+ * - 工具结果必须匹配尚未闭合的调用；孤立结果、重复结果或错配 ID 均拒绝；
+ * - 若有未闭合调用，其后只能继续追加匹配结果（允许活动阶段未完成尾部）；
+ *   候选编排与决策请求位置必须闭合，不能把未闭合调用发给模型。
+ */
+function validateBlockToolStructure(
+  messages: readonly BlockMessage[],
+  allowOpenTail: boolean,
+): string | null {
+  const pending = new Set<string>();
+  const knownCallIds = new Set<string>();
+  for (let index = 0; index < messages.length; index++) {
+    const message = messages[index];
+    if (!message) continue;
+    const toolCalls = message.role === 'assistant' && Array.isArray(message.toolCalls)
+      ? message.toolCalls
+      : [];
+    if (toolCalls.length > 0) {
+      if (pending.size > 0) {
+        return `message[${index}] starts new tool calls while calls [${[...pending].join(', ')}] are still open`;
+      }
+      for (const call of toolCalls) {
+        if (knownCallIds.has(call.id)) {
+          return `message[${index}] reuses tool callId "${call.id}"`;
+        }
+        knownCallIds.add(call.id);
+        pending.add(call.id);
+      }
+      continue;
+    }
+    if (message.role === 'tool') {
+      const callId = message.toolCallId;
+      if (!callId || !pending.has(callId)) {
+        return `message[${index}] tool result "${String(callId)}" does not match an open tool call`;
+      }
+      pending.delete(callId);
+      continue;
+    }
+    if (pending.size > 0) {
+      return `message[${index}] (${message.role}) follows open tool calls [${[...pending].join(', ')}]`;
+    }
+  }
+  if (pending.size > 0 && !allowOpenTail) {
+    return `unclosed tool call(s) [${[...pending].join(', ')}]`;
+  }
+  return null;
+}
+
+type FrozenBlockMessageResult =
+  | { readonly ok: true; readonly message: BlockMessage }
+  | {
+      readonly ok: false;
+      readonly reason: ThreadEventRejectionReason;
+      readonly message: string;
+    };
+
+function cloneFrozenBlockMessage(message: BlockMessage, where: string): FrozenBlockMessageResult {
+  const cloned = cloneJsonValue(message);
+  if (!cloned.ok) {
+    return {
+      ok: false,
+      reason: 'invalid_event',
+      message: `${where} message is not a valid JSON value: ${cloned.message}`,
+    };
+  }
+  return {
+    ok: true,
+    message: deepFreezeValue(cloned.value) as BlockMessage,
+  };
+}
+
+type ResolvedSuccessionPlan =
+  | {
+      readonly ok: true;
+      readonly sequence: readonly string[];
+      readonly newBlocks: readonly NewContextBlockInput[];
+      readonly newBlockMessages: ReadonlyMap<string, BlockMessage>;
+    }
+  | {
+      readonly ok: false;
+      readonly reason: ThreadEventRejectionReason;
+      readonly message: string;
+    };
+
+/**
+ * 解析并校验接续方案：选择、重排、省略历史块并可在任意位置引入新块；
+ * 每块每代至多引用一次，来源只指向本 Thread 已提交更早块，最终序列工具结构闭合。
+ */
+function resolveSuccessionPlanForState(
+  state: ThreadEventFoldState,
+  plan: NormalizedSuccessionPlan,
+  where: string,
+): ResolvedSuccessionPlan {
+  const newBlocks = plan.newBlocks;
+  const newBlockById = new Map<string, NewContextBlockInput>();
+  for (const block of newBlocks) {
+    if (state.contextBlockIds.has(block.blockId)) {
+      return {
+        ok: false,
+        reason: 'block_conflict',
+        message: `${where} plan reuses existing blockId "${block.blockId}"`,
+      };
+    }
+    if (newBlockById.has(block.blockId)) {
+      return {
+        ok: false,
+        reason: 'block_conflict',
+        message: `${where} plan contains duplicate new blockId "${block.blockId}"`,
+      };
+    }
+    newBlockById.set(block.blockId, block);
+    for (const source of block.derivedFrom) {
+      if (!state.contextBlockIds.has(source)) {
+        return {
+          ok: false,
+          reason: 'block_source_missing',
+          message: `${where} new block "${block.blockId}" derives from "${source}", which is not an earlier committed block in this thread (cross-thread and same-plan sources are not allowed)`,
+        };
+      }
+    }
+  }
+
+  const parentSequence = currentArrangementBlockIds(state, state.headSessionId);
+  let sequence: string[];
+  if (plan.orderedBlockIds === undefined) {
+    sequence = [...parentSequence, ...newBlocks.map((block) => block.blockId)];
+  } else {
+    sequence = [...plan.orderedBlockIds];
+    for (const blockId of newBlockById.keys()) {
+      if (!sequence.includes(blockId)) {
+        return {
+          ok: false,
+          reason: 'invalid_event',
+          message: `${where} plan new block "${blockId}" is not referenced by orderedBlockIds`,
+        };
+      }
+    }
+    for (const blockId of sequence) {
+      if (!state.contextBlockIds.has(blockId) && !newBlockById.has(blockId)) {
+        return {
+          ok: false,
+          reason: 'block_not_found',
+          message: `${where} plan references unknown block "${blockId}"`,
+        };
+      }
+    }
+  }
+
+  const messages: BlockMessage[] = [];
+  const newBlockMessages = new Map<string, BlockMessage>();
+  for (const blockId of sequence) {
+    const existing = state.contextBlocksById.get(blockId);
+    if (existing) {
+      messages.push(existing.message);
+      continue;
+    }
+    const introduced = newBlockById.get(blockId);
+    if (!introduced) {
+      return {
+        ok: false,
+        reason: 'block_not_found',
+        message: `${where} plan references unknown block "${blockId}"`,
+      };
+    }
+    const frozen = cloneFrozenBlockMessage(introduced.message, where);
+    if (!frozen.ok) return frozen;
+    const message = frozen.message;
+    newBlockMessages.set(blockId, message);
+    messages.push(message);
+  }
+
+  const toolError = validateBlockToolStructure(messages, false);
+  if (toolError !== null) {
+    return {
+      ok: false,
+      reason: 'block_tool_structure_invalid',
+      message: `${where} succession candidate has invalid tool structure: ${toolError}`,
+    };
+  }
+  return {
+    ok: true,
+    sequence,
+    newBlocks,
+    newBlockMessages,
+  };
+}
+
 function applyBlockCommitted(
   state: ThreadEventFoldState,
   value: BlockCommittedPayload,
@@ -2295,46 +2898,107 @@ function applyBlockCommitted(
       };
     }
   }
-  state.contextBlockIds.add(value.blockId);
-  state.contextBlocks.push({
+  const arrangement = state.arrangements.get(state.headSessionId);
+  if (!arrangement) {
+    return {
+      ok: false,
+      reason: 'invalid_event',
+      message: `${where} head session "${state.headSessionId}" has no arrangement`,
+    };
+  }
+  const currentIds = currentArrangementBlockIds(state, state.headSessionId);
+  const messages: BlockMessage[] = [];
+  for (const blockId of currentIds) {
+    const block = state.contextBlocksById.get(blockId);
+    if (!block) {
+      return {
+        ok: false,
+        reason: 'block_not_found',
+        message: `${where} session arrangement references missing block "${blockId}"`,
+      };
+    }
+    messages.push(block.message);
+  }
+  messages.push(value.message);
+  const toolError = validateBlockToolStructure(messages, true);
+  if (toolError !== null) {
+    return {
+      ok: false,
+      reason: 'block_tool_structure_invalid',
+      message: `${where} block "${value.blockId}" has invalid tool structure: ${toolError}`,
+    };
+  }
+  const frozenMessage = cloneFrozenBlockMessage(value.message, where);
+  if (!frozenMessage.ok) return frozenMessage;
+  const message = frozenMessage.message;
+  const block: ContextBlockFoldState = Object.freeze({
     blockId: value.blockId,
     sourceSessionId: value.sourceSessionId,
     producer: value.producer,
     kind: value.kind,
-    derivedFrom: [...value.derivedFrom],
-    status: 'retained',
+    derivedFrom: Object.freeze([...value.derivedFrom]),
+    message,
+  });
+  state.contextBlockIds.add(value.blockId);
+  state.contextBlocks.push(block);
+  state.contextBlocksById.set(value.blockId, block);
+  arrangement.appended.push({
+    blockId: value.blockId,
+    position: state.eventIds.size + 1,
   });
   return { ok: true };
 }
 
-function applyBlockRetired(
+function applySuccessionPlanReady(
   state: ThreadEventFoldState,
-  value: BlockRetiredPayload,
+  value: SessionSuccessorReadyPayload,
   where: string,
 ): ApplyStateResult {
   if (state.runtimeStatus !== 'running') {
     return {
       ok: false,
       reason: 'runtime_not_running',
-      message: `${where} cannot retire a block while runtime is stopped`,
+      message: `${where} marks successor ready while runtime is stopped`,
     };
   }
-  const block = state.contextBlocks.find((candidate) => candidate.blockId === value.blockId);
-  if (!block) {
+  const active = state.succession;
+  if (active === null) {
     return {
       ok: false,
-      reason: 'block_not_found',
-      message: `${where} retires unknown block "${value.blockId}"`,
+      reason: 'succession_not_active',
+      message: `${where} marks successor ready without an active succession`,
     };
   }
-  if (block.status !== 'retained') {
+  if (
+    active.successionId !== value.successionId
+    || active.candidateSessionId !== value.candidateSessionId
+  ) {
     return {
       ok: false,
-      reason: 'block_state_conflict',
-      message: `${where} cannot retire block "${value.blockId}" while it is "${block.status}"`,
+      reason: 'succession_mismatch',
+      message: `${where} does not match active succession "${active.successionId}"`,
     };
   }
-  block.status = value.status;
+  if (active.phase === 'ready') {
+    return {
+      ok: false,
+      reason: 'succession_phase_conflict',
+      message: `${where} repeats successor ready for an already ready candidate`,
+    };
+  }
+  const normalizedPlan = (value as SessionSuccessorReadyPayload & {
+    readonly plan?: NormalizedSuccessionPlan;
+  }).plan;
+  if (normalizedPlan !== undefined) {
+    const resolved = resolveSuccessionPlanForState(state, normalizedPlan, where);
+    if (!resolved.ok) return resolved;
+    active.plan = normalizedPlan;
+    active.planDigest = planDigestOf(normalizedPlan);
+  } else {
+    active.plan = null;
+    active.planDigest = null;
+  }
+  active.phase = 'ready';
   return { ok: true };
 }
 
@@ -2347,23 +3011,54 @@ function applyDecisionRecorded(
   const authority = checkRuntimeBoundAuthority(state, value.generation, value.sessionId, where);
   if (!authority.ok) return authority;
   const ledgerLength = state.eventIds.size;
-  if (value.contextPrefix !== ledgerLength) {
-    return {
-      ok: false,
-      reason: 'decision_context_prefix_mismatch',
-      message: `${where} records decision contextPrefix ${value.contextPrefix}, ledger length is ${ledgerLength}`,
-    };
-  }
-  // 一旦 Thread 使用消息块，决策必须能从前缀重建出非空可见 surface（TLA Decide 守卫）。
-  // 未使用消息块的 Feature 状态切片决策仍保持原有契约兼容。
   if (
-    state.contextBlocks.length > 0
-    && !state.contextBlocks.some((block) => block.status === 'retained')
+    !isPositiveInteger(value.contextPrefix)
+    || value.contextPrefix > ledgerLength
   ) {
     return {
       ok: false,
-      reason: 'decision_context_surface_empty',
-      message: `${where} records a decision with no retained context block in the prefix`,
+      reason: 'decision_context_prefix_mismatch',
+      message: `${where} records decision contextPrefix ${describeValue(value.contextPrefix)}, committed ledger length is ${ledgerLength}`,
+    };
+  }
+  const headAtPrefix = headSessionAtPrefix(state, value.contextPrefix);
+  if (headAtPrefix !== value.sessionId) {
+    return {
+      ok: false,
+      reason: 'decision_context_prefix_mismatch',
+      message: `${where} decision session "${value.sessionId}" is not the head session "${String(headAtPrefix)}" at contextPrefix ${value.contextPrefix}`,
+    };
+  }
+  const arrangementIds = resolveSessionArrangementBlockIds(
+    state,
+    value.sessionId,
+    value.contextPrefix,
+  );
+  if (arrangementIds === null) {
+    return {
+      ok: false,
+      reason: 'decision_context_prefix_mismatch',
+      message: `${where} decision session "${value.sessionId}" has no arrangement at contextPrefix ${value.contextPrefix}`,
+    };
+  }
+  const decisionMessages: BlockMessage[] = [];
+  for (const blockId of arrangementIds) {
+    const block = state.contextBlocksById.get(blockId);
+    if (!block) {
+      return {
+        ok: false,
+        reason: 'block_not_found',
+        message: `${where} decision context references missing block "${blockId}"`,
+      };
+    }
+    decisionMessages.push(block.message);
+  }
+  const decisionToolError = validateBlockToolStructure(decisionMessages, false);
+  if (decisionToolError !== null) {
+    return {
+      ok: false,
+      reason: 'block_tool_structure_invalid',
+      message: `${where} decision context has invalid tool structure: ${decisionToolError}`,
     };
   }
   if (state.decisionIds.has(value.decisionId)) {
@@ -2556,6 +3251,8 @@ function applyPayloadToState(
         successionId: value.successionId,
         candidateSessionId: value.candidateSessionId,
         phase: 'preparing',
+        plan: null,
+        planDigest: null,
       };
       return { ok: true };
     }
@@ -2597,44 +3294,12 @@ function applyPayloadToState(
       return { ok: true };
     }
     case 'session.successor.ready': {
-      const value = payload as SessionSuccessorReadyPayload;
-      if (state.runtimeStatus !== 'running') {
-        return {
-          ok: false,
-          reason: 'runtime_not_running',
-          message: `${where} marks successor ready while runtime is stopped`,
-        };
-      }
-      const active = state.succession;
-      if (active === null) {
-        return {
-          ok: false,
-          reason: 'succession_not_active',
-          message: `${where} marks successor ready without an active succession`,
-        };
-      }
-      if (
-        active.successionId !== value.successionId
-        || active.candidateSessionId !== value.candidateSessionId
-      ) {
-        return {
-          ok: false,
-          reason: 'succession_mismatch',
-          message: `${where} does not match active succession "${active.successionId}"`,
-        };
-      }
-      if (active.phase === 'ready') {
-        return {
-          ok: false,
-          reason: 'succession_phase_conflict',
-          message: `${where} repeats successor ready for an already ready candidate`,
-        };
-      }
-      active.phase = 'ready';
-      return { ok: true };
+      return applySuccessionPlanReady(state, payload as SessionSuccessorReadyPayload, where);
     }
     case 'thread.head.advanced': {
-      const value = payload as ThreadHeadAdvancedPayload;
+      const value = payload as ThreadHeadAdvancedPayload & {
+        readonly plan?: NormalizedSuccessionPlan;
+      };
       if (state.runtimeStatus !== 'running') {
         return {
           ok: false,
@@ -2671,6 +3336,7 @@ function applyPayloadToState(
       if (
         value.toSessionId === state.headSessionId
         || state.historicalSessionIds.has(value.toSessionId)
+        || state.arrangements.has(value.toSessionId)
       ) {
         return {
           ok: false,
@@ -2678,6 +3344,78 @@ function applyPayloadToState(
           message: `${where} cannot resurrect session "${value.toSessionId}" as head`,
         };
       }
+      if (active.plan === null) {
+        if (value.planDigest !== undefined || value.plan !== undefined) {
+          return {
+            ok: false,
+            reason: 'succession_plan_conflict',
+            message: `${where} confirms a plan that was not ready-confirmed for succession "${active.successionId}"`,
+          };
+        }
+      } else {
+        // 未携带确认信息时默认发布就绪已确认方案；携带时必须是同一方案/摘要。
+        if (value.planDigest !== undefined && value.planDigest !== active.planDigest) {
+          return {
+            ok: false,
+            reason: 'succession_plan_conflict',
+            message: `${where} confirms planDigest ${value.planDigest}, ready plan digest is ${String(active.planDigest)}`,
+          };
+        }
+        if (value.plan !== undefined) {
+          if (planDigestOf(value.plan) !== active.planDigest) {
+            return {
+              ok: false,
+              reason: 'succession_plan_conflict',
+              message: `${where} publishes a plan different from the ready-confirmed plan`,
+            };
+          }
+          if (canonicalJsonText(value.plan) !== canonicalJsonText(active.plan)) {
+            return {
+              ok: false,
+              reason: 'succession_plan_conflict',
+              message: `${where} publishes a plan different from the ready-confirmed plan`,
+            };
+          }
+        }
+      }
+      const resolved = active.plan === null
+        ? {
+            ok: true as const,
+            sequence: currentArrangementBlockIds(state, state.headSessionId),
+            newBlocks: [] as readonly NewContextBlockInput[],
+            newBlockMessages: new Map<string, BlockMessage>(),
+          }
+        : resolveSuccessionPlanForState(state, active.plan, where);
+      if (!resolved.ok) return resolved;
+      for (const block of resolved.newBlocks) {
+        const message = resolved.newBlockMessages.get(block.blockId);
+        if (!message) {
+          return {
+            ok: false,
+            reason: 'invalid_event',
+            message: `${where} resolved new block "${block.blockId}" has no frozen message`,
+          };
+        }
+        const foldBlock: ContextBlockFoldState = Object.freeze({
+          blockId: block.blockId,
+          sourceSessionId: active.candidateSessionId,
+          producer: block.producer,
+          kind: block.kind,
+          derivedFrom: Object.freeze([...block.derivedFrom]),
+          message,
+        });
+        state.contextBlockIds.add(block.blockId);
+        state.contextBlocks.push(foldBlock);
+        state.contextBlocksById.set(block.blockId, foldBlock);
+      }
+      const position = state.eventIds.size + 1;
+      state.arrangements.set(value.toSessionId, {
+        sessionId: value.toSessionId,
+        initialBlockIds: Object.freeze([...resolved.sequence]),
+        initialPosition: position,
+        appended: [],
+      });
+      state.sessionTimeline.push({ position, sessionId: value.toSessionId });
       state.historicalSessionIds.add(state.headSessionId);
       state.headSessionId = value.toSessionId;
       state.succession = null;
@@ -3102,9 +3840,6 @@ function applyPayloadToState(
     }
     case 'block.committed': {
       return applyBlockCommitted(state, payload as BlockCommittedPayload, where);
-    }
-    case 'block.retired': {
-      return applyBlockRetired(state, payload as BlockRetiredPayload, where);
     }
     case 'thread.archived': {
       state.archived = true;

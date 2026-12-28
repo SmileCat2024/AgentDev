@@ -6,8 +6,8 @@
  */
 
 import type {
+  BlockMessage,
   CompositionRevisionSpec,
-  ContextBlockRetireStatus,
   EventEnvelope,
   FeatureStateSource,
   FeatureStateVersionRef,
@@ -19,6 +19,7 @@ import type {
   RuntimeStoppedPayload,
   SessionSuccessorPreparedPayload,
   SessionSuccessorReadyPayload,
+  SuccessionArrangementPlan,
   SuccessionFailedPayload,
   SuccessionProjection,
   SuccessionRequestedPayload,
@@ -132,11 +133,16 @@ export function successorPrepared(
 }
 
 export function successorReady(
-  options: RequestOptions & { successionId: string; candidateSessionId: string },
+  options: RequestOptions & {
+    successionId: string;
+    candidateSessionId: string;
+    plan?: SuccessionArrangementPlan;
+  },
 ): ThreadEventCommitRequest {
   const payload: SessionSuccessorReadyPayload = {
     successionId: options.successionId,
     candidateSessionId: options.candidateSessionId,
+    ...(options.plan === undefined ? {} : { plan: options.plan }),
   };
   return buildRequest(
     options,
@@ -150,12 +156,16 @@ export function headAdvanced(
     successionId: string;
     fromSessionId: string;
     toSessionId: string;
+    planDigest?: string;
+    plan?: SuccessionArrangementPlan;
   },
 ): ThreadEventCommitRequest {
   const payload: ThreadHeadAdvancedPayload = {
     successionId: options.successionId,
     fromSessionId: options.fromSessionId,
     toSessionId: options.toSessionId,
+    ...(options.planDigest === undefined ? {} : { planDigest: options.planDigest }),
+    ...(options.plan === undefined ? {} : { plan: options.plan }),
   };
   return buildRequest(options, 'thread.head.advanced', payload as unknown as Record<string, unknown>);
 }
@@ -311,6 +321,28 @@ export function decisionRecorded(
   });
 }
 
+export function blockMessage(options: {
+  readonly role?: BlockMessage['role'];
+  readonly content?: unknown;
+  readonly kind?: string;
+  readonly blockId?: string;
+  readonly extra?: Record<string, unknown>;
+} = {}): BlockMessage {
+  const kind = options.kind ?? 'original';
+  const role =
+    options.role
+    ?? (kind === 'assistant' || kind === 'model-output'
+      ? 'assistant'
+      : kind === 'system' || kind === 'summary' || kind === 'folded' || kind === 'replacement'
+        ? 'system'
+        : 'user');
+  return {
+    role,
+    content: options.content ?? `content:${options.blockId ?? 'block'}`,
+    ...(options.extra ?? {}),
+  };
+}
+
 export function blockCommitted(
   options: RequestOptions & {
     blockId: string;
@@ -318,6 +350,10 @@ export function blockCommitted(
     producer?: string;
     kind?: string;
     derivedFrom?: readonly string[];
+    message?: BlockMessage;
+    content?: unknown;
+    role?: BlockMessage['role'];
+    extra?: Record<string, unknown>;
   },
 ): ThreadEventCommitRequest {
   return buildRequest(options, 'block.committed', {
@@ -326,18 +362,15 @@ export function blockCommitted(
     producer: options.producer ?? 'producer-a',
     kind: options.kind ?? 'original',
     derivedFrom: (options.derivedFrom ?? []).slice(),
-  });
-}
-
-export function blockRetired(
-  options: RequestOptions & {
-    blockId: string;
-    status: ContextBlockRetireStatus;
-  },
-): ThreadEventCommitRequest {
-  return buildRequest(options, 'block.retired', {
-    blockId: options.blockId,
-    status: options.status,
+    message:
+      options.message
+      ?? blockMessage({
+        role: options.role,
+        content: options.content,
+        kind: options.kind,
+        blockId: options.blockId,
+        extra: options.extra,
+      }),
   });
 }
 

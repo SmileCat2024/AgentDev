@@ -92,9 +92,19 @@ export function threadCreated(
 }
 
 export function inputAccepted(
-  options: RequestOptions & { inputId: string },
+  options: RequestOptions & {
+    inputId: string;
+    text?: string;
+    metadata?: Record<string, unknown>;
+    turnKind?: InputAcceptedPayload['turnKind'];
+  },
 ): ThreadEventCommitRequest {
-  const payload: InputAcceptedPayload = { inputId: options.inputId };
+  const payload: InputAcceptedPayload = {
+    inputId: options.inputId,
+    text: options.text ?? `text:${options.inputId}`,
+    ...(options.metadata === undefined ? {} : { metadata: options.metadata }),
+    ...(options.turnKind === undefined ? {} : { turnKind: options.turnKind }),
+  };
   return buildRequest(options, 'input.accepted', payload as unknown as Record<string, unknown>);
 }
 
@@ -852,7 +862,7 @@ export function runValidHistory(script: HistoryScript): HistoryRun {
       }
       case 'accept': {
         if (acceptedInputIds.has(action.inputId)) break;
-        commitAccepted(nextRequest('input.accepted', { inputId: action.inputId }, 'input'));
+        commitAccepted(nextRequest('input.accepted', { inputId: action.inputId, text: `text:${action.inputId}` }, 'input'));
         acceptedInputIds.add(action.inputId);
         pendingInputIds.push(action.inputId);
         branches.accept += 1;

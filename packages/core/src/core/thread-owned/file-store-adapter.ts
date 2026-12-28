@@ -59,8 +59,8 @@ export interface FileThreadStoreLayout {
 
 /** 存储根格式标记文件名（位于存储根，不进入任何 Thread 目录）。 */
 export const THREAD_STORE_ROOT_MARKER_FILE = 'storage-root.json';
-/** 当前 Thread-Owned 文件存储根格式代际（WO-14 升级：不可变块正文与 Session 编排）。 */
-export const THREAD_STORE_ROOT_FORMAT_GENERATION = 2;
+/** 当前 Thread-Owned 文件存储根格式代际（WO-15 恢复边界：输入块追加当前 Session）。 */
+export const THREAD_STORE_ROOT_FORMAT_GENERATION = 4;
 const ROOT_MARKER_KEYS = ['formatGeneration'] as const;
 const ROOT_MARKER_KEY_PATTERN = /"formatGeneration"\s*:/g;
 const ROOT_MARKER_TMP_PATTERN = /^\.storage-root\.json\.[0-9]+-[0-9a-f-]+\.tmp$/;
@@ -79,7 +79,7 @@ const FACT_KEYS = [
 ] as const;
 const PAYLOAD_KEYS: Record<ThreadEventKind, readonly string[]> = {
   'thread.created': ['initialSessionId', 'generation'],
-  'input.accepted': ['inputId'],
+  'input.accepted': ['inputId', 'text'],
   'input.consumed': ['inputId', 'sessionId'],
   'succession.requested': ['successionId', 'candidateSessionId'],
   'session.successor.prepared': ['successionId', 'candidateSessionId'],
@@ -162,6 +162,7 @@ const PAYLOAD_KEYS: Record<ThreadEventKind, readonly string[]> = {
     'generation',
   ],
   'block.committed': ['blockId', 'sourceSessionId', 'producer', 'kind', 'derivedFrom', 'message'],
+  'block.appended': ['blockId', 'sessionId'],
   'thread.archived': [],
 };
 const SNAPSHOT_KEYS = ['formatVersion', 'threadId', 'through', 'prefixDigest', 'state', 'digest'] as const;
@@ -599,6 +600,9 @@ function buildSnapshotFile(snapshot: ThreadProjectionSnapshot): SnapshotFile {
 }
 
 const THREAD_CREATED_BRANCH_KEYS = ['initialSessionId', 'generation', 'branchOf'] as const;
+const INPUT_ACCEPTED_METADATA_KEYS = ['inputId', 'text', 'metadata'] as const;
+const INPUT_ACCEPTED_TURN_KIND_KEYS = ['inputId', 'text', 'turnKind'] as const;
+const INPUT_ACCEPTED_ALL_KEYS = ['inputId', 'text', 'metadata', 'turnKind'] as const;
 const SUCCESSOR_READY_PLAN_KEYS = ['successionId', 'candidateSessionId', 'plan'] as const;
 const HEAD_ADVANCED_BASE_KEYS = ['successionId', 'fromSessionId', 'toSessionId'] as const;
 const HEAD_ADVANCED_DIGEST_KEYS = [
@@ -630,6 +634,17 @@ function storedPayloadShapeError(kind: ThreadEventKind, payload: Record<string, 
       return null;
     }
     return 'stored payload for thread.created has unexpected or missing fields';
+  }
+  if (kind === 'input.accepted') {
+    if (
+      hasExactKeys(payload, PAYLOAD_KEYS['input.accepted'])
+      || hasExactKeys(payload, INPUT_ACCEPTED_METADATA_KEYS)
+      || hasExactKeys(payload, INPUT_ACCEPTED_TURN_KIND_KEYS)
+      || hasExactKeys(payload, INPUT_ACCEPTED_ALL_KEYS)
+    ) {
+      return null;
+    }
+    return 'stored payload for input.accepted has unexpected or missing fields';
   }
   if (kind === 'session.successor.ready') {
     if (

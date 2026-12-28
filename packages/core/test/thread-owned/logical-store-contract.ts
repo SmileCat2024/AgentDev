@@ -109,7 +109,7 @@ export function registerLogicalStoreContract(
             ...acceptRequest,
             eventId: 'e-conflict',
             expectedPosition: 3,
-            payload: { inputId: 'in-different' },
+            payload: { inputId: 'in-different', text: 'different' },
           }),
         ).toMatchObject({ status: 'rejected', reason: 'idempotency_conflict' });
 

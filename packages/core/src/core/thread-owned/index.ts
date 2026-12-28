@@ -19,6 +19,8 @@ export {
 } from './contract.js';
 
 export {
+  compileBlockMessage,
+  compileSessionMessages,
   projectContextBlockRole,
   projectContextBlocks,
   projectSessionSurface,
@@ -26,6 +28,7 @@ export {
   rebuildSessionSurfaceFor,
   rebuildSurface,
 } from './message-blocks.js';
+export type { CompileSessionMessagesOptions } from './message-blocks.js';
 
 export { ThreadBindings, projectBindings } from './bindings.js';
 export type {
@@ -192,6 +195,7 @@ export type {
   BindingResultReceivedPayload,
   BindingsProjection,
   BindingStatus,
+  BlockAppendedPayload,
   BlockCommittedPayload,
   BlockImage,
   BlockMessage,

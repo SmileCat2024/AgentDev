@@ -724,11 +724,34 @@ describe('WO-08 V6 long-chain process scenarios', () => {
         expect(recoveredCall.response).toBe('recovered model final');
         expect(recoveryLlm.requests).toHaveLength(1);
         const requestMessages = recoveryLlm.requests[0]!.messages;
-        expect(toolMessagesOf(requestMessages)).toHaveLength(0);
+        const requestToolMessages = toolMessagesOf(requestMessages);
         const requestText = requestMessages.map((message) => message.content).join('\n');
         expect(requestText).toContain('after recovery');
-        expect(requestText).not.toContain(effectDigestFor('effect-1'));
-        expect(requestText).not.toContain('controlled_effect');
+        // Thread-Owned 恢复：已提交的调用块与真实结果块按账本重放；结果尚未提交的
+        // 窗口只允许以显式“未知/结果不可用、未重做”占位闭合工具结构。
+        expect(requestToolMessages).toHaveLength(1);
+        expect(
+          requestMessages.some(
+            (message) =>
+              message.role === 'assistant'
+              && Array.isArray(message.toolCalls)
+              && message.toolCalls.some((call) => call.name === 'controlled_effect'),
+          ),
+        ).toBe(true);
+        const requestToolEnvelope = JSON.parse(requestToolMessages[0]!.content) as {
+          success?: boolean;
+          result?: unknown;
+          error?: unknown;
+        };
+        if (testCase.phase === 'before-delivery' || testCase.phase === 'after-delivery') {
+          expect(requestToolEnvelope.success).toBe(true);
+          expect(JSON.stringify(requestToolEnvelope.result)).toContain('effect-1');
+          expect(requestText).toContain(effectDigestFor('effect-1'));
+        } else {
+          expect(requestToolEnvelope.success).toBe(false);
+          expect(requestText).not.toContain(effectDigestFor('effect-1'));
+          expect(requestText).not.toContain('host worker done');
+        }
         const latestDecision = (await store.readDecisions(threadId)).decisions.at(-1)!;
         expect(latestDecision).toMatchObject({
           sessionId,
@@ -744,7 +767,8 @@ describe('WO-08 V6 long-chain process scenarios', () => {
 
       // 显式交付与幂等保护：已有结果与模型已收到分离，同一调用不重做副作用。
       const storedBeforeDeliver = (await store.readCommittedPrefix(threadId)).length;
-      if (afterReconcileOutcome.calls[0]!.status === 'stored') {
+      const beforeDeliverOutcome = projectToolOutcomes(await store.readCommittedPrefix(threadId));
+      if (beforeDeliverOutcome.calls[0]!.status === 'stored') {
         const delivered = await runtime3.deliverToolResult(
           callId,
           meta(`v63-${testCase.phase}-deliver`),
@@ -993,14 +1017,16 @@ describe('WO-08 V6 long-chain process scenarios', () => {
     expect((await beforeReqStore.readCommittedPrefix(beforeReqThread)).length).toBe(
       beforeReqPrefixAfterRecover.length,
     );
-    // 新代恢复宿主下一步模型请求不包含旧结果，stored 不会被伪装为 delivered。
+    // 新代恢复宿主按已提交块重放结果；只有下一次模型请求成功取得响应后才确认 delivered，
+    // 崩溃当下仍保持 stored，且旧结果不会触发副作用重做。
+    const beforeReqLlm = new RecordingLLM([finalStep('after before-request crash')]);
     const beforeReqRecoveryHost = await assembleThreadHost({
       store: beforeReqStore,
       threadId: beforeReqThread,
       sessionId: 's0',
       generation: 2,
       features: [new FileEffectToolFeature({ effectDir: beforeReqEffects }), new StepStartGateFeature()],
-      llm: new RecordingLLM([finalStep('after before-request crash')]),
+      llm: beforeReqLlm,
       idFactory: (prefix) => `v63-before-req-recover-${prefix}`,
       config: { name: 'wo08-v63-before-req', workspaceDir: beforeReqWitness, projectRoot: beforeReqWitness },
     });
@@ -1008,12 +1034,21 @@ describe('WO-08 V6 long-chain process scenarios', () => {
       await beforeReqRecoveryHost.restoreFeatureStates('runtime-recovery');
       const beforeReqRecoveredCall = await beforeReqRecoveryHost.runCall('after recovery');
       expect(beforeReqRecoveredCall.status).toBe('completed');
+      expect(
+        beforeReqLlm.requests[0]!.messages.some(
+          (message) =>
+            message.role === 'tool'
+            && message.toolCallId === 'call-effect'
+            && String(message.content).includes('effect-1'),
+        ),
+      ).toBe(true);
       const afterRecoverOutcome = projectToolOutcomes(
         await beforeReqStore.readCommittedPrefix(beforeReqThread),
       );
       expect(afterRecoverOutcome.calls.find((call) => call.callId === beforeReqCallId)?.status).toBe(
-        'stored',
+        'delivered',
       );
+      expect(await totalExternalEffects(beforeReqEffects)).toBe(1);
     } finally {
       await beforeReqRecoveryHost.dispose();
     }

@@ -13,22 +13,26 @@ Initial == Seed(ABC, {"A","B","C"}, {})
 Epoch(xs) == Cardinality({i \in DOMAIN xs : xs[i].op = "seed"})
 Library(xs) == UNION {xs[k].fresh : k \in DOMAIN xs}
 \* Replay only the last seed within the selected prefix and its local tail.
-\* There is at most one append E in the whole bounded history.
+\* There is at most one bounded append, either a fresh block E or reusing an
+\* omitted historical block B with the same immutable identity.
 Replay(xs, n) ==
   LET seeds == {i \in 1..n : xs[i].op = "seed"}
       start == CHOOSE i \in seeds : \A j \in seeds : j <= i
       base == xs[start].ids
-      extra == \E i \in start..n : xs[i].op = "append"
-  IN IF extra THEN Append(base,"E") ELSE base
+      appends == {i \in start..n : xs[i].op = "append"}
+  IN IF appends = {} THEN base
+     ELSE Append(base, xs[CHOOSE i \in appends : TRUE].add)
 Current == Replay(log,Len(log))
 Seen(op) == \E k \in DOMAIN log : log[k].op = op
 Init ==
   /\ log = <<Initial>> /\ live = ABC /\ proposal = <<>>
   /\ flight = 0 /\ audit = <<>>
-Grow ==
+Grow(b) ==
   /\ proposal = <<>> /\ ~Seen("append")
-  /\ log' = Append(log,[op |-> "append", fresh |-> {"E"}])
-  /\ live' = Append(live,"E")
+  /\ b \in {"B","E"} /\ b \notin {live[i] : i \in DOMAIN live}
+  /\ log' = Append(log,[op |-> "append", add |-> b,
+                         fresh |-> IF b = "E" THEN {"E"} ELSE {}])
+  /\ live' = Append(live,b)
   /\ UNCHANGED <<proposal,flight,audit>>
 \* Admission is independent of the model-visible append, including mid-flight.
 Admit ==
@@ -67,7 +71,8 @@ Restart ==
   /\ live' = Current /\ flight' = 0 /\ proposal' = <<>>
   /\ UNCHANGED <<log,audit>>
 Next ==
-  \/ Grow \/ Admit \/ Cancel \/ Publish \/ Send \/ Finish \/ Restart
+  \/ (\E b \in {"B","E"} : Grow(b))
+  \/ Admit \/ Cancel \/ Publish \/ Send \/ Finish \/ Restart
   \/ (\E ids \in Plans \cup {<<"B","C">>} : Prepare(ids))
 StableIdentity ==
   \A i \in DOMAIN log : log[i].fresh \cap Library(SubSeq(log,1,i-1)) = {}
@@ -76,6 +81,8 @@ OriginAcyclic ==
     /\ log[i].sources \subseteq Library(SubSeq(log,1,i-1))
     /\ ("D" \in log[i].fresh => log[i].sources = {"B"})
     /\ \A k \in DOMAIN log[i].ids : log[i].ids[k] \in Library(SubSeq(log,1,i))
+NoDuplicateSessionBlocks ==
+  \A i, j \in DOMAIN live : live[i] = live[j] => i = j
 ReplayExact == live = Current
 Historical(n) == Replay(log,n)
 DecisionReconstructible ==
@@ -92,7 +99,8 @@ Arrangement == [][
   /\ IF Epoch(log') = Epoch(log)
      THEN IF Seen("append") = (Seen("append"))'
           THEN live' = live
-          ELSE live' = Append(live,"E")
+          ELSE LET k == CHOOSE k \in 1..Len(log') : log'[k].op = "append"
+               IN live' = Append(live,log'[k].add)
      ELSE /\ proposal # <<>> /\ live' = proposal
           /\ log'[Len(log')].ids = proposal /\ proposal' = <<>>
 ]_vars

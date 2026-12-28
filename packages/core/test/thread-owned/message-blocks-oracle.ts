@@ -98,6 +98,10 @@ export function independentModel(ledger: readonly EventEnvelope[]): IndependentM
         appendToHead(block.blockId, fact.position);
         break;
       }
+      case 'block.appended': {
+        appendToHead(String(payload.blockId), fact.position);
+        break;
+      }
       case 'session.successor.ready': {
         const successionId = String(payload.successionId);
         const plan = isRecord(payload.plan) ? payload.plan : null;
@@ -330,12 +334,13 @@ export function assertOriginAcyclic(ledger: readonly EventEnvelope[]): void {
 export function assertAppendOnlySessions(ledger: readonly EventEnvelope[]): void {
   const model = independentModel(ledger);
   for (const fact of ledger) {
-    if (fact.kind === 'block.committed') {
+    if (fact.kind === 'block.committed' || fact.kind === 'block.appended') {
       const expectedHead = independentHeadAt(model, fact.position - 1);
-      const source = String(payloadOf(fact).sourceSessionId);
+      const payload = payloadOf(fact);
+      const source = String(fact.kind === 'block.committed' ? payload.sourceSessionId : payload.sessionId);
       if (expectedHead !== source) {
         throw new Error(
-          `AppendOnly violated: block "${String(payloadOf(fact).blockId)}" at position ${fact.position} written by "${source}" while head is "${String(expectedHead)}"`,
+          `AppendOnly violated: block "${String(payload.blockId)}" at position ${fact.position} written by "${source}" while head is "${String(expectedHead)}"`,
         );
       }
     }

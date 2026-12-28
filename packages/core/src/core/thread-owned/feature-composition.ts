@@ -374,6 +374,11 @@ export interface RecordDecisionInput {
   readonly decisionId: string;
   /** 可选显式引用的 Feature 状态版本；缺省取当前全部有效视图。 */
   readonly featureStateRefs?: readonly FeatureStateVersionRef[];
+  /**
+   * 可选显式固定的请求原点（账本前缀长度）。响应后记录时必须传入实际请求时
+   * 固定的位置，不能用记录时的最新前缀替代；缺省沿用旧调用方行为。
+   */
+  readonly contextPrefix?: number;
 }
 
 export type DecisionRecordResult =
@@ -1042,7 +1047,7 @@ export class ThreadFeatureComposition {
         generation: this.generation,
         compositionRevision: effective.revision,
         featureStateRefs: refs,
-        contextPrefix: prefix.length,
+        contextPrefix: input.contextPrefix ?? prefix.length,
       },
     } as ThreadEventCommitRequest);
     if (result.status === 'rejected') return result;

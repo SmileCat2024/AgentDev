@@ -1644,12 +1644,13 @@ describe('WO-08 V6 long-chain acceptance', () => {
       await failedHost.dispose();
     }
 
-    // 负向：Hook 在下一次模型请求前删除工具结果 → 请求不含目标结果，不得提交 delivered。
+    // Hook 尝试删除已提交工具结果：已提交前缀不可被改写，请求仍按账本包含结果，
+    // 下一次请求成功取得响应后才确认 delivered。
     const deleteThread = 'thread-wo08-delivery-hook-delete';
     await createThread(store, { threadId: deleteThread, sessionId: 's0', generation: 1 });
     const deleteLlm = new RecordingLLM([
       toolCallStep([{ id: 'delete-inc', name: 'inc_tool', arguments: {} }]),
-      finalStep('hook deleted result'),
+      finalStep('hook deletion ignored'),
     ]);
     const deleteHost = await makeHost(
       deleteThread,
@@ -1660,11 +1661,12 @@ describe('WO-08 V6 long-chain acceptance', () => {
       const outcome = await deleteHost.runCall('hook deletes result');
       expect(outcome.status, JSON.stringify(outcome.error)).toBe('completed');
       expect(deleteLlm.requests).toHaveLength(2);
-      expect(toolMessagesOf(deleteLlm.requests[1]!.messages)).toHaveLength(0);
+      expect(toolMessagesOf(deleteLlm.requests[1]!.messages)).toHaveLength(1);
+      expect(toolMessagesOf(deleteLlm.requests[1]!.messages)[0]?.toolCallId).toBe('delete-inc');
       const prefix = await store.readCommittedPrefix(deleteThread);
       expect(prefix.some((fact) => fact.kind === 'tool.result.stored')).toBe(true);
-      expect(prefix.some((fact) => fact.kind === 'tool.result.delivered')).toBe(false);
-      expect(projectToolOutcomes(prefix).calls[0]?.status).toBe('stored');
+      expect(prefix.some((fact) => fact.kind === 'tool.result.delivered')).toBe(true);
+      expect(projectToolOutcomes(prefix).calls[0]?.status).toBe('delivered');
     } finally {
       await deleteHost.dispose();
     }

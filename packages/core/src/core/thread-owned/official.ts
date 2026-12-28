@@ -53,6 +53,8 @@ export type ThreadHostErrorCode =
   | 'tool_execution_failed'
   | 'tool_reconcile_unavailable'
   | 'hook_effect_failed'
+  | 'context_compile_failed'
+  | 'context_commit_failed'
   | 'model_request_failed';
 
 export interface ThreadHostErrorDetails {

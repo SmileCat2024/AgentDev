@@ -405,6 +405,7 @@ function buildRequestForStep(
         step,
         request: wrap('input.accepted', {
           inputId: INPUTS[step.inputPick % INPUTS.length],
+          text: `text:${INPUTS[step.inputPick % INPUTS.length]}`,
         }),
       };
     case 'consume':

@@ -17,6 +17,7 @@ import type {
   BindingResultDeliveredPayload,
   BindingResultReceivedPayload,
   BindingStatus,
+  BlockAppendedPayload,
   BlockCommittedPayload,
   BlockMessage,
   CommittedPrefixValidation,
@@ -869,6 +870,7 @@ const EVENT_KINDS: ReadonlySet<string> = new Set<ThreadEventKind>([
   'decision.recorded',
   'hook.effect.recorded',
   'block.committed',
+  'block.appended',
   'thread.archived',
 ]);
 
@@ -1138,10 +1140,45 @@ function normalizePayload(kind: unknown, payload: unknown): NormalizedPayloadRes
       if (!isNonEmptyString(payload.inputId)) {
         return { ok: false, message: 'input.accepted.inputId must be a non-empty string' };
       }
+      if (typeof payload.text !== 'string') {
+        return { ok: false, message: 'input.accepted.text must be a string' };
+      }
+      let metadata: Record<string, unknown> | undefined;
+      if (payload.metadata !== undefined) {
+        if (!isRecord(payload.metadata)) {
+          return { ok: false, message: 'input.accepted.metadata must be a JSON object' };
+        }
+        const normalizedMetadata = normalizeJsonValue(
+          payload.metadata,
+          'input.accepted.metadata',
+          new Set<object>(),
+        );
+        if (!normalizedMetadata.ok) return normalizedMetadata;
+        metadata = normalizedMetadata.value as Record<string, unknown>;
+      }
+      let turnKind: InputAcceptedPayload['turnKind'];
+      if (payload.turnKind !== undefined) {
+        if (
+          payload.turnKind !== 'user'
+          && payload.turnKind !== 'reminder'
+          && payload.turnKind !== 'resume'
+        ) {
+          return {
+            ok: false,
+            message: 'input.accepted.turnKind must be user, reminder or resume',
+          };
+        }
+        turnKind = payload.turnKind;
+      }
       return {
         ok: true,
         kind,
-        payload: { inputId: payload.inputId },
+        payload: {
+          inputId: payload.inputId,
+          text: payload.text,
+          ...(metadata === undefined ? {} : { metadata }),
+          ...(turnKind === undefined ? {} : { turnKind }),
+        },
       };
     }
     case 'input.consumed': {
@@ -1890,6 +1927,22 @@ function normalizePayload(kind: unknown, payload: unknown): NormalizedPayloadRes
         },
       };
     }
+    case 'block.appended': {
+      if (!isNonEmptyString(payload.blockId)) {
+        return { ok: false, message: 'block.appended.blockId must be a non-empty string' };
+      }
+      if (!isNonEmptyString(payload.sessionId)) {
+        return { ok: false, message: 'block.appended.sessionId must be a non-empty string' };
+      }
+      return {
+        ok: true,
+        kind,
+        payload: {
+          blockId: payload.blockId,
+          sessionId: payload.sessionId,
+        },
+      };
+    }
     case 'thread.archived': {
       return { ok: true, kind, payload: {} };
     }
@@ -1920,7 +1973,12 @@ function payloadSignature(kind: ThreadEventKind, payload: unknown): string {
     }
     case 'input.accepted': {
       const value = normalized.payload as InputAcceptedPayload;
-      return JSON.stringify([value.inputId]);
+      return JSON.stringify([
+        value.inputId,
+        value.text,
+        value.metadata ?? null,
+        value.turnKind ?? null,
+      ]);
     }
     case 'input.consumed': {
       const value = normalized.payload as InputConsumedPayload;
@@ -2120,6 +2178,10 @@ function payloadSignature(kind: ThreadEventKind, payload: unknown): string {
         value.derivedFrom,
         value.message,
       ]);
+    }
+    case 'block.appended': {
+      const value = normalized.payload as BlockAppendedPayload;
+      return JSON.stringify([value.blockId, value.sessionId]);
     }
     case 'thread.archived':
       return '{}';
@@ -2688,7 +2750,7 @@ function currentArrangementBlockIds(state: ThreadEventFoldState, sessionId: stri
  * - 若有未闭合调用，其后只能继续追加匹配结果（允许活动阶段未完成尾部）；
  *   候选编排与决策请求位置必须闭合，不能把未闭合调用发给模型。
  */
-function validateBlockToolStructure(
+export function validateBlockToolStructure(
   messages: readonly BlockMessage[],
   allowOpenTail: boolean,
 ): string | null {
@@ -2942,6 +3004,65 @@ function applyBlockCommitted(
   state.contextBlockIds.add(value.blockId);
   state.contextBlocks.push(block);
   state.contextBlocksById.set(value.blockId, block);
+  arrangement.appended.push({
+    blockId: value.blockId,
+    position: state.eventIds.size + 1,
+  });
+  return { ok: true };
+}
+
+function applyBlockAppended(
+  state: ThreadEventFoldState,
+  value: BlockAppendedPayload,
+  where: string,
+): ApplyStateResult {
+  const authority = checkRuntimeBoundAuthority(state, state.generation, value.sessionId, where);
+  if (!authority.ok) return authority;
+  const block = state.contextBlocksById.get(value.blockId);
+  if (!block) {
+    return {
+      ok: false,
+      reason: 'block_not_found',
+      message: `${where} appends unknown block "${value.blockId}"`,
+    };
+  }
+  const arrangement = state.arrangements.get(state.headSessionId);
+  if (!arrangement) {
+    return {
+      ok: false,
+      reason: 'invalid_event',
+      message: `${where} head session "${state.headSessionId}" has no arrangement`,
+    };
+  }
+  const currentIds = currentArrangementBlockIds(state, state.headSessionId);
+  if (currentIds.includes(value.blockId)) {
+    return {
+      ok: false,
+      reason: 'block_conflict',
+      message: `${where} session "${state.headSessionId}" already references block "${value.blockId}"`,
+    };
+  }
+  const messages: BlockMessage[] = [];
+  for (const blockId of currentIds) {
+    const current = state.contextBlocksById.get(blockId);
+    if (!current) {
+      return {
+        ok: false,
+        reason: 'block_not_found',
+        message: `${where} session arrangement references missing block "${blockId}"`,
+      };
+    }
+    messages.push(current.message);
+  }
+  messages.push(block.message);
+  const toolError = validateBlockToolStructure(messages, true);
+  if (toolError !== null) {
+    return {
+      ok: false,
+      reason: 'block_tool_structure_invalid',
+      message: `${where} appended block "${value.blockId}" has invalid tool structure: ${toolError}`,
+    };
+  }
   arrangement.appended.push({
     blockId: value.blockId,
     position: state.eventIds.size + 1,
@@ -3840,6 +3961,9 @@ function applyPayloadToState(
     }
     case 'block.committed': {
       return applyBlockCommitted(state, payload as BlockCommittedPayload, where);
+    }
+    case 'block.appended': {
+      return applyBlockAppended(state, payload as BlockAppendedPayload, where);
     }
     case 'thread.archived': {
       state.archived = true;

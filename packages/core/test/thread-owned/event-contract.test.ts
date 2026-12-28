@@ -196,7 +196,7 @@ describe('thread-owned event contract (WO-01)', () => {
       idempotencyKey: 'k-orphan',
       cause: 'input',
       kind: 'input.accepted',
-      payload: { inputId: 'input-1' },
+      payload: { inputId: 'input-1', text: 'text:input-1' },
     } as unknown as EventEnvelope;
     expect(validateCommittedPrefix([orphan])).toMatchObject({ valid: false, reason: 'missing_thread' });
     expectValidationError(() => rebuildFrameworkControlProjection([orphan]), 'missing_thread');
@@ -377,7 +377,7 @@ describe('thread-owned event contract (WO-01)', () => {
       idempotencyKey: 'key-input',
       cause: 'input',
       kind: 'input.accepted',
-      payload: { inputId: 'input-1' },
+      payload: { inputId: 'input-1', text: 'text:input-1' },
     });
     expect(Object.isFrozen(duplicate.fact)).toBe(true);
     expect(Object.isFrozen(duplicate.fact.payload)).toBe(true);
@@ -388,7 +388,7 @@ describe('thread-owned event contract (WO-01)', () => {
     expect(duplicate.projection.pendingInputIds).toEqual(['input-1']);
 
     (prefix[1].payload as Record<string, unknown>).inputId = 'mutated-after-duplicate';
-    expect(duplicate.fact.payload).toEqual({ inputId: 'input-1' });
+    expect(duplicate.fact.payload).toEqual({ inputId: 'input-1', text: 'text:input-1' });
     expect(duplicate.projection.pendingInputIds).toEqual(['input-1']);
   });
 
@@ -669,7 +669,7 @@ describe('thread-owned event contract (WO-01)', () => {
       idempotencyKey: 'key-input',
       cause: 'input',
       kind: 'input.accepted',
-      payload: { inputId: 'input-1' },
+      payload: { inputId: 'input-1', text: 'text:input-1' },
     } as unknown as EventEnvelope;
     expect(createInputReceipt(validFact)).toEqual({
       inputId: 'input-1',
@@ -876,7 +876,7 @@ describe('thread-owned event contract (WO-01)', () => {
     );
     expect(prefix).toEqual(snapshot);
 
-    const mutablePayload = { inputId: 'input-1' };
+    const mutablePayload = { inputId: 'input-1', text: 'text:input-1' };
     const inputRequest = {
       ...inputAccepted({
         expectedPosition: 2,
@@ -888,7 +888,7 @@ describe('thread-owned event contract (WO-01)', () => {
     } as unknown as ThreadEventCommitRequest;
     const accepted = commitOk(prefix, inputRequest);
     mutablePayload.inputId = 'tampered';
-    expect(accepted.fact.payload).toEqual({ inputId: 'input-1' });
+    expect(accepted.fact.payload).toEqual({ inputId: 'input-1', text: 'text:input-1' });
     expect(accepted.projection.pendingInputIds).toEqual(['input-1']);
     expect(Object.isFrozen(accepted.fact)).toBe(true);
     expect(Object.isFrozen(accepted.fact.payload)).toBe(true);

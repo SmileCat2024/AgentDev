@@ -14,8 +14,10 @@ import {
   cloneJsonValue,
   resolveSessionArrangementBlockIds,
   scanCommittedPrefix,
+  validateBlockToolStructure,
 } from './contract.js';
 import type { ThreadEventFoldState } from './contract.js';
+import type { Message } from '../types.js';
 import type {
   BlockMessage,
   ContextBlock,
@@ -241,4 +243,52 @@ export function projectSessionSurface(
   }
   const sessionId = options.sessionId ?? scan.state.headSessionId;
   return buildSessionSurface(scan.state, scan.threadId, sessionId, prefix.length);
+}
+
+export interface CompileSessionMessagesOptions {
+  /** 活动阶段允许未闭合工具尾部；模型请求编译必须保持关闭（默认 false）。 */
+  readonly allowOpenToolTail?: boolean;
+}
+
+/**
+ * 将单个不可变块正文编译为模型调用入口使用的独立 Message 对象。
+ * 返回深拷贝，调用方/适配器修改不会反向改写账本事实；保留结构化内容与多模态引用。
+ */
+export function compileBlockMessage(message: BlockMessage): Message {
+  const cloned = cloneJsonValue(message);
+  if (!cloned.ok) {
+    throw new ThreadOwnedValidationError(
+      'invalid_event',
+      `block message cannot be compiled: ${cloned.message}`,
+    );
+  }
+  return cloned.value as unknown as Message;
+}
+
+/**
+ * 按指定 Session 与已提交前缀编译模型请求消息序列。
+ *
+ * 默认要求工具调用/结果结构闭合；存在未闭合调用时显式拒绝，不能把非法组合
+ * 发给模型。活动阶段读取工作副本可使用 `allowOpenToolTail: true`。
+ */
+export function compileSessionMessages(
+  ledger: readonly EventEnvelope[],
+  sessionId: SessionId,
+  prefix: number,
+  options: CompileSessionMessagesOptions = {},
+): Message[] {
+  const surface = rebuildSessionSurfaceFor(ledger, sessionId, prefix);
+  if (!options.allowOpenToolTail) {
+    const toolError = validateBlockToolStructure(
+      surface.entries.map((entry) => entry.message),
+      false,
+    );
+    if (toolError !== null) {
+      throw new ThreadOwnedValidationError(
+        'block_tool_structure_invalid',
+        `session "${sessionId}" at prefix ${prefix} cannot be compiled: ${toolError}`,
+      );
+    }
+  }
+  return surface.entries.map((entry) => compileBlockMessage(entry.message));
 }

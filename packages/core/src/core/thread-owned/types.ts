@@ -61,8 +61,15 @@ export interface ThreadCreatedPayload {
   readonly branchOf?: ThreadBranchOrigin;
 }
 
+/**
+ * 输入接纳事实：接纳时即固定正文与可选元数据，重启/接续后可直接从账本恢复，
+ * 不再依赖宿主内存补齐正文。
+ */
 export interface InputAcceptedPayload {
   readonly inputId: string;
+  readonly text: string;
+  readonly metadata?: Record<string, unknown>;
+  readonly turnKind?: 'user' | 'reminder' | 'resume';
 }
 
 /** 消费必须声明执行消费的 Session；提交时校验它等于当前权威 head 且阶段未冻结。 */
@@ -397,6 +404,15 @@ export interface BlockCommittedPayload {
   readonly message: BlockMessage;
 }
 
+/**
+ * 当前 head Session 追加引用一个本 Thread 已提交的不可变块。
+ * 不创建新块、不改变来源 Session，也不改写旧 Session 的有序引用。
+ */
+export interface BlockAppendedPayload {
+  readonly blockId: string;
+  readonly sessionId: SessionId;
+}
+
 /** 全部已提交块与当前 head Session 有序 surface 的读取面。 */
 export interface ContextBlockProjection {
   readonly threadId: ThreadId;
@@ -483,6 +499,7 @@ export interface ThreadEventPayloads {
   readonly 'decision.recorded': DecisionRecordedPayload;
   readonly 'hook.effect.recorded': HookEffectRecordedPayload;
   readonly 'block.committed': BlockCommittedPayload;
+  readonly 'block.appended': BlockAppendedPayload;
   readonly 'thread.archived': ThreadArchivedPayload;
 }
 

@@ -342,7 +342,7 @@ describe('thread-owned event store (WO-02)', () => {
         ...acceptRequest,
         eventId: 'e-in-conflict',
         expectedPosition: 6,
-        payload: { inputId: 'in-different' },
+        payload: { inputId: 'in-different', text: 'different' },
       } as ThreadEventCommitRequest),
     ).toMatchObject({ status: 'rejected', reason: 'idempotency_conflict' });
 

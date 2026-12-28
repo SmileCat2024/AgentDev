@@ -98,7 +98,9 @@ import {
   type OfficialHookDeclaration,
 } from './official.js';
 import type {
+  BlockMessage,
   CompositionRevisionSpec,
+  ContextBlock,
   EventEnvelope,
   FeatureStateProjection,
   FeatureStateVersionRef,
@@ -106,6 +108,8 @@ import type {
   FeatureStateViewStatus,
   HookBehaviorEffect,
   HookEffectTarget,
+  InputAcceptedPayload,
+  InputConsumedPayload,
   InputReceipt,
   SessionId,
   ThreadEventCommitRequest,
@@ -113,7 +117,18 @@ import type {
   ThreadEventRejectionReason,
   ThreadId,
 } from './types.js';
-import { createInputReceipt, rebuildFrameworkControlProjection } from './contract.js';
+import {
+  ThreadOwnedValidationError,
+  cloneJsonValue,
+  createInputReceipt,
+  projectToolOutcomes,
+  rebuildFrameworkControlProjection,
+} from './contract.js';
+import {
+  compileSessionMessages,
+  projectContextBlocks,
+  projectSessionSurface,
+} from './message-blocks.js';
 
 export type {
   OfficialFeatureDeclaration,
@@ -170,6 +185,82 @@ function buildSuccessExecResult(data: unknown): ToolExecResult {
 
 function buildErrorExecResult(message: string): ToolExecResult {
   return { success: false, result: { error: message }, error: message };
+}
+
+function cloneMessage(message: Message): Message {
+  const cloned = cloneJsonValue(message);
+  if (cloned.ok) return cloned.value as unknown as Message;
+  return { ...message };
+}
+
+function messageToBlockMessage(message: Message): BlockMessage {
+  return { ...message } as unknown as BlockMessage;
+}
+
+function roleBlockKind(role: string): string {
+  return role === 'system' || role === 'user' || role === 'assistant' || role === 'tool'
+    ? role
+    : 'system';
+}
+
+function buildAssistantBlockMessage(response: LLMResponse): BlockMessage {
+  const usage = response.usage
+    ? {
+        inputTokens: response.usage.inputTokens,
+        outputTokens: response.usage.outputTokens,
+        ...(response.usage.reasoningTokens ? { reasoningTokens: response.usage.reasoningTokens } : {}),
+      }
+    : undefined;
+  const timing = response.timing ? { ...response.timing } : undefined;
+  const message: Record<string, unknown> = {
+    role: 'assistant',
+    content: response.content ?? '',
+  };
+  if (response.toolCalls !== undefined) message.toolCalls = response.toolCalls;
+  if (response.reasoning !== undefined) message.reasoning = response.reasoning;
+  if (response.thinkingBlocks !== undefined) message.thinkingBlocks = response.thinkingBlocks;
+  if (usage !== undefined) message.usage = usage;
+  if (timing !== undefined) message.timing = timing;
+  if (typeof (response as { source?: unknown }).source === 'string') {
+    message.source = (response as { source: string }).source;
+  }
+  if ((response as { tag?: unknown }).tag !== undefined) {
+    message.tag = (response as { tag: unknown }).tag;
+  }
+  return message as unknown as BlockMessage;
+}
+
+function buildToolBlockMessage(
+  call: ToolCall,
+  result: ToolExecResult,
+  source: string | undefined,
+): BlockMessage {
+  const content = JSON.stringify({
+    success: result.success,
+    result: result.result,
+    ...(result.error ? { error: result.error } : {}),
+    ...(result.interrupted ? { interrupted: result.interrupted } : {}),
+  });
+  const images = result.images?.length ? result.images : undefined;
+  const message: Record<string, unknown> = {
+    role: 'tool',
+    toolCallId: call.id,
+    content,
+  };
+  if (images !== undefined) message.images = images;
+  if (result.display !== undefined) message.display = result.display;
+  if (source !== undefined && source.trim().length > 0) message.source = source;
+  return message as unknown as BlockMessage;
+}
+
+class ThreadHostLedgerRejection extends Error {
+  readonly reason: ThreadEventRejectionReason;
+
+  constructor(reason: ThreadEventRejectionReason, message: string) {
+    super(message);
+    this.name = 'ThreadHostLedgerRejection';
+    this.reason = reason;
+  }
 }
 
 export interface ThreadHostToolResultEntry {
@@ -450,7 +541,10 @@ export class ThreadHost {
   private readonly contextInjectors: Array<{ pattern: string | RegExp; injector: ContextInjector }> = [];
   private readonly featureTools = new Map<string, Tool[]>();
   private readonly context = new Context();
-  private readonly pendingInputs = new Map<string, ThreadHostPendingInput>();
+  /** 权威账本当前 Session surface 的工作副本快照；模型请求只以账本块为准。 */
+  private committedSurfaceMessages: Message[] = [];
+  /** Hook 在提交前贡献的新消息；提交成功后成为块，不改写已提交前缀。 */
+  private pendingContributions: Message[] = [];
   private readonly pendingWorkProviders = new Map<string, () => PendingWakeup[]>();
   private readonly toolResults = new Map<string, ThreadHostToolResultEntry>();
   /**
@@ -696,51 +790,90 @@ export class ThreadHost {
       options.inputId ??
       this.makeId('input');
     const meta = this.nextMeta('input.accept');
-    const prefix = await this.store.readCommittedPrefix(this.threadId);
-    const result = await this.store.commit({
-      threadId: this.threadId,
-      expectedPosition: prefix.length + 1,
-      idempotencyKey: meta.idempotencyKey,
-      eventId: meta.eventId,
-      cause: meta.cause,
-      kind: 'input.accepted',
-      payload: { inputId },
-    } as ThreadEventCommitRequest);
-    if (result.status === 'rejected') {
+    const payload: InputAcceptedPayload = {
+      inputId,
+      text: input,
+      ...(options.metadata !== undefined ? { metadata: options.metadata } : {}),
+      ...(options.turnKind !== undefined ? { turnKind: options.turnKind } : {}),
+    };
+
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      const prefix = await this.store.readCommittedPrefix(this.threadId);
+      const existing = this.findAcceptedInput(prefix, inputId);
+      if (existing) {
+        const duplicate = this.duplicateAcceptedInputResult(existing, prefix, inputId, input);
+        if (duplicate) return duplicate;
+        return {
+          status: 'rejected',
+          reason: 'input_conflict',
+          message: `input "${inputId}" already has different content in this thread`,
+        };
+      }
+      const result = await this.store.commit({
+        threadId: this.threadId,
+        expectedPosition: prefix.length + 1,
+        expectedGeneration: this.generation,
+        idempotencyKey: meta.idempotencyKey,
+        eventId: meta.eventId,
+        cause: meta.cause,
+        kind: 'input.accepted',
+        payload,
+      } as ThreadEventCommitRequest);
+      if (result.status === 'committed' || result.status === 'duplicate') {
+        if (result.status === 'duplicate') {
+          const duplicate = this.duplicateAcceptedInputResult(
+            result.fact,
+            prefix,
+            inputId,
+            input,
+          );
+          if (duplicate) return duplicate;
+          return {
+            status: 'rejected',
+            reason: 'idempotency_conflict',
+            message: `input "${inputId}" duplicate fact has different content`,
+          };
+        }
+        return {
+          status: 'accepted',
+          inputId,
+          fact: result.fact,
+          projection: result.projection,
+          receipt: createInputReceipt(result.fact),
+        };
+      }
+      if (result.reason === 'out_of_order') continue;
+      if (result.reason === 'input_conflict') {
+        const nextPrefix = await this.store.readCommittedPrefix(this.threadId);
+        const existingFact = this.findAcceptedInput(nextPrefix, inputId);
+        if (existingFact) {
+          const duplicate = this.duplicateAcceptedInputResult(
+            existingFact,
+            nextPrefix,
+            inputId,
+            input,
+          );
+          if (duplicate) return duplicate;
+          return {
+            status: 'rejected',
+            reason: 'input_conflict',
+            message: `input "${inputId}" already has different content in this thread`,
+          };
+        }
+      }
       return { status: 'rejected', reason: result.reason, message: result.message };
     }
-    const existing = this.pendingInputs.get(inputId);
-    if (existing && existing.text !== input) {
-      return {
-        status: 'rejected',
-        reason: 'input_conflict',
-        message: `input "${inputId}" already has different content in this host`,
-      };
-    }
-    if (!existing) {
-      this.pendingInputs.set(inputId, {
-        inputId,
-        text: input,
-        ...(options.metadata ? { metadata: { ...options.metadata } } : {}),
-        ...(options.turnKind ? { turnKind: options.turnKind } : {}),
-        acceptedAt: this.now(),
-      });
-    }
     return {
-      status: result.status === 'committed' ? 'accepted' : 'duplicate',
-      inputId,
-      fact: result.fact,
-      projection: result.projection,
-      receipt: createInputReceipt(result.fact),
+      status: 'rejected',
+      reason: 'out_of_order',
+      message: `input "${inputId}" acceptance did not settle after retries`,
     };
   }
 
   /**
-   * 为账本中已接纳但正文在宿主内存的待处理输入补齐正文。
-   *
-   * 输入正文不进入事件账本（只保存 inputId 与消费边界），因此跨 Session
-   * 接续或 Runtime 恢复重新装配 Host 后，新宿主必须显式从既有 `input.accepted`
-   * 事实回指回执并补齐内容，才能由新 head 按顺序消费；不会追加第二份接纳事实。
+   * 兼容入口：输入正文在接纳时已进入 `input.accepted` 事实，重启/接续/恢复
+   * 后无需再由宿主内存补齐。此处仅校验账本中的正文并返回同一回执，不追加
+   * 第二份接纳事实；正文不一致时返回 `input_conflict`。
    */
   async adoptPendingInput(
     input: ThreadHostPendingInputAdoption,
@@ -768,11 +901,7 @@ export class ThreadHost {
         message: `input "${input.inputId}" is not pending in thread "${this.threadId}"`,
       };
     }
-    const fact = prefix.find(
-      (candidate) =>
-        candidate.kind === 'input.accepted'
-        && (candidate.payload as { readonly inputId?: string }).inputId === input.inputId,
-    );
+    const fact = this.findAcceptedInput(prefix, input.inputId);
     if (!fact) {
       return {
         status: 'rejected',
@@ -780,30 +909,49 @@ export class ThreadHost {
         message: `input "${input.inputId}" has no committed acceptance fact`,
       };
     }
-    const receipt = createInputReceipt(fact);
-    const existing = this.pendingInputs.get(input.inputId);
-    if (existing && existing.text !== input.text) {
+    const accepted = fact.payload as InputAcceptedPayload;
+    if (accepted.text !== input.text) {
       return {
         status: 'rejected',
         reason: 'input_conflict',
-        message: `input "${input.inputId}" already has different content in this host`,
+        message: `input "${input.inputId}" already has different committed content in this thread`,
       };
-    }
-    if (!existing) {
-      this.pendingInputs.set(input.inputId, {
-        inputId: input.inputId,
-        text: input.text,
-        ...(input.metadata ? { metadata: { ...input.metadata } } : {}),
-        ...(input.turnKind ? { turnKind: input.turnKind } : {}),
-        acceptedAt: this.now(),
-      });
     }
     return {
       status: 'adopted',
       inputId: input.inputId,
       fact,
       projection,
-      receipt,
+      receipt: createInputReceipt(fact),
+    };
+  }
+
+  private findAcceptedInput(
+    prefix: readonly EventEnvelope[],
+    inputId: string,
+  ): EventEnvelope | undefined {
+    return prefix.find(
+      (candidate) =>
+        candidate.kind === 'input.accepted'
+        && (candidate.payload as InputAcceptedPayload).inputId === inputId,
+    );
+  }
+
+  private duplicateAcceptedInputResult(
+    fact: EventEnvelope,
+    prefix: readonly EventEnvelope[],
+    inputId: string,
+    input: string,
+  ): ThreadHostAcceptInputResult | null {
+    if (fact.kind !== 'input.accepted') return null;
+    const accepted = fact.payload as InputAcceptedPayload;
+    if (accepted.text !== input) return null;
+    return {
+      status: 'duplicate',
+      inputId,
+      fact,
+      projection: rebuildFrameworkControlProjection(prefix),
+      receipt: createInputReceipt(fact),
     };
   }
 
@@ -881,43 +1029,112 @@ export class ThreadHost {
         inputId,
       );
     }
-    const pending = this.pendingInputs.get(inputId);
-    if (!pending) {
+    const prefix = await this.store.readCommittedPrefix(this.threadId);
+    const acceptedFact = this.findAcceptedInput(prefix, inputId);
+    const accepted = acceptedFact?.payload as InputAcceptedPayload | undefined;
+    if (!accepted || typeof accepted.text !== 'string') {
       return this.rejectedOutcome(
         'input_not_pending',
-        `input "${inputId}" content is not available in this host runtime (input body is host-owned and not present in the committed event ledger)`,
+        `input "${inputId}" has no committed body in thread "${this.threadId}"`,
         startedAt,
         inputId,
       );
     }
-
-    const consume = await this.runtime.consumeInput(inputId, this.nextMeta('input.consume'));
-    if (consume.status === 'rejected') {
-      return this.rejectedOutcome(consume.reason, consume.message, startedAt, inputId);
-    }
-    if (consume.status === 'duplicate') {
-      return this.rejectedOutcome(
-        'input_not_pending',
-        `input "${inputId}" was already consumed`,
-        startedAt,
-        inputId,
-      );
-    }
-    this.pendingInputs.delete(inputId);
-    const facts: EventEnvelope[] = [consume.fact];
+    const pending: ThreadHostPendingInput = {
+      inputId,
+      text: accepted.text,
+      ...(accepted.metadata !== undefined ? { metadata: { ...accepted.metadata } } : {}),
+      ...(accepted.turnKind !== undefined ? { turnKind: accepted.turnKind } : {}),
+      acceptedAt: this.now(),
+    };
+    const facts: EventEnvelope[] = [];
     const decisionIds: string[] = [];
     const toolCallIds: string[] = [];
+    const callIndex = this.callCounter;
+    let turnId = '';
 
     try {
+      await this.repairOpenToolTail(facts);
+      if (this.pendingContributions.length > 0) {
+        await this.flushPendingContributions({ factSink: facts });
+      }
+      await this.ensureBaseContext(facts);
+      await this.repairConsumedInputContributions(facts);
+      await this.syncWorkingContext();
+      this.callCounter += 1;
+      this.turnCounter += 1;
+      turnId = this.makeId('turn');
+      this.currentTurnId = turnId;
+      const metadata = {
+        ...(pending.metadata ?? {}),
+        ...(options.metadata ?? {}),
+      };
+      const turnKind: TurnKind = options.turnKind ?? pending.turnKind ?? 'user';
+      this.facade.setCurrentInput(pending.text);
+      await this.dispatchObserveHooks(CoreLifecycle.CallStart, {
+        input: pending.text,
+        context: this.context,
+        isFirstCall: callIndex === 0,
+        agent: this.facade,
+        ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
+        turnKind,
+      });
+      let effectiveInput = this.facade.getCurrentInput();
+      const existingInputBlock = this.findBlockInPrefix(prefix, `input:${inputId}`);
+      if (existingInputBlock !== undefined) {
+        effectiveInput =
+          typeof existingInputBlock.message.content === 'string'
+            ? existingInputBlock.message.content
+            : effectiveInput;
+        this.facade.setCurrentInput(effectiveInput);
+      }
+      await this.flushPendingContributions({
+        idPrefix: `call-start:${inputId}`,
+        factSink: facts,
+        fallbackProducer: 'host-hook',
+      });
+      const consume = await this.runtime.consumeInput(inputId, this.nextMeta('input.consume'));
+      if (consume.status === 'rejected') {
+        return this.rejectedOutcome(consume.reason, consume.message, startedAt, inputId, {
+          facts,
+          decisionIds,
+          toolCallIds,
+        });
+      }
+      if (consume.status === 'duplicate') {
+        return this.rejectedOutcome(
+          'input_not_pending',
+          `input "${inputId}" was already consumed`,
+          startedAt,
+          inputId,
+          { facts, decisionIds, toolCallIds },
+        );
+      }
+      facts.push(consume.fact);
+      const contribution = await this.commitInputContribution(inputId, effectiveInput, facts);
+      effectiveInput = contribution.content;
+      this.facade.setCurrentInput(effectiveInput);
+      await this.syncWorkingContext();
       return await this.executeCall({
         pending,
+        effectiveInput,
         options,
         startedAt,
         facts,
         decisionIds,
         toolCallIds,
+        callIndex,
+        turnId,
       });
     } catch (error) {
+      this.currentTurnId = null;
+      if (error instanceof ThreadHostLedgerRejection) {
+        return this.rejectedOutcome(error.reason, error.message, startedAt, inputId, {
+          facts,
+          decisionIds,
+          toolCallIds,
+        });
+      }
       if (error instanceof ThreadHostError) {
         return {
           status: 'error',
@@ -934,6 +1151,387 @@ export class ThreadHost {
         };
       }
       throw error;
+    }
+  }
+
+  // ========== 内部：账本驱动上下文 ==========
+
+  private findBlockInPrefix(
+    prefix: readonly EventEnvelope[],
+    blockId: string,
+  ): ContextBlock | undefined {
+    return projectContextBlocks(prefix).blocks.find((block) => block.blockId === blockId);
+  }
+
+  private restoreWorkingContext(messages: readonly Message[]): void {
+    this.context.restore({
+      version: 2,
+      messages: messages.map((message) => cloneMessage(message)),
+      enrichedMessages: [],
+      sequence: messages.length,
+      generation: this.context.getGeneration(),
+    });
+  }
+
+  private async syncWorkingContext(
+    prefixOverride?: readonly EventEnvelope[],
+  ): Promise<readonly EventEnvelope[]> {
+    const prefix = prefixOverride ?? await this.store.readCommittedPrefix(this.threadId);
+    let messages: Message[];
+    try {
+      messages = compileSessionMessages(prefix, this.sessionId, prefix.length, {
+        allowOpenToolTail: true,
+      });
+    } catch (error) {
+      throw new ThreadHostError(
+        'context_compile_failed',
+        `working context could not be compiled from committed blocks: ${errorMessage(error)}`,
+        {
+          stage: 'working-context',
+          ...(error instanceof ThreadOwnedValidationError
+            ? { reason: error.reason }
+            : { reason: 'block_structure_invalid' }),
+        },
+      );
+    }
+    this.committedSurfaceMessages = messages.map((message) => cloneMessage(message));
+    this.restoreWorkingContext([...this.committedSurfaceMessages, ...this.pendingContributions]);
+    return prefix;
+  }
+
+  private captureWorkingContributions(): void {
+    const after = this.context.getAll();
+    const baseline = this.committedSurfaceMessages;
+    let matches = after.length >= baseline.length;
+    if (matches) {
+      for (let index = 0; index < baseline.length; index += 1) {
+        if (stableStringify(after[index]) !== stableStringify(baseline[index])) {
+          matches = false;
+          break;
+        }
+      }
+    }
+    if (!matches) {
+      this.logger.warn('hook attempted to modify committed context; committed prefix kept', {
+        threadId: this.threadId,
+        sessionId: this.sessionId,
+        committedMessages: baseline.length,
+        observedMessages: after.length,
+      });
+      this.restoreWorkingContext([...baseline, ...this.pendingContributions]);
+      return;
+    }
+    this.pendingContributions = after
+      .slice(baseline.length)
+      .map((message) => cloneMessage(message));
+  }
+
+  private async commitBlockMessage(input: {
+    readonly blockId?: string;
+    readonly producer: string;
+    readonly kind: string;
+    readonly message: BlockMessage;
+    readonly factSink?: EventEnvelope[];
+  }): Promise<{ readonly fact: EventEnvelope | null; readonly message: BlockMessage }> {
+    const blockId = input.blockId ?? this.makeId('block');
+    const meta = this.nextMeta('block.commit');
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      const prefix = await this.store.readCommittedPrefix(this.threadId);
+      if (input.blockId !== undefined) {
+        const existing = this.findBlockInPrefix(prefix, blockId);
+        if (existing) {
+          const surface = projectSessionSurface(prefix, { sessionId: this.sessionId });
+          if (surface.orderedBlockIds.includes(blockId)) {
+            return { fact: null, message: existing.message };
+          }
+          // 稳定块身份已存在但被显式编排从当前 Session 省略：只追加引用，
+          // 不重复创建块，也不改写旧 Session 的只读有序引用。
+          const appendMeta = this.nextMeta('block.append');
+          const appended = await this.store.commit({
+            threadId: this.threadId,
+            expectedPosition: prefix.length + 1,
+            expectedGeneration: this.generation,
+            idempotencyKey: appendMeta.idempotencyKey,
+            eventId: appendMeta.eventId,
+            cause: appendMeta.cause,
+            kind: 'block.appended',
+            payload: { blockId, sessionId: this.sessionId },
+          } as ThreadEventCommitRequest);
+          if (appended.status === 'committed' || appended.status === 'duplicate') {
+            if (input.factSink) input.factSink.push(appended.fact);
+            return { fact: appended.fact, message: existing.message };
+          }
+          if (appended.reason === 'out_of_order') continue;
+          if (
+            appended.reason === 'block_conflict'
+            || appended.reason === 'idempotency_conflict'
+          ) {
+            const nextPrefix = await this.store.readCommittedPrefix(this.threadId);
+            const nextSurface = projectSessionSurface(nextPrefix, { sessionId: this.sessionId });
+            if (nextSurface.orderedBlockIds.includes(blockId)) {
+              return { fact: null, message: existing.message };
+            }
+          }
+          if (
+            appended.reason === 'stale_generation'
+            || appended.reason === 'session_not_authority'
+            || appended.reason === 'thread_archived'
+            || appended.reason === 'runtime_not_running'
+            || appended.reason === 'succession_active'
+          ) {
+            throw new ThreadHostLedgerRejection(appended.reason, appended.message);
+          }
+          throw new ThreadHostError(
+            'context_commit_failed',
+            `block "${blockId}" could not be appended to session "${this.sessionId}": ${appended.message}`,
+            { reason: appended.reason },
+          );
+        }
+      }
+      const result = await this.store.commit({
+        threadId: this.threadId,
+        expectedPosition: prefix.length + 1,
+        expectedGeneration: this.generation,
+        idempotencyKey: meta.idempotencyKey,
+        eventId: meta.eventId,
+        cause: meta.cause,
+        kind: 'block.committed',
+        payload: {
+          blockId,
+          sourceSessionId: this.sessionId,
+          producer: input.producer,
+          kind: input.kind,
+          derivedFrom: [],
+          message: input.message,
+        },
+      } as ThreadEventCommitRequest);
+      if (result.status === 'committed' || result.status === 'duplicate') {
+        if (input.factSink) input.factSink.push(result.fact);
+        const payload = result.fact.payload as unknown as { readonly message: BlockMessage };
+        return { fact: result.fact, message: payload.message };
+      }
+      if (result.reason === 'out_of_order') continue;
+      if (
+        (result.reason === 'block_conflict' || result.reason === 'idempotency_conflict')
+        && input.blockId !== undefined
+      ) {
+        const nextPrefix = await this.store.readCommittedPrefix(this.threadId);
+        const existing = this.findBlockInPrefix(nextPrefix, blockId);
+        if (existing) return { fact: null, message: existing.message };
+      }
+      if (
+        result.reason === 'stale_generation'
+        || result.reason === 'session_not_authority'
+        || result.reason === 'thread_archived'
+        || result.reason === 'runtime_not_running'
+        || result.reason === 'succession_active'
+      ) {
+        throw new ThreadHostLedgerRejection(result.reason, result.message);
+      }
+      throw new ThreadHostError(
+        'context_commit_failed',
+        `block "${blockId}" could not be committed: ${result.message}`,
+        { reason: result.reason },
+      );
+    }
+    throw new ThreadHostError(
+      'context_commit_failed',
+      `block "${blockId}" did not settle after retries`,
+    );
+  }
+
+  private async flushPendingContributions(options: {
+    readonly idPrefix?: string;
+    readonly factSink?: EventEnvelope[];
+    readonly fallbackProducer?: string;
+  } = {}): Promise<void> {
+    if (this.pendingContributions.length === 0) return;
+    const pending = [...this.pendingContributions];
+    let committedCount = 0;
+    try {
+      for (let index = 0; index < pending.length; index += 1) {
+        const message = pending[index]!;
+        const source = typeof message.source === 'string' && message.source.trim().length > 0
+          ? message.source.trim()
+          : options.fallbackProducer ?? 'host-hook';
+        const blockId = options.idPrefix === undefined
+          ? undefined
+          : `${options.idPrefix}:${index}:${sha256Prefixed(message).slice('sha256:'.length, 'sha256:'.length + 16)}`;
+        await this.commitBlockMessage({
+          ...(blockId === undefined ? {} : { blockId }),
+          producer: source,
+          kind: roleBlockKind(message.role),
+          message: messageToBlockMessage(message),
+          ...(options.factSink ? { factSink: options.factSink } : {}),
+        });
+        committedCount = index + 1;
+      }
+      this.pendingContributions = [];
+    } catch (error) {
+      this.pendingContributions = pending.slice(committedCount);
+      throw error;
+    }
+    await this.syncWorkingContext();
+  }
+
+  private async commitInputContribution(
+    inputId: string,
+    effectiveInput: string,
+    factSink: EventEnvelope[],
+  ): Promise<{ readonly content: string; readonly message: BlockMessage }> {
+    const committed = await this.commitBlockMessage({
+      blockId: `input:${inputId}`,
+      producer: 'user-input',
+      kind: 'user',
+      message: { role: 'user', content: effectiveInput },
+      factSink,
+    });
+    const content = typeof committed.message.content === 'string'
+      ? committed.message.content
+      : effectiveInput;
+    return { content, message: committed.message };
+  }
+
+  /**
+   * 反向恢复窗口：consume 已成立但输入正文贡献块从未提交（或未被当前
+   * Session 引用）。在非冻结的当前 head 上为每条已消费输入补齐稳定块引用，
+   * 使下一次请求恢复该输入且重启后不重复；旧 Session 保持只读，不越权补写。
+   */
+  private async repairConsumedInputContributions(factSink: EventEnvelope[]): Promise<void> {
+    const prefix = await this.store.readCommittedPrefix(this.threadId);
+    const consumed = prefix.filter(
+      (fact) =>
+        fact.kind === 'input.consumed'
+        && (fact.payload as InputConsumedPayload).sessionId === this.sessionId,
+    );
+    if (consumed.length === 0) return;
+    const referenced = new Set(
+      projectSessionSurface(prefix, { sessionId: this.sessionId }).orderedBlockIds,
+    );
+    let repaired = false;
+    for (const fact of consumed) {
+      const inputId = (fact.payload as InputConsumedPayload).inputId;
+      const blockId = `input:${inputId}`;
+      if (referenced.has(blockId)) continue;
+      const acceptedFact = this.findAcceptedInput(prefix, inputId);
+      const accepted = acceptedFact?.payload as InputAcceptedPayload | undefined;
+      if (!accepted || typeof accepted.text !== 'string') {
+        this.logger.warn('consumed input has no committed body to restore', {
+          threadId: this.threadId,
+          sessionId: this.sessionId,
+          inputId,
+        });
+        continue;
+      }
+      const existing = this.findBlockInPrefix(prefix, blockId);
+      await this.commitBlockMessage({
+        blockId,
+        producer: 'user-input',
+        kind: 'user',
+        message: existing?.message ?? { role: 'user', content: accepted.text },
+        factSink,
+      });
+      referenced.add(blockId);
+      repaired = true;
+    }
+    if (repaired) await this.syncWorkingContext();
+  }
+
+  private async ensureBaseContext(facts: EventEnvelope[]): Promise<void> {
+    if (this.contextConstructed) return;
+    await this.syncWorkingContext();
+    this.pendingContributions = [];
+    const systemMessage = this.configValue.systemMessage;
+    if (typeof systemMessage === 'string' && systemMessage.trim().length > 0) {
+      this.pendingContributions.push({ role: 'system', content: systemMessage });
+      this.restoreWorkingContext([...this.committedSurfaceMessages, ...this.pendingContributions]);
+    }
+    await this.dispatchObserveHooks(CoreLifecycle.ContextConstruct, {
+      context: this.context,
+      agent: this.facade,
+    });
+    await this.flushPendingContributions({
+      idPrefix: 'base',
+      factSink: facts,
+      fallbackProducer: 'host-system',
+    });
+    this.contextConstructed = true;
+  }
+
+  private async repairOpenToolTail(facts: EventEnvelope[]): Promise<void> {
+    const prefix = await this.store.readCommittedPrefix(this.threadId);
+    let messages: Message[];
+    try {
+      messages = compileSessionMessages(prefix, this.sessionId, prefix.length, {
+        allowOpenToolTail: true,
+      });
+    } catch (error) {
+      throw new ThreadHostError(
+        'context_compile_failed',
+        `thread context could not be inspected for open tool tail: ${errorMessage(error)}`,
+        { stage: 'tool-tail-repair' },
+      );
+    }
+    const openCalls = new Map<string, string>();
+    for (const message of messages) {
+      if (message.role === 'assistant' && Array.isArray(message.toolCalls)) {
+        for (const call of message.toolCalls) {
+          if (isRecord(call) && typeof call.id === 'string' && call.id.trim().length > 0) {
+            openCalls.set(call.id, typeof call.name === 'string' ? call.name : 'unknown');
+          }
+        }
+      } else if (message.role === 'tool' && typeof message.toolCallId === 'string') {
+        openCalls.delete(message.toolCallId);
+      }
+    }
+    if (openCalls.size === 0) return;
+    const outcomes = projectToolOutcomes(prefix).calls;
+    for (const [callId, toolName] of openCalls) {
+      const outcome = [...outcomes].reverse().find(
+        (candidate) =>
+          candidate.toolName === toolName
+          && (candidate.callId === callId || candidate.callId.endsWith(`:${callId}`)),
+      );
+      let message: BlockMessage | null = null;
+      if (
+        outcome
+        && (outcome.status === 'stored' || outcome.status === 'delivered')
+        && outcome.resultDigest
+      ) {
+        try {
+          const entry = await this.toolResultArchive.get(
+            this.threadId,
+            outcome.callId,
+            outcome.resultDigest,
+          );
+          if (entry) {
+            message = buildToolBlockMessage(
+              { id: callId, name: toolName, arguments: {} },
+              entry.result,
+              undefined,
+            );
+          }
+        } catch {
+          message = null;
+        }
+      }
+      if (message === null) {
+        const reason = outcome && (outcome.status === 'stored' || outcome.status === 'delivered')
+          ? 'tool result content is unavailable after runtime recovery; the recorded side effect is not re-executed'
+          : 'tool call outcome is unknown or incomplete after runtime recovery; reconcile before retrying';
+        message = buildToolBlockMessage(
+          { id: callId, name: toolName, arguments: {} },
+          buildErrorExecResult(reason),
+          undefined,
+        );
+      }
+      await this.commitBlockMessage({
+        blockId: `recovery-tool:${this.sessionId}:${callId}`,
+        producer: outcome ? 'host-recovery' : 'tool-runner',
+        kind: 'tool',
+        message,
+        factSink: facts,
+      });
     }
   }
 
@@ -1185,6 +1783,7 @@ export class ThreadHost {
       compositionDigest: built.digest,
       compositionRevision: revision,
     });
+    await this.repairConsumedInputContributions([]);
   }
 
   private async initSingleFeature(feature: AgentFeature): Promise<void> {
@@ -1261,39 +1860,26 @@ export class ThreadHost {
 
   private async executeCall(input: {
     readonly pending: ThreadHostPendingInput;
+    readonly effectiveInput: string;
     readonly options: ThreadHostRunOptions;
     readonly startedAt: number;
     readonly facts: EventEnvelope[];
     readonly decisionIds: string[];
     readonly toolCallIds: string[];
+    readonly callIndex: number;
+    readonly turnId: string;
   }): Promise<ThreadHostCallOutcome> {
-    const { pending, options, startedAt, facts, decisionIds, toolCallIds } = input;
-    const callIndex = this.callCounter;
-    this.callCounter += 1;
-    this.turnCounter += 1;
-    const turnId = this.makeId('turn');
-    this.currentTurnId = turnId;
-
-    await this.ensureContextConstructed(callIndex);
-
-    const metadata = {
-      ...(pending.metadata ?? {}),
-      ...(options.metadata ?? {}),
-    };
-    const turnKind: TurnKind = options.turnKind ?? pending.turnKind ?? 'user';
-
-    this.facade.setCurrentInput(pending.text);
-    await this.dispatchObserveHooks(CoreLifecycle.CallStart, {
-      input: pending.text,
-      context: this.context,
-      isFirstCall: callIndex === 0,
-      agent: this.facade,
-      ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
-      turnKind,
-    });
-    const effectiveInput = this.facade.getCurrentInput();
-    this.context.addUserMessage(effectiveInput, callIndex);
-
+    const {
+      pending,
+      effectiveInput,
+      options,
+      startedAt,
+      facts,
+      decisionIds,
+      toolCallIds,
+      callIndex,
+      turnId,
+    } = input;
     const maxSteps = options.maxSteps ?? this.maxSteps;
     let lastResponse = '';
     let steps = 0;
@@ -1317,6 +1903,7 @@ export class ThreadHost {
             turnId,
           });
         }
+        await this.syncWorkingContext();
         await this.dispatchObserveHooks(CoreLifecycle.StepStart, {
           step,
           callIndex,
@@ -1324,6 +1911,7 @@ export class ThreadHost {
           input: effectiveInput,
           agent: this.facade,
         });
+        await this.flushPendingContributions({ factSink: facts });
 
         const captured = await this.captureFeatureStatesInternal(
           `before-decision:${callIndex}:${step}`,
@@ -1337,13 +1925,30 @@ export class ThreadHost {
           );
         }
 
+        let requestPrefix: number;
+        let requestLedgerPrefix: readonly EventEnvelope[] = [];
+        let requestMessages: Message[];
+        try {
+          const prefix = await this.store.readCommittedPrefix(this.threadId);
+          requestLedgerPrefix = prefix;
+          requestPrefix = prefix.length;
+          requestMessages = compileSessionMessages(prefix, this.sessionId, requestPrefix);
+        } catch (error) {
+          throw new ThreadHostError(
+            'context_compile_failed',
+            `model request context could not be compiled: ${errorMessage(error)}`,
+            {
+              stage: 'request',
+              ...(error instanceof ThreadOwnedValidationError ? { reason: error.reason } : {}),
+            },
+          );
+        }
+
         let response: LLMResponse;
-        let requestMessages: Message[] = [];
         try {
           const chatOptions: LLMChatOptions | undefined = options.signal
             ? { ...(options.llmOptions ?? {}), signal: options.signal }
             : options.llmOptions;
-          requestMessages = this.context.getAll();
           response = await runWithLogScope(
             { namespace: 'thread.host.llm', tags: ['llm'] },
             () => this.llm!.chat(requestMessages, this.tools.getAll(), chatOptions),
@@ -1368,8 +1973,10 @@ export class ThreadHost {
         }
 
         // 只有包含目标工具结果的实际模型请求成功取得响应，才确认
-        // `tool.result.delivered`；模型请求失败、Hook 删除/跳过结果或无下一次请求
-        // 都不得把已存结果伪造为已交付。
+        // `tool.result.delivered`；Hook 改写历史或注入内容导致
+        // 请求与账本不一致、没有下一次请求都不得把已存结果伪造为已交付。
+        // 重启后待交付结果由已提交块与运行时 stored 状态共同重建。
+        this.enqueueStoredToolDeliveries(requestLedgerPrefix, requestMessages);
         await this.confirmPendingToolDeliveries(requestMessages, facts);
 
         const normalizedResponse: LLMResponse =
@@ -1377,13 +1984,20 @@ export class ThreadHost {
             ? { ...response, toolCalls: undefined }
             : response;
         lastResponse = normalizedResponse.content ?? '';
-        this.context.addAssistantMessage(normalizedResponse, callIndex);
+        await this.commitBlockMessage({
+          producer: 'model-output',
+          kind: 'assistant',
+          message: buildAssistantBlockMessage(normalizedResponse),
+          factSink: facts,
+        });
+        await this.syncWorkingContext();
 
         const decisionId = this.makeId('decision');
         const recorded = await this.composition.recordDecision(
           {
             decisionId,
             featureStateRefs: captured.refs,
+            contextPrefix: requestPrefix,
           },
           this.nextMeta('decision.record'),
         );
@@ -1421,6 +2035,7 @@ export class ThreadHost {
             facts,
           );
           steps = step + 1;
+          await this.flushPendingContributions({ factSink: facts });
           if (stepFinishDecision.decision === Decision.Approve) {
             continue;
           }
@@ -1457,6 +2072,7 @@ export class ThreadHost {
             toolCallIds,
           });
         }
+        await this.flushPendingContributions({ factSink: facts });
 
         const stepFinishDecision = await this.dispatchGuardHooks(
           CoreLifecycle.StepFinish,
@@ -1477,6 +2093,7 @@ export class ThreadHost {
           facts,
         );
         steps = step + 1;
+        await this.flushPendingContributions({ factSink: facts });
         if (stepFinishDecision.decision === Decision.Deny) {
           this.currentTurnId = null;
           return this.finishCall({
@@ -1496,8 +2113,23 @@ export class ThreadHost {
         }
       }
     } catch (error) {
+      this.currentTurnId = null;
+      if (error instanceof ThreadHostLedgerRejection) {
+        return {
+          status: 'rejected',
+          reason: error.reason,
+          inputId: pending.inputId,
+          response: lastResponse,
+          steps,
+          decisionIds,
+          toolCallIds,
+          facts,
+          error: { code: error.reason, message: error.message },
+          startedAt,
+          finishedAt: this.now(),
+        };
+      }
       if (error instanceof ThreadHostError) {
-        this.currentTurnId = null;
         return {
           status: 'error',
           reason: error.code,
@@ -1530,19 +2162,6 @@ export class ThreadHost {
       callIndex,
       turnId,
     });
-  }
-
-  private async ensureContextConstructed(callIndex: number): Promise<void> {
-    if (this.contextConstructed) return;
-    const systemMessage = this.configValue.systemMessage;
-    if (typeof systemMessage === 'string' && systemMessage.trim().length > 0) {
-      this.context.addSystemMessage(systemMessage, callIndex);
-    }
-    await this.dispatchObserveHooks(CoreLifecycle.ContextConstruct, {
-      context: this.context,
-      agent: this.facade,
-    });
-    this.contextConstructed = true;
   }
 
   private async finishCall(input: {
@@ -1612,6 +2231,7 @@ export class ThreadHost {
       cause: null,
       agent: this.facade as unknown as TurnSettledContext['agent'],
     });
+    await this.flushPendingContributions({ factSink: input.facts });
 
     return {
       status: input.status,
@@ -1643,6 +2263,7 @@ export class ThreadHost {
     const toolName = toolCall.name;
     const tool = this.tools.get(toolName);
     const toolSource = this.tools.getSource(toolName);
+    await this.syncWorkingContext();
     const hookContext = toolSource
       ? withMessageSource(this.context, toolSource)
       : this.context;
@@ -1665,7 +2286,8 @@ export class ThreadHost {
     );
     if (guard.decision === Decision.Deny) {
       const result = buildErrorExecResult(guard.reason ?? 'Tool blocked by reverse hook');
-      this.deliverToolMessage(toolCall, result, callIndex, toolSource);
+      await this.commitToolResultBlock(toolCall, result, toolSource, facts);
+      await this.syncWorkingContext();
       await this.dispatchToolFinishedObserve({
         toolCall,
         tool,
@@ -1682,7 +2304,8 @@ export class ThreadHost {
         ? `Tool "${toolName}" not found`
         : 'This tool is currently disabled and cannot be used.';
       const result = buildErrorExecResult(message);
-      this.deliverToolMessage(toolCall, result, callIndex, toolSource);
+      await this.commitToolResultBlock(toolCall, result, toolSource, facts);
+      await this.syncWorkingContext();
       await this.dispatchToolFinishedObserve({
         toolCall,
         tool,
@@ -1778,24 +2401,29 @@ export class ThreadHost {
       deliveredResult.effectiveCall.id === toolCall.id &&
       this.tools.has(deliveredResult.effectiveCall.name)
     ) {
-      this.context.rewriteToolCall(deliveredResult.effectiveCall);
+      // 已提交的 assistant 块不可改写；工具执行参数改写仅作用于本次执行/结果，
+      // 历史变换必须走 Session 接续编排。
+      this.logger.debug('effectiveCall rewrite is not applied to committed assistant block', {
+        threadId: this.threadId,
+        toolName,
+        callId: ledgerCallId,
+      });
     }
 
-    const messagesBeforeToolResult = this.context.length;
-    this.deliverToolMessage(toolCall, deliveredResult, callIndex, toolSource);
-    const messagesAfterToolResult = this.context.getAll();
-    const addedToolMessage = messagesAfterToolResult[messagesBeforeToolResult];
-    if (!addedToolMessage || addedToolMessage.role !== 'tool') {
-      throw new ThreadHostError(
-        'tool_execution_failed',
-        `tool "${toolName}" result message was not added to the model context`,
-        { callId: ledgerCallId, toolName },
-      );
-    }
+    const committedResult = await this.commitToolResultBlock(
+      toolCall,
+      deliveredResult,
+      toolSource,
+      facts,
+    );
+    await this.syncWorkingContext();
+    const blockMessage = committedResult.message;
     this.pendingToolDeliveries.set(ledgerCallId, {
       toolName,
-      toolCallId: addedToolMessage.toolCallId,
-      content: addedToolMessage.content,
+      toolCallId: typeof blockMessage.toolCallId === 'string'
+        ? blockMessage.toolCallId
+        : toolCall.id,
+      content: typeof blockMessage.content === 'string' ? blockMessage.content : '',
     });
 
     await this.dispatchToolFinishedObserve({
@@ -1814,6 +2442,46 @@ export class ThreadHost {
    * 工具调用的 `tool.result.delivered`。Hook 删除/跳过工具消息、请求失败或没有
    * 下一次请求时保持未确认（账本仍为 stored），绝不伪造交付事实。
    */
+  /**
+   * 重启/恢复后从权威事实重建“结果已持久但尚未确认交付”的候选：
+   * 仅当运行时结果为 stored、真实工具结果块（producer=tool-runner）已提交且
+   * 实际请求包含同一结果正文时才登记。unknown/reconcile 占位或已被接续略去的
+   * 结果不会被误确认。
+   */
+  private enqueueStoredToolDeliveries(
+    prefix: readonly EventEnvelope[],
+    requestMessages: readonly Message[],
+  ): void {
+    const stored = projectToolOutcomes(prefix).calls.filter((call) => call.status === 'stored');
+    if (stored.length === 0) return;
+    const blocks = projectContextBlocks(prefix).blocks;
+    for (const call of stored) {
+      if (this.pendingToolDeliveries.has(call.callId)) continue;
+      const supported = blocks.filter(
+        (block) =>
+          block.message.role === 'tool'
+          && block.producer === 'tool-runner'
+          && typeof block.message.toolCallId === 'string'
+          && call.callId.endsWith(`:${block.message.toolCallId}`),
+      );
+      const block = supported[supported.length - 1];
+      if (!block || typeof block.message.toolCallId !== 'string') continue;
+      const content = typeof block.message.content === 'string' ? block.message.content : '';
+      const present = requestMessages.some(
+        (message) =>
+          message.role === 'tool'
+          && message.toolCallId === block.message.toolCallId
+          && message.content === content,
+      );
+      if (!present) continue;
+      this.pendingToolDeliveries.set(call.callId, {
+        toolName: call.toolName,
+        toolCallId: block.message.toolCallId,
+        content,
+      });
+    }
+  }
+
   private async confirmPendingToolDeliveries(
     requestMessages: readonly Message[],
     facts: EventEnvelope[],
@@ -1917,14 +2585,18 @@ export class ThreadHost {
     };
   }
 
-  private deliverToolMessage(
+  private async commitToolResultBlock(
     toolCall: ToolCall,
     result: ToolExecResult,
-    callIndex: number,
     source: string | undefined,
-  ): void {
-    const target = source ? withMessageSource(this.context, source) : this.context;
-    target.addToolMessage(toolCall, result, callIndex);
+    facts: EventEnvelope[],
+  ): Promise<{ readonly message: BlockMessage }> {
+    return this.commitBlockMessage({
+      producer: 'tool-runner',
+      kind: 'tool',
+      message: buildToolBlockMessage(toolCall, result, source),
+      factSink: facts,
+    });
   }
 
   private async dispatchToolFinishedObserve(input: {
@@ -1979,7 +2651,9 @@ export class ThreadHost {
           },
           () => (method as (this: unknown, ctx: unknown) => unknown).call(hook.feature, featureContext),
         );
+        this.captureWorkingContributions();
       } catch (error) {
+        this.restoreWorkingContext([...this.committedSurfaceMessages, ...this.pendingContributions]);
         this.logger.warn('observe hook execution failed', {
           feature: hook.feature.name,
           lifecycle,
@@ -2017,6 +2691,7 @@ export class ThreadHost {
           () => (method as (this: unknown, ctx: unknown) => unknown).call(hook.feature, featureContext),
         );
       } catch (error) {
+        this.restoreWorkingContext([...this.committedSurfaceMessages, ...this.pendingContributions]);
         const message = errorMessage(error);
         this.logger.warn('hook execution failed', {
           feature: hook.feature.name,
@@ -2034,6 +2709,7 @@ export class ThreadHost {
         );
         continue;
       }
+      this.captureWorkingContributions();
       if (hook.kind !== 'guard') continue;
       const argumentsAfter = this.snapshotToolArguments(context);
       if (
@@ -2335,6 +3011,11 @@ export class ThreadHost {
     message: string,
     startedAt: number,
     inputId: string | null,
+    progress?: {
+      readonly facts?: EventEnvelope[];
+      readonly decisionIds?: string[];
+      readonly toolCallIds?: string[];
+    },
   ): ThreadHostCallOutcome {
     return {
       status: 'rejected',
@@ -2342,9 +3023,9 @@ export class ThreadHost {
       inputId,
       response: '',
       steps: 0,
-      decisionIds: [],
-      toolCallIds: [],
-      facts: [],
+      decisionIds: progress?.decisionIds ?? [],
+      toolCallIds: progress?.toolCallIds ?? [],
+      facts: progress?.facts ?? [],
       error: { code: String(reason), message },
       startedAt,
       finishedAt: this.now(),

@@ -32,13 +32,14 @@ const cases = {
     ['Isolation', '!["branch"] = Initial("branch")', '!["branch"] = Initial("branch"), !["root"].phase = "preparing"'],
   ],
   MessageBlocks: [
-    ['StableIdentity', 'fresh |-> {"E"}', 'fresh |-> {"A","E"}'],
+    ['StableIdentity', 'THEN {"E"} ELSE {}', 'THEN {"A","E"} ELSE {}'],
     ['OriginAcyclic', 'parents == IF folded THEN {"B"}', 'parents == IF folded THEN {"X"}'],
     ['ReplayExact', 'base == xs[start].ids', 'base == IF xs[start].ids = ADC THEN <<"A","C","D">> ELSE xs[start].ids'],
     ['Arrangement', 'PublishedIds == proposal', 'PublishedIds == ABC'],
     ['DecisionReconstructible', 'Historical(n) == Replay(log,n)', 'Historical(n) == Replay(log,Len(log))'],
     ['RequestCut', 'at |-> flight', 'at |-> IF log[Len(log)].op = "input" THEN Len(log) ELSE flight'],
-    ['ReplayExact', `  /\\ live' = Append(live,"E")`, `  /\\ live' = Append(live,"Z")`],
+    ['ReplayExact', `  /\\ live' = Append(live,b)`, `  /\\ live' = Append(live,"E")`],
+    ['NoDuplicateSessionBlocks', '  /\\ b \\in {"B","E"} /\\ b \\notin {live[i] : i \\in DOMAIN live}\n', '  /\\ b \\in {"B","E"}\n'],
     ['ReplayExact', `  /\\ UNCHANGED <<log,live,flight,audit>>\nCancel ==`, `  /\\ live' = ids /\\ UNCHANGED <<log,flight,audit>>\nCancel ==`],
   ],
 };

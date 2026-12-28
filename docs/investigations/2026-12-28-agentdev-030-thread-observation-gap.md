@@ -26,7 +26,7 @@ Claw 的现有 UI（流式进度、运行状态条、turn 事件、用量上报�
 | **Hook 生命周期** | `PreCallStart`（admission guard）、`CallStart`、`ContextConstruct`、`StepStart`、`StepFinish`、`ToolUse`、`ToolFinished`、`ToolResultTransform`、`CallFinish`、`TurnSettled`、`TurnInterrupted`；上下文含 `agent` / `context` / `step` / `callIndex` / `llmResponse` / `toolCallsCount` / `hasActiveSubAgents` / `hasPendingMessages` / `waitCalled` 等 | Feature 的 guard / observe / transform 行为 |
 | **DebugHub / ViewerWorker** | `register-agent`、`register-tools`、`update-agent-inspector`、`update-agent-overview`、`update-todo-plan`、日志与诊断快照 | 面板、Inspector、日志 |
 | **用量与计时** | `LLMResponse` 的 `usage` / `timing`（含 `streamSegments`、`ttftMs` 等）；`usage.ts` 聚合 | Claw 用量账本与 UI |
-| **子代理创建** | `Agent.registerAgentType()` / `Agent.createAgentByType(type)`；`Agent.use()` 对 `subagent` Feature 调 `_setParentAgent(this)`；`SubAgentFeature` 暴露 `spawn_agent` / `list_agents` / `send_to_agent` / `close_agent` / `wait` 工具 | 未在 Claw 现有预置 agent 中启用（`qqbot/agent.js` 注释提到不再自动挂载），但它是旧 `Agent` 的能力之一 |
+| **子代理创建（已废弃）** | `Agent.registerAgentType()` / `Agent.createAgentByType(type)`；`Agent.use()` 对 `subagent` Feature 调 `_setParentAgent(this)`；`SubAgentFeature` 暴露 `spawn_agent` 等工具 | 已废弃（2026-12-28 决定）；不再作为 ThreadHost 的对齐目标 |
 
 ## 3. ThreadHost 现状（`packages/core/src/core/thread-owned/host.ts`）
 
@@ -42,7 +42,7 @@ Claw 的现有 UI（流式进度、运行状态条、turn 事件、用量上报�
 - `runWithNotificationScope` 的作用域，因此 LLM 适配器里的 `emitNotification`（`createLLMCharCount` 等）**收不到**——流式进度通知全部丢失（`emitNotification` 无活动 scope 时不会路由）。
 - 任何 `emitSessionEvent`、执行状态快照、DebugHub 注册/推送。
 - 工具进度通知、调用开始/结束通知。
-- 子代理：`ThreadHost` 没有 `registerAgentType` / `createAgentByType`；`ThreadHostAgentFacade` 没有对应方法；`SubAgentFeature` 的 `_setParentAgent` 只有旧 `Agent.use()` 会调用；`host.ts` 把 `hasActiveSubAgents` 硬编码为 `false`。
+- 子代理（已废弃，不属对齐缺口）：`ThreadHost` 没有 `registerAgentType` / `createAgentByType`；`ThreadHostAgentFacade` 没有对应方法；`SubAgentFeature` 的 `_setParentAgent` 只有旧 `Agent.use()` 会调用；`host.ts` 把 `hasActiveSubAgents` 硬编码为 `false`。
 
 ## 4. 影响
 
@@ -62,12 +62,13 @@ Core 的框架义务是提供等价 (不低于) 旧 Agent 的观测面；Claw �
    - 执行状态快照（沿用 `ExecutionStatus` 的字段）。
    - 工具开始/完成/进度、调用开始/结束。
    - 整轮结果字段补齐：`usage`、`timing`、`pendingWakeups`、`source`/`sourceRef` 等。
-2. **Hook 补齐**：`PreCallStart`、`TurnInterrupted` 与旧上下文对齐；`StepFinish` 上下文里的 `hasActiveSubAgents` 不能恒 `false`。
-3. **子代理创建**：把旧 `Agent.registerAgentType` / `createAgentByType` 的语义接到 ThreadHost（或明确宣布 0.3.0 不支持并记入行为变化登记册）。若保留，`SubAgentFeature` 必须能在 ThreadHost 装配。
+2. **Hook 补齐**：`PreCallStart`、`TurnInterrupted` 与旧上下文对齐；`StepFinish` 上下文里的 `hasActiveSubAgents` 在子代理能力废弃后保持 `false` 即可。
+3. **子代理创建**：已废弃（2026-12-28 决定），不纳入对齐，也不在 0.3.0 恢复 `registerAgentType` / `createAgentByType` / `SubAgentFeature`。
 4. **DebugHub / ViewerWorker** 继续由 Claw 宿主适配；Core 只提供事件与声明（`getDeclaration` 已有，可据此注册）。是否在 Core 内提供 DebugHub 适配层需要单独裁决，不默认。
-5. **验证**：对等性用例（同一个假 LLM + 假工具在旧 Agent 与新 ThreadHost 上跑，比较可观察事件序列）；流式（字符计数/阶段）、工具开始/完成、turn 终态、usage、hook 上下文、`PreCallStart`/`TurnInterrupted`、子代理创建各一组。
+5. **验证**：对等性用例（同一个假 LLM + 假工具在旧 Agent 与新 ThreadHost 上跑，比较可观察事件序列）；流式（字符计数/阶段）、工具开始/完成、turn 终态、usage、hook 上下文、`PreCallStart`/`TurnInterrupted` 各一组。
 
 ## 6. 下一步
 
 - 本调查作为 Core 的**观测面对标**工单输入；在 Core 补齐前，Claw 计划停在 C0–C2（隔离竖切），不进入 C5（产品 UI）。
-- 子代理创建作为独立能力项，需确认 0.3.0 是否保留：保留则补 ThreadHost 支持，不保留则在行为变化登记册登记。
+- 对齐计划见 [ThreadHost 观测面对标计划](../plans/2026-12-28-agentdev-030-thread-observation-alignment-plan.md)。
+- 子代理创建能力已废弃（2026-12-28 决定）：0.3.0 不恢复 `registerAgentType` / `createAgentByType` / `SubAgentFeature` 的 ThreadHost 支持，也不在行为变化登记册登记为待实现能力。

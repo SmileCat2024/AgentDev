@@ -30,5 +30,5 @@
 - [验证与派发计划](plans/2026-12-27-agentdev-030-verification-and-dispatch-plan.md)、[消息块缺口调查](investigations/2026-12-28-agentdev-030-message-block-gap.md)、[逻辑存储与物理后端计划](plans/2026-12-28-agentdev-030-storage-seam-and-backend-plan.md)、[JSONL 物理后端调查](investigations/2026-12-28-agentdev-030-jsonl-physical-backend.md)与[工单包](dispatch/agentdev-030-work-order-bundle.md)。
 - [Session 编排契约](reference/agentdev-030-session-arrangement.md)、[V8 工单与验收](dispatch/agentdev-030-session-arrangement.md)、[WO-14 验收报告](reference/agentdev-030-wo14-acceptance-report.md)与 [WO-15 验收报告](reference/agentdev-030-wo15-acceptance-report.md)。
 - [WO-16 验收报告](reference/agentdev-030-wo16-acceptance-report.md)：每 Thread 一个 JSONL 物理后端（WO-12 seam 承载的第一次真实后端替换）。
-- [ThreadHost 观测面对标缺口调查](investigations/2026-12-28-agentdev-030-thread-observation-gap.md)：对照旧 Agent 的流式通知、会话事件、执行状态、Hook 与子代理创建能力，列出 ThreadHost 缺口。
+- [ThreadHost 观测面对标缺口调查](investigations/2026-12-28-agentdev-030-thread-observation-gap.md)与[观测面对标计划](plans/2026-12-28-agentdev-030-thread-observation-alignment-plan.md)：对照旧 Agent 的流式通知、会话事件、执行状态、Hook 与查询口；缺口、接口设计与分阶段实施（子代理能力已废弃，不再对齐）。
 - [WO-08 长链路验收与文档收口报告](reference/agentdev-030-wo08-acceptance-report.md)：V6 九场景证据、逐包复验、15 条不变量与 BC-001 至 BC-008 逐项证据、修复与回归、限制及 Claw 尝试接入步骤/判据。

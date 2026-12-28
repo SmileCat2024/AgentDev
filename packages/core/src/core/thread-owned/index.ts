@@ -63,6 +63,8 @@ export type {
   ThreadHostDeclaration,
   ThreadHostFeatureStateCaptureResult,
   ThreadHostInputOptions,
+  ThreadHostObservationScope,
+  ThreadHostObserver,
   ThreadHostOptions,
   ThreadHostPendingInput,
   ThreadHostRestoreFeatureStateOptions,

@@ -52,16 +52,31 @@ import type {
 } from '../lifecycle.js';
 import type {
   AgentConfig,
+  ExecutionStatusSnapshot,
   LLMChatOptions,
   LLMClient,
   LLMMeta,
   LLMResponse,
   Message,
+  Notification,
   Tool,
   ToolCall,
   ToolExecutionContext,
   TurnKind,
 } from '../types.js';
+import type { SessionEvent } from '../session-events.js';
+import {
+  createCallFinish,
+  createCallStart,
+  createToolComplete,
+  createToolStart,
+  emitNotification,
+  passNotificationThrottle,
+  runWithNotificationScope,
+  withObservedModelRequest,
+  type NotificationThrottleState,
+} from '../notification.js';
+import { ExecutionStatus as ExecutionStatusTracker } from '../execution-status.js';
 import { createLogger, runWithLogScope, type Logger } from '../logging.js';
 import { isWithImagesResult } from '../tool-result-images.js';
 import { isWithDisplayResult } from '../tool-result-display.js';
@@ -415,6 +430,26 @@ export interface ThreadHostDeclaration {
   readonly compositionRevision: number;
 }
 
+/** 观察回调携带的身份：事件发生时的 Thread / Session / generation（及可选宿主 agentId）。 */
+export interface ThreadHostObservationScope {
+  readonly threadId: ThreadId;
+  readonly sessionId: SessionId;
+  readonly generation: number;
+  readonly agentId?: string;
+}
+
+/**
+ * 按实例挂载的实时观察面。
+ *
+ * 回调同步调用；抛错由宿主捕获并记日志，不影响本轮结果与已提交事实；
+ * dispose 返回后不再回调。未提供时所有通道为 no-op。
+ */
+export interface ThreadHostObserver {
+  onNotification?(notification: Notification, scope: ThreadHostObservationScope): void;
+  onSessionEvent?(event: SessionEvent, scope: ThreadHostObservationScope): void;
+  onExecutionStatus?(snapshot: ExecutionStatusSnapshot, scope: ThreadHostObservationScope): void;
+}
+
 export interface ThreadHostOptions {
   readonly store: ThreadEventStore;
   readonly threadId: ThreadId;
@@ -434,10 +469,24 @@ export interface ThreadHostOptions {
     request: ToolReconcileRequest,
   ) => ToolReconcileEvidence | Promise<ToolReconcileEvidence>;
   readonly modelControl?: Partial<FeatureModelControl>;
+  readonly observer?: ThreadHostObserver;
   readonly logger?: Logger;
   readonly idFactory?: (prefix: string) => string;
   readonly now?: () => number;
   readonly featureStateScope?: string;
+}
+
+type ObservationSegment = {
+  observe: (event: Notification) => void;
+  finish: (outcome: CallOutcome) => void;
+};
+
+/** 单次 runInput 的观察作用域状态（节流窗口、执行状态 segment 与收口标记）。 */
+interface RunObservationState {
+  readonly throttle: NotificationThrottleState;
+  segment?: ObservationSegment;
+  started: boolean;
+  finished: boolean;
 }
 
 /** 宿主对外暴露的最小 Agent 兼容外观：仅满足官方 Feature 在钩子/tool 上下文里的既有约定。 */
@@ -570,8 +619,11 @@ export class ThreadHost {
   private readonly idPrefix: string;
   private readonly now: () => number;
   private readonly configValue: AgentConfig;
+  private readonly runtimeInstanceId: string;
+  private readonly executionStatus: ExecutionStatusTracker;
   private readonly initializedFeatures: AgentFeature[] = [];
   private readonly facade: ThreadHostAgentFacade;
+  private observerClosed = false;
 
   private contextConstructed = false;
   private disposed = false;
@@ -597,6 +649,11 @@ export class ThreadHost {
     this.featureStateScope = options.featureStateScope ?? `thread:${options.threadId}`;
     this.idPrefix = options.idFactory ? `factory` : randomUUID().slice(0, 8);
     this.now = options.now ?? (() => Date.now());
+    this.runtimeInstanceId = `${this.threadId}:${this.sessionId}:${this.generation}`;
+    this.executionStatus = new ExecutionStatusTracker(
+      () => this.publishExecutionStatusToObserver(),
+      (turnId, outcome) => this.publishExecutionFinishToObserver(turnId, outcome),
+    );
     this.toolResultArchive =
       options.toolResultArchive ?? new InMemoryThreadHostToolResultArchive();
     this.logger =
@@ -710,6 +767,11 @@ export class ThreadHost {
     return this.currentTurnId;
   }
 
+  /** 最新实时执行状态快照（与旧 Agent 同名查询口）。 */
+  readExecutionStatus(): ExecutionStatusSnapshot {
+    return this.executionStatus.read(this.runtimeInstanceId);
+  }
+
   getModelControl(): FeatureModelControl {
     const overrides = this.options.modelControl;
     return {
@@ -772,6 +834,7 @@ export class ThreadHost {
     }
     this.initializedFeatures.length = 0;
     this.pendingWorkProviders.clear();
+    this.observerClosed = true;
   }
 
   async readFeatureStates(): Promise<FeatureStateProjection> {
@@ -1051,6 +1114,62 @@ export class ThreadHost {
     const decisionIds: string[] = [];
     const toolCallIds: string[] = [];
     const callIndex = this.callCounter;
+    const observation: RunObservationState = {
+      throttle: { lastNotificationTime: 0, lastLLMPhase: null },
+      started: false,
+      finished: false,
+    };
+    const observe = (notification: Notification): void => {
+      // 执行状态消费未节流原始序列（与旧 beginSegment().observe 一致）
+      observation.segment?.observe(notification);
+      // onNotification 按旧 DebugHub 口径节流后投递
+      if (passNotificationThrottle(notification, observation.throttle)) {
+        this.deliverObserverNotification(notification);
+      }
+    };
+    return await runWithNotificationScope(
+      this.agentId,
+      () =>
+        this.runInputScoped({
+          inputId,
+          pending,
+          options,
+          startedAt,
+          prefix,
+          facts,
+          decisionIds,
+          toolCallIds,
+          callIndex,
+          observation,
+        }),
+      observe,
+    );
+  }
+
+  private async runInputScoped(input: {
+    readonly inputId: string;
+    readonly pending: ThreadHostPendingInput;
+    readonly options: ThreadHostRunOptions;
+    readonly startedAt: number;
+    readonly prefix: readonly EventEnvelope[];
+    readonly facts: EventEnvelope[];
+    readonly decisionIds: string[];
+    readonly toolCallIds: string[];
+    readonly callIndex: number;
+    readonly observation: RunObservationState;
+  }): Promise<ThreadHostCallOutcome> {
+    const {
+      inputId,
+      pending,
+      options,
+      startedAt,
+      prefix,
+      facts,
+      decisionIds,
+      toolCallIds,
+      callIndex,
+      observation,
+    } = input;
     let turnId = '';
 
     try {
@@ -1115,6 +1234,10 @@ export class ThreadHost {
       effectiveInput = contribution.content;
       this.facade.setCurrentInput(effectiveInput);
       await this.syncWorkingContext();
+      this.executionStatus.beginTurn(turnId);
+      observation.segment = this.executionStatus.beginSegment();
+      observation.started = true;
+      emitNotification(createCallStart());
       return await this.executeCall({
         pending,
         effectiveInput,
@@ -1125,10 +1248,18 @@ export class ThreadHost {
         toolCallIds,
         callIndex,
         turnId,
+        observation,
       });
     } catch (error) {
       this.currentTurnId = null;
       if (error instanceof ThreadHostLedgerRejection) {
+        this.settleObservationOnFailure(
+          observation,
+          turnId,
+          startedAt,
+          error.reason,
+          error.message,
+        );
         return this.rejectedOutcome(error.reason, error.message, startedAt, inputId, {
           facts,
           decisionIds,
@@ -1136,6 +1267,13 @@ export class ThreadHost {
         });
       }
       if (error instanceof ThreadHostError) {
+        this.settleObservationOnFailure(
+          observation,
+          turnId,
+          startedAt,
+          error.code,
+          error.message,
+        );
         return {
           status: 'error',
           reason: error.code,
@@ -1150,7 +1288,27 @@ export class ThreadHost {
           finishedAt: this.now(),
         };
       }
+      this.settleObservationOnFailure(
+        observation,
+        turnId,
+        startedAt,
+        'exception',
+        errorMessage(error),
+      );
       throw error;
+    } finally {
+      // 兜底：已开启的观察轮次若未收口，以失败终态收口，避免执行状态悬挂在活动轮。
+      if (observation.started && !observation.finished) {
+        this.finishCallObservation(observation, turnId, {
+          status: 'failed',
+          reason: 'error',
+          response: '',
+          steps: 0,
+          startedAt,
+          finishedAt: this.now(),
+          error: { category: 'exception', message: 'call ended without an outcome' },
+        });
+      }
     }
   }
 
@@ -1868,6 +2026,7 @@ export class ThreadHost {
     readonly toolCallIds: string[];
     readonly callIndex: number;
     readonly turnId: string;
+    readonly observation: RunObservationState;
   }): Promise<ThreadHostCallOutcome> {
     const {
       pending,
@@ -1879,6 +2038,7 @@ export class ThreadHost {
       toolCallIds,
       callIndex,
       turnId,
+      observation,
     } = input;
     const maxSteps = options.maxSteps ?? this.maxSteps;
     let lastResponse = '';
@@ -1901,6 +2061,7 @@ export class ThreadHost {
             input: effectiveInput,
             callIndex,
             turnId,
+            observation,
           });
         }
         await this.syncWorkingContext();
@@ -1951,7 +2112,10 @@ export class ThreadHost {
             : options.llmOptions;
           response = await runWithLogScope(
             { namespace: 'thread.host.llm', tags: ['llm'] },
-            () => this.llm!.chat(requestMessages, this.tools.getAll(), chatOptions),
+            () =>
+              withObservedModelRequest(() =>
+                this.llm!.chat(requestMessages, this.tools.getAll(), chatOptions),
+              ),
           );
         } catch (error) {
           const message = errorMessage(error);
@@ -1968,6 +2132,7 @@ export class ThreadHost {
             input: effectiveInput,
             callIndex,
             turnId,
+            observation,
             error: { code: 'model_request_failed', message },
           });
         }
@@ -2054,6 +2219,7 @@ export class ThreadHost {
             input: effectiveInput,
             callIndex,
             turnId,
+            observation,
           });
         }
 
@@ -2109,12 +2275,23 @@ export class ThreadHost {
             input: effectiveInput,
             callIndex,
             turnId,
+            observation,
           });
         }
       }
     } catch (error) {
       this.currentTurnId = null;
       if (error instanceof ThreadHostLedgerRejection) {
+        const finishedAt = this.now();
+        this.finishCallObservation(observation, turnId, {
+          status: 'failed',
+          reason: 'error',
+          response: lastResponse,
+          steps,
+          startedAt,
+          finishedAt,
+          error: { category: error.reason, message: error.message },
+        });
         return {
           status: 'rejected',
           reason: error.reason,
@@ -2126,10 +2303,20 @@ export class ThreadHost {
           facts,
           error: { code: error.reason, message: error.message },
           startedAt,
-          finishedAt: this.now(),
+          finishedAt,
         };
       }
       if (error instanceof ThreadHostError) {
+        const finishedAt = this.now();
+        this.finishCallObservation(observation, turnId, {
+          status: 'failed',
+          reason: 'error',
+          response: lastResponse,
+          steps,
+          startedAt,
+          finishedAt,
+          error: { category: error.code, message: error.message },
+        });
         return {
           status: 'error',
           reason: error.code,
@@ -2141,9 +2328,18 @@ export class ThreadHost {
           facts,
           error: { code: error.code, message: error.message },
           startedAt,
-          finishedAt: this.now(),
+          finishedAt,
         };
       }
+      this.finishCallObservation(observation, turnId, {
+        status: 'failed',
+        reason: 'error',
+        response: lastResponse,
+        steps,
+        startedAt,
+        finishedAt: this.now(),
+        error: { category: 'exception', message: errorMessage(error) },
+      });
       throw error;
     }
 
@@ -2161,6 +2357,7 @@ export class ThreadHost {
       input: effectiveInput,
       callIndex,
       turnId,
+      observation,
     });
   }
 
@@ -2177,6 +2374,7 @@ export class ThreadHost {
     readonly input: string;
     readonly callIndex: number;
     readonly turnId: string;
+    readonly observation: RunObservationState;
     readonly error?: { readonly code: string; readonly message: string };
   }): Promise<ThreadHostCallOutcome> {
     const finishedAt = this.now();
@@ -2223,6 +2421,7 @@ export class ThreadHost {
       finishReason: executionReason,
       outcome,
     } satisfies CallFinishContext);
+    this.finishCallObservation(input.observation, input.turnId, outcome);
     await this.dispatchObserveHooks(CoreLifecycle.TurnSettled, {
       turnId: input.turnId,
       runtimeInstanceId: `${this.threadId}:${this.sessionId}:${this.generation}`,
@@ -2537,6 +2736,8 @@ export class ThreadHost {
         }
         this.effectJournal.set(key, { state: 'started', toolName });
         await checkpoint('during-side-effect');
+        emitNotification(createToolStart(toolName, toolCall.id));
+        const executionStartedAt = this.now();
         let result: ToolExecResult;
         try {
           const data = await tool.execute(toolCall.arguments ?? {}, executionContext);
@@ -2544,6 +2745,14 @@ export class ThreadHost {
         } catch (error) {
           result = buildErrorExecResult(errorMessage(error));
         }
+        emitNotification(
+          createToolComplete(
+            toolName,
+            result.success,
+            Math.max(0, this.now() - executionStartedAt),
+            toolCall.id,
+          ),
+        );
         const digest = digestToolResult(result);
         this.effectJournal.set(key, { state: 'completed', digest, toolName });
         const entry: ThreadHostToolResultEntry = {
@@ -2969,6 +3178,90 @@ export class ThreadHost {
       });
     }
     return { facts, refs };
+  }
+
+  // ========== 内部：观察面投递 ==========
+
+  private observationScope(): ThreadHostObservationScope {
+    return {
+      threadId: this.threadId,
+      sessionId: this.sessionId,
+      generation: this.generation,
+      ...(this.options.agentId !== undefined ? { agentId: this.options.agentId } : {}),
+    };
+  }
+
+  private deliverObserverNotification(notification: Notification): void {
+    const observer = this.options.observer;
+    if (!observer?.onNotification || this.observerClosed) return;
+    try {
+      observer.onNotification(notification, this.observationScope());
+    } catch (error) {
+      this.logger.warn('observer.onNotification failed', {
+        type: notification.type,
+        message: errorMessage(error),
+      });
+    }
+  }
+
+  private publishExecutionStatusToObserver(): void {
+    const observer = this.options.observer;
+    if (!observer?.onExecutionStatus || this.observerClosed) return;
+    const snapshot = this.executionStatus.read(this.runtimeInstanceId);
+    try {
+      observer.onExecutionStatus(snapshot, this.observationScope());
+    } catch (error) {
+      this.logger.warn('observer.onExecutionStatus failed', {
+        runtimeInstanceId: snapshot.runtimeInstanceId,
+        message: errorMessage(error),
+      });
+    }
+  }
+
+  private publishExecutionFinishToObserver(turnId: string, outcome: CallOutcome): void {
+    if (this.observerClosed) return;
+    this.deliverObserverNotification({
+      type: 'execution.finish',
+      category: 'event',
+      timestamp: outcome.finishedAt,
+      data: {
+        turnId,
+        runtimeInstanceId: this.readExecutionStatus().runtimeInstanceId,
+        outcome,
+      },
+    });
+  }
+
+  /** 单次 call 的观察收口：call.finish 通知、segment 收尾与执行状态终态（幂等）。 */
+  private finishCallObservation(
+    observation: RunObservationState,
+    turnId: string,
+    outcome: CallOutcome,
+  ): void {
+    if (!observation.started || observation.finished) return;
+    observation.finished = true;
+    emitNotification(createCallFinish(outcome));
+    observation.segment?.finish(outcome);
+    observation.segment = undefined;
+    this.executionStatus.finishTurn(turnId, outcome);
+  }
+
+  private settleObservationOnFailure(
+    observation: RunObservationState,
+    turnId: string,
+    startedAt: number,
+    category: string,
+    message: string,
+  ): void {
+    this.finishCallObservation(observation, turnId, {
+      status: 'failed',
+      reason: 'error',
+      response: '',
+      steps: 0,
+      startedAt,
+      finishedAt: this.now(),
+      error: { category, message },
+    });
   }
 
   // ========== 内部：辅助 ==========

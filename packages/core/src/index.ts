@@ -479,6 +479,8 @@ export type {
   ThreadHostErrorDetails,
   ThreadHostFeatureStateCaptureResult,
   ThreadHostInputOptions,
+  ThreadHostObservationScope,
+  ThreadHostObserver,
   ThreadHostOptions,
   ThreadHostPendingInput,
   ThreadHostRestoreFeatureStateOptions,

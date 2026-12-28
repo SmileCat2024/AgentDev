@@ -80,6 +80,58 @@ function getActiveScope(): NotificationScope | null {
 
 const THROTTLE_INTERVAL = 100;
 
+/** 通知节流判定所需的 per-scope 状态（时间窗与上一次 llm.char_count 阶段）。 */
+export interface NotificationThrottleState {
+  lastNotificationTime: number;
+  lastLLMPhase: string | null;
+}
+
+/**
+ * 按旧 DebugHub 口径判定一条通知是否允许投递（原地更新 state）。
+ *
+ * - `state` 类通知约 100ms 节流；
+ * - `call.start` / `call.finish` / `llm.complete` 与 `llm.char_count` 的 phase 切换不节流。
+ *
+ * 返回 true 表示允许投递，false 表示应被节流丢弃。
+ */
+export function passNotificationThrottle(
+  notification: Notification,
+  state: NotificationThrottleState,
+  now: number = Date.now(),
+): boolean {
+  const notificationType = String(notification.type || '');
+  const bypassThrottle = notificationType === 'call.start'
+    || notificationType === 'call.finish'
+    || notificationType === 'llm.complete';
+
+  // 阶段转换检测：llm.char_count 的 phase 变化时绕过节流，
+  // 确保用户立即看到 thinking→content→tool_calling 的阶段切换
+  let phaseTransition = false;
+  if (notificationType === 'llm.char_count') {
+    const data = notification.data as Record<string, unknown> | undefined;
+    const phase = typeof data?.phase === 'string' ? data.phase : '';
+    if (phase && phase !== state.lastLLMPhase) {
+      phaseTransition = true;
+      state.lastLLMPhase = phase;
+    }
+  }
+
+  // 节流：状态类通知需要节流，事件类通知不需要
+  // 阶段转换也绕过节流
+  if (notification.category === 'state' && !bypassThrottle && !phaseTransition) {
+    const timeSinceLast = now - state.lastNotificationTime;
+    if (timeSinceLast < THROTTLE_INTERVAL) {
+      return false;
+    }
+    state.lastNotificationTime = now;
+  } else if (phaseTransition) {
+    // 阶段转换绕过节流，但仍需更新 lastNotificationTime
+    // 否则紧随其后的同 phase 通知也会因为 timeSinceLast 过大而绕过
+    state.lastNotificationTime = now;
+  }
+  return true;
+}
+
 // ========== 公开 API ==========
 
 /**
@@ -127,37 +179,9 @@ export function emitNotification(notification: Notification): void {
 
   // Observe locally before throttling or attempting transport.
   scope.observe?.(notification);
-  const now = Date.now();
-  const notificationType = String(notification.type || '');
-  const bypassThrottle = notificationType === 'call.start'
-    || notificationType === 'call.finish'
-    || notificationType === 'llm.complete';
-
-  // 阶段转换检测：llm.char_count 的 phase 变化时绕过节流，
-  // 确保用户立即看到 thinking→content→tool_calling 的阶段切换
-  let phaseTransition = false;
-  if (notificationType === 'llm.char_count') {
-    const data = notification.data as Record<string, unknown> | undefined;
-    const phase = typeof data?.phase === 'string' ? data.phase : '';
-    if (phase && phase !== scope.lastLLMPhase) {
-      phaseTransition = true;
-      scope.lastLLMPhase = phase;
-    }
-  }
-
-  // 节流：状态类通知需要节流，事件类通知不需要
-  // 阶段转换也绕过节流
-  if (notification.category === 'state' && !bypassThrottle && !phaseTransition) {
-    const timeSinceLast = now - scope.lastNotificationTime;
-    if (timeSinceLast < THROTTLE_INTERVAL) {
-      // 跳过此次通知
-      return;
-    }
-    scope.lastNotificationTime = now;
-  } else if (phaseTransition) {
-    // 阶段转换绕过节流，但仍需更新 lastNotificationTime
-    // 否则紧随其后的同 phase 通知也会因为 timeSinceLast 过大而绕过
-    scope.lastNotificationTime = now;
+  if (!passNotificationThrottle(notification, scope)) {
+    // 跳过此次通知
+    return;
   }
 
   // 推送到 DebugHub

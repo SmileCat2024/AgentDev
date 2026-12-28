@@ -121,6 +121,48 @@
 
 **退出证据**：新增/修改测试文件与逐项通过结果、并发与崩溃锁释放测试证据、根代际测试、基准前后对比、Claw 探针结果、未覆盖边界（含锁实现的平台边界）。
 
+## WO-17：ThreadHost 观测接口与通知通道（O1）
+
+**状态**：待派发。计划：[ThreadHost 观测面对标计划](../plans/2026-12-28-agentdev-030-thread-observation-alignment-plan.md) §3、§4.1、§4.3、§6 O1。
+
+**目标**：给 `ThreadHostOptions` 加 `observer`（`onNotification` / `onSessionEvent` / `onExecutionStatus` + `scope`），实现 O1 的通知与执行状态通道。
+
+**前置材料**：计划 §3–§4、[观测面对标缺口调查](../investigations/2026-12-28-agentdev-030-thread-observation-gap.md)、旧 `notification.ts` / `execution-status.ts` / `agent.ts` / `react-loop.ts`。
+
+**范围**：`ThreadHostObserver` / `ThreadHostObservationScope` 类型与 `ThreadHostOptions.observer`；`runInput` 的 `runWithNotificationScope` + 旧口径节流；`withObservedModelRequest` 包 `llm.chat`；`call.start` / `call.finish` / `tool.start` / `tool.complete` 通知；`ExecutionStatus` 实例、`onExecutionStatus`、`readExecutionStatus()`。只做 O1，不做 session events、outcome 字段、usage、Hook 补齐与查询口其它两项。
+
+**必须验证**：假 LLM 发出的 `llm.char_count` / `llm.complete` / `llm.retry` 进入 observer；执行状态阶段迁移快照；observer 抛错不影响本轮；多 host 隔离；dispose 后不再回调；受控 thread-owned 回归、Core typecheck/build。
+
+**退出证据**：测试与通过结果、公开导出与类型变化、未覆盖边界。
+
+## WO-18：ThreadHost 会话事件、outcome 与 usage（O2）
+
+**状态**：待派发（依赖 WO-17）。计划 §4.2、§4.4、§6 O2。
+
+**目标**：`onSessionEvent` 发出与旧 `SessionEvent` 同形的 turn/item 事件；补齐 `ThreadHostCallOutcome` 的对齐字段（`model`、`pendingWakeups`、`source`、`sourceRef`、`consumedSourceRefs`、`interruptedBy`）；记录 `UsageStats` 并提供 `getUsage()` / `getLastCallOutcome()`。
+
+**必须验证**：成功、失败、取消、挂起四终态；`turn.completed.usage` 与 `getUsage().toSnapshot()` 一致；`turn` 号在 Session 切换后重置；`source` / `sourceRef` 透传；不发 `thread.started`。
+
+**退出证据**：测试与通过结果、字段对照表。
+
+## WO-19：ThreadHost Hook 补齐（O3）
+
+**状态**：待派发（依赖 WO-17）。计划 §4.5、§6 O3。
+
+**目标**：补 `PreCallStart`（准入 guard，拒绝时返回 `rejected / admission_denied` 且不消费输入）与 `TurnInterrupted`（`signal` abort 时派发）；逐字段核对现有 Hook 上下文与旧 Agent 的差异。
+
+**必须验证**：`PreCallStart` 拒绝时输入保持 pending、可用 `runInput(inputId)` 选择其它输入；`TurnInterrupted` 在 abort 时派发；其余 Hook 字段回归。
+
+**退出证据**：测试与通过结果、字段对照差异清单。
+
+## WO-20：ThreadHost 观测面对等性验证（O4）
+
+**状态**：待派发（依赖 WO-18、WO-19）。计划 §7。
+
+**目标**：对等性 harness：同一确定性场景脚本分别驱动旧 Agent 与 ThreadHost，归一化后比较可观察事件序列与关键字段；覆盖计划 §7 的九个场景；补行为变化登记册与缺口调查状态。
+
+**退出证据**：逐场景对照结果与差异说明、回归结果、文档更新。
+
 ## WO-01：建立 Core 事实模型和事件边界
 
 **目标**：在不改旧运行路径的前提下，建立 0.3.0 新内核的最小类型和模块边界。

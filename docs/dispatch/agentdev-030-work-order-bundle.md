@@ -185,6 +185,22 @@
 
 **退出证据**：新增定向测试及结果、`THREAD_OWNED_MAX_WORKERS=4 npm run test:thread-owned:controlled`、`npm run typecheck -w @agentdevjs/core`、`npm run build -w @agentdevjs/core` 的实际结果与未验证项。
 
+## WO-22：ThreadHost 接续/分支所需公开接口补齐
+
+**状态**：待执行。来源：Claw 0.3.0 审计（system prompt 接续后错序/重复、分支内容基线、Feature 状态恢复）。
+
+**目标**：为 Claw 侧在不绕过 Core 契约的前提下修复接续系统提示词顺序与分支初始化，补齐少量只读/纯函数公开导出；不改事件契约、不动旧 Agent 路径。
+
+**范围**：
+
+1. 公开 `ThreadHost.previewSystemMessage(): Promise<string>`（复用现有私有 `renderSystemMessage`）：按当前 `dataSourceRegistry` 与 `systemContext` 渲染系统提示词并返回，不写任何事实、不提交块；无 `systemMessage` 时返回 `''`；渲染失败抛 `ThreadHostError('context_compile_failed', …, { stage: 'system-prompt' })`。用于接续/分支装配方在生成 `SuccessionArrangementPlan` 或预置 base 块前得到当次渲染结果。
+2. 从 `@agentdevjs/core` 公共入口导出纯函数 `stableStringify(value)` 与 `sha256Prefixed(value)`（当前在 `official.ts` 内导出但未进公共 barrel）：保证与 `ThreadHost` 内部 `base:<i>:<sha256 前 16 位>` 块身份算法一致；只需加 barrel 导出与类型声明，不改实现。
+3. 不改旧 `Agent`、不新增事件类型、不改账本/恢复/Feature 状态语义；不改 Claw 仓库；不提交。
+
+**必须验证**：`previewSystemMessage()` 在装配后（含 Feature `onInitiate` 注册的数据源与 `systemContext`）返回与首次基座渲染一致的字符串；对相同 `{role:'system', content}` 用导出的 `stableStringify`/`sha256Prefixed` 计算出的 `base:0:<16hex>` 与 `ThreadHost` 实际提交的 system 块 blockId 相同；无 systemMessage 返回空串；渲染失败错误形状；既有 thread-owned 受控测试、typecheck、build 不退化。
+
+**退出证据**：定向测试结果、受控回归、typecheck、build 实际结果与改动文件。
+
 ## WO-01：建立 Core 事实模型和事件边界
 
 **目标**：在不改旧运行路径的前提下，建立 0.3.0 新内核的最小类型和模块边界。

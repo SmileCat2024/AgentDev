@@ -147,7 +147,7 @@
 
 ## WO-19：ThreadHost Hook 补齐（O3）
 
-**状态**：待派发（依赖 WO-17）。计划 §4.5、§6 O3。
+**状态**：已完成并验收，提交 `83931f1`；证据见 [WO-19 验收报告](../reference/agentdev-030-wo19-acceptance-report.md)。计划 §4.5、§6 O3。
 
 **目标**：补 `PreCallStart`（准入 guard，拒绝时返回 `rejected / admission_denied` 且不消费输入）与 `TurnInterrupted`（`signal` abort 时派发）；逐字段核对现有 Hook 上下文与旧 Agent 的差异。
 

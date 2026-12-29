@@ -207,6 +207,7 @@ import type {
 import {
   ThreadOwnedValidationError,
   cloneJsonValue,
+  compositionRevisionDigest,
   createInputReceipt,
   projectToolOutcomes,
   rebuildFrameworkControlProjection,
@@ -3629,12 +3630,24 @@ export class ThreadHost {
       declarations,
       tools: allTools,
     });
+    const statefulFeatures = declarations
+      .filter((declaration) => declaration.stateful)
+      .map((declaration) => declaration.featureName)
+      .sort();
+    const compositionSpec: CompositionRevisionSpec = {
+      ...built.spec,
+      stateDeclaration:
+        statefulFeatures.length === 0
+          ? { kind: 'stateless', statefulFeatures: [] }
+          : { kind: 'stateful', statefulFeatures },
+    };
+    const compositionDigest = compositionRevisionDigest(compositionSpec);
 
     const compositionProjection = await this.store.readComposition(this.threadId);
     let effective = compositionProjection.effectiveRevision;
     if (effective === null) {
       const established = await this.composition.establishComposition(
-        built.spec,
+        compositionSpec,
         this.nextMeta('composition.establish'),
       );
       if (established.status === 'rejected') {
@@ -3643,9 +3656,9 @@ export class ThreadHost {
         });
       }
       effective = established.projection.effectiveRevision;
-    } else if (effective.digest !== built.digest) {
+    } else if (effective.digest !== compositionDigest) {
       const staged = await this.composition.stageCompositionCandidate(
-        built.spec,
+        compositionSpec,
         this.nextMeta('composition.stage'),
       );
       if (staged.status === 'rejected') {
@@ -3655,7 +3668,7 @@ export class ThreadHost {
       }
       const committed = await this.composition.commitCompositionCandidate(
         (candidate) =>
-          candidate.digest === built.digest
+          candidate.digest === compositionDigest
             ? { valid: true }
             : { valid: false, reason: 'composition_digest_mismatch' },
         this.nextMeta('composition.commit'),
@@ -3687,8 +3700,8 @@ export class ThreadHost {
       features: Object.freeze(declarations),
       hooks: Object.freeze(declarations.flatMap((declaration) => [...declaration.hooks])),
       tools: Object.freeze(allTools.map((tool) => tool.name)),
-      compositionSpec: built.spec,
-      compositionDigest: built.digest,
+      compositionSpec,
+      compositionDigest,
       compositionRevision: revision,
     });
     await this.repairConsumedInputContributions([]);
@@ -3870,7 +3883,7 @@ export class ThreadHost {
           `before-decision:${callIndex}:${step}`,
         );
         facts.push(...captured.facts);
-        if (captured.refs.length === 0) {
+        if (captured.refs.length === 0 && !captured.statelessAssembly) {
           throw new ThreadHostError(
             'decision_state_unavailable',
             'cannot record a model decision without a continuous feature state view; assemble at least one Feature that implements captureState',
@@ -5329,6 +5342,7 @@ export class ThreadHost {
   private async captureFeatureStatesInternal(reason: string): Promise<{
     readonly facts: EventEnvelope[];
     readonly refs: FeatureStateVersionRef[];
+    readonly statelessAssembly: boolean;
   }> {
     const stateful = this.orderedFeatures.filter(
       (feature) => typeof feature.captureState === 'function',
@@ -5409,7 +5423,7 @@ export class ThreadHost {
         version: view.version,
       });
     }
-    return { facts, refs };
+    return { facts, refs, statelessAssembly: stateful.length === 0 };
   }
 
   // ========== 内部：观察面投递 ==========

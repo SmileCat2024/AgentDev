@@ -340,12 +340,23 @@ export interface AxSurfaceEntry {
   readonly returnContract: unknown;
 }
 
+/**
+ * 装配的显式状态声明：stateful 列出声明 captureState 的 Feature 名，
+ * stateless 表示装配中没有任何有状态 Feature。旧事件缺失该字段仍可读，
+ * 但缺失不构成无状态证明。
+ */
+export interface CompositionStateDeclaration {
+  readonly kind: 'stateful' | 'stateless';
+  readonly statefulFeatures: readonly string[];
+}
+
 /** 装配身份四维：声明/包版本、实现身份、有效行为身份、AX surface。 */
 export interface CompositionRevisionSpec {
   readonly declaredVersions: readonly CompositionDeclaredVersion[];
   readonly implementationIdentity: string;
   readonly behaviorIdentity: string;
   readonly axSurface: readonly AxSurfaceEntry[];
+  readonly stateDeclaration?: CompositionStateDeclaration;
 }
 
 export interface CompositionRevision extends CompositionRevisionSpec {
@@ -443,6 +454,11 @@ export interface SessionContextSurface {
   readonly entries: readonly SessionContextSurfaceEntry[];
 }
 
+/** 无 featureStateRefs 决策的显式无状态证明；必须由有效装配声明验证。 */
+export interface DecisionStatelessEvidence {
+  readonly kind: 'stateless-assembly';
+}
+
 /** 模型决策事实：回指 Thread（事件归属）、Session、Runtime generation、有效 revision 与账本前缀。 */
 export interface DecisionRecordedPayload {
   readonly decisionId: string;
@@ -450,6 +466,8 @@ export interface DecisionRecordedPayload {
   readonly generation: number;
   readonly compositionRevision: number;
   readonly featureStateRefs: readonly FeatureStateVersionRef[];
+  /** 空 refs 时的显式无状态装配证据；非空 refs 的旧/普通决策省略该字段。 */
+  readonly featureStateEvidence?: DecisionStatelessEvidence;
   /** 提交决策时的账本长度；消息块可见集合由该前缀重建，不记录 block ID 列表。 */
   readonly contextPrefix: number;
 }
@@ -717,6 +735,8 @@ export interface DecisionRecordProjection {
   readonly compositionRevision: number;
   readonly composition: CompositionRevision;
   readonly featureStateRefs: readonly FeatureStateRefProjection[];
+  /** 显式无状态装配证据；普通连续状态决策省略该字段。 */
+  readonly featureStateEvidence?: DecisionStatelessEvidence;
   /** 决策时账本前缀长度；可用 rebuildSurface/ledger 前缀重建当时可见 block。 */
   readonly contextPrefix: number;
 }

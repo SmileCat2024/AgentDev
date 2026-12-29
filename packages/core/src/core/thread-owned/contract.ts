@@ -28,7 +28,9 @@ import type {
   CompositionRevisionSpec,
   CompositionRevisionStagedPayload,
   CompositionRollbackRecord,
+  CompositionStateDeclaration,
   DecisionRecordedPayload,
+  DecisionStatelessEvidence,
   EventEnvelope,
   FeatureStateCapturedPayload,
   FeatureStateRestoreStatus,
@@ -154,6 +156,7 @@ export interface DecisionFoldState {
   readonly generation: number;
   readonly compositionRevision: number;
   readonly featureStateRefs: readonly FeatureStateVersionRef[];
+  readonly featureStateEvidence?: DecisionStatelessEvidence;
   readonly contextPrefix: number;
   readonly eventId: string;
 }
@@ -808,19 +811,25 @@ export function threadPrefixDigest(prefix: readonly EventEnvelope[]): string {
 /** 装配 revision 的四维内容摘要：声明版本、实现身份、有效行为身份、AX surface。 */
 export function compositionRevisionDigest(spec: CompositionRevisionSpec): string {
   const hash = createHash('sha256');
-  hash.update(
-    canonicalJsonText([
-      spec.declaredVersions.map((item) => [item.name, item.version]),
-      spec.implementationIdentity,
-      spec.behaviorIdentity,
-      spec.axSurface.map((item) => [
-        item.name,
-        item.description,
-        item.parameters,
-        item.returnContract,
-      ]),
+  const identity: unknown[] = [
+    spec.declaredVersions.map((item) => [item.name, item.version]),
+    spec.implementationIdentity,
+    spec.behaviorIdentity,
+    spec.axSurface.map((item) => [
+      item.name,
+      item.description,
+      item.parameters,
+      item.returnContract,
     ]),
-  );
+  ];
+  // 显式状态声明参与装配身份，但旧事件没有该字段时保持原摘要字节不变。
+  if (spec.stateDeclaration !== undefined) {
+    identity.push([
+      spec.stateDeclaration.kind,
+      [...spec.stateDeclaration.statefulFeatures].sort(),
+    ]);
+  }
+  hash.update(canonicalJsonText(identity));
   return `sha256:${hash.digest('hex')}`;
 }
 
@@ -970,6 +979,79 @@ function normalizeSourceField(
   };
 }
 
+function normalizeCompositionStateDeclaration(
+  value: unknown,
+): { readonly ok: true; readonly value: CompositionStateDeclaration | undefined }
+  | { readonly ok: false; readonly message: string } {
+  if (value === undefined) {
+    return { ok: true, value: undefined };
+  }
+  if (!isRecord(value)) {
+    return { ok: false, message: 'stateDeclaration must be an object' };
+  }
+  if (value.kind !== 'stateful' && value.kind !== 'stateless') {
+    return { ok: false, message: 'stateDeclaration.kind must be "stateful" or "stateless"' };
+  }
+  if (!Array.isArray(value.statefulFeatures)) {
+    return { ok: false, message: 'stateDeclaration.statefulFeatures must be an array' };
+  }
+  const features: string[] = [];
+  const seen = new Set<string>();
+  for (let index = 0; index < value.statefulFeatures.length; index++) {
+    const entry = value.statefulFeatures[index];
+    if (!isNonEmptyString(entry)) {
+      return {
+        ok: false,
+        message: `stateDeclaration.statefulFeatures[${index}] must be a non-empty string`,
+      };
+    }
+    if (seen.has(entry)) {
+      return {
+        ok: false,
+        message: `stateDeclaration.statefulFeatures contains duplicate feature \"${entry}\"`,
+      };
+    }
+    seen.add(entry);
+    features.push(entry);
+  }
+  features.sort();
+  if (value.kind === 'stateless' && features.length > 0) {
+    return {
+      ok: false,
+      message: 'stateDeclaration.statefulFeatures must be empty when kind is "stateless"',
+    };
+  }
+  if (value.kind === 'stateful' && features.length === 0) {
+    return {
+      ok: false,
+      message: 'stateDeclaration.statefulFeatures must not be empty when kind is "stateful"',
+    };
+  }
+  return {
+    ok: true,
+    value: { kind: value.kind, statefulFeatures: features },
+  };
+}
+
+function normalizeDecisionFeatureStateEvidence(
+  value: unknown,
+): { readonly ok: true; readonly value: DecisionStatelessEvidence | undefined }
+  | { readonly ok: false; readonly message: string } {
+  if (value === undefined) {
+    return { ok: true, value: undefined };
+  }
+  if (!isRecord(value)) {
+    return { ok: false, message: 'decision.recorded.featureStateEvidence must be an object' };
+  }
+  if (value.kind !== 'stateless-assembly') {
+    return {
+      ok: false,
+      message: 'decision.recorded.featureStateEvidence.kind must be "stateless-assembly"',
+    };
+  }
+  return { ok: true, value: { kind: 'stateless-assembly' } };
+}
+
 function normalizeCompositionSpecFields(
   payload: Record<string, unknown>,
 ): { readonly ok: true; readonly spec: CompositionRevisionSpec } | { readonly ok: false; readonly message: string } {
@@ -1040,6 +1122,8 @@ function normalizeCompositionSpecFields(
       returnContract: returnContract.value,
     });
   }
+  const stateDeclaration = normalizeCompositionStateDeclaration(payload.stateDeclaration);
+  if (!stateDeclaration.ok) return stateDeclaration;
   return {
     ok: true,
     spec: {
@@ -1047,6 +1131,9 @@ function normalizeCompositionSpecFields(
       implementationIdentity: payload.implementationIdentity,
       behaviorIdentity: payload.behaviorIdentity,
       axSurface,
+      ...(stateDeclaration.value === undefined
+        ? {}
+        : { stateDeclaration: stateDeclaration.value }),
     },
   };
 }
@@ -1756,6 +1843,9 @@ function normalizePayload(kind: unknown, payload: unknown): NormalizedPayloadRes
           implementationIdentity: spec.spec.implementationIdentity,
           behaviorIdentity: spec.spec.behaviorIdentity,
           axSurface: spec.spec.axSurface,
+          ...(spec.spec.stateDeclaration === undefined
+            ? {}
+            : { stateDeclaration: spec.spec.stateDeclaration }),
           sessionId: payload.sessionId,
           generation: payload.generation,
         },
@@ -1807,8 +1897,20 @@ function normalizePayload(kind: unknown, payload: unknown): NormalizedPayloadRes
       }
       const refs = normalizeFeatureStateRefs(payload.featureStateRefs);
       if (!refs.ok) return refs;
+      const evidence = normalizeDecisionFeatureStateEvidence(payload.featureStateEvidence);
+      if (!evidence.ok) return evidence;
       if (refs.refs.length === 0) {
-        return { ok: false, message: 'decision.recorded.featureStateRefs must not be empty' };
+        if (evidence.value === undefined) {
+          return {
+            ok: false,
+            message: 'decision.recorded.featureStateRefs must not be empty without explicit stateless assembly evidence',
+          };
+        }
+      } else if (evidence.value !== undefined) {
+        return {
+          ok: false,
+          message: 'decision.recorded.featureStateEvidence is only allowed when featureStateRefs is empty',
+        };
       }
       if (!isNonNegativeInteger(payload.contextPrefix)) {
         return {
@@ -1825,6 +1927,7 @@ function normalizePayload(kind: unknown, payload: unknown): NormalizedPayloadRes
           generation: payload.generation,
           compositionRevision: payload.compositionRevision,
           featureStateRefs: refs.refs,
+          ...(evidence.value === undefined ? {} : { featureStateEvidence: evidence.value }),
           contextPrefix: payload.contextPrefix,
         },
       };
@@ -2160,6 +2263,7 @@ function payloadSignature(kind: ThreadEventKind, payload: unknown): string {
         value.generation,
         value.compositionRevision,
         value.featureStateRefs.map((ref) => [ref.featureId, ref.scope, ref.version]),
+        value.featureStateEvidence === undefined ? null : value.featureStateEvidence.kind,
         value.contextPrefix,
       ]);
     }
@@ -2453,6 +2557,14 @@ function frozenCompositionRevision(
       parameters: item.parameters,
       returnContract: item.returnContract,
     })),
+    ...(payload.stateDeclaration === undefined
+      ? {}
+      : {
+          stateDeclaration: {
+            kind: payload.stateDeclaration.kind,
+            statefulFeatures: [...payload.stateDeclaration.statefulFeatures],
+          },
+        }),
   });
 }
 
@@ -3226,6 +3338,21 @@ function applyDecisionRecorded(
       message: `${where} records decision with composition revision ${value.compositionRevision}, effective is ${effective.revision}`,
     };
   }
+  if (value.featureStateRefs.length === 0) {
+    const declaration = effective.stateDeclaration;
+    if (
+      value.featureStateEvidence?.kind !== 'stateless-assembly'
+      || declaration === undefined
+      || declaration.kind !== 'stateless'
+      || declaration.statefulFeatures.length > 0
+    ) {
+      return {
+        ok: false,
+        reason: 'feature_state_view_unavailable',
+        message: `${where} records a decision without featureStateRefs but effective composition revision ${effective.revision} does not declare a stateless assembly`,
+      };
+    }
+  }
   for (const ref of value.featureStateRefs) {
     const versions = collectFeatureVersions(state, ref.featureId, ref.scope);
     if (versions.length === 0) {
@@ -3284,6 +3411,9 @@ function applyDecisionRecorded(
       scope: ref.scope,
       version: ref.version,
     })),
+    ...(value.featureStateEvidence === undefined
+      ? {}
+      : { featureStateEvidence: Object.freeze({ ...value.featureStateEvidence }) }),
     contextPrefix: value.contextPrefix,
     eventId,
   });

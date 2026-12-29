@@ -85,6 +85,14 @@ function cloneCompositionRevision(revision: CompositionRevision): CompositionRev
         }),
       ),
     ),
+    ...(revision.stateDeclaration === undefined
+      ? {}
+      : {
+          stateDeclaration: Object.freeze({
+            kind: revision.stateDeclaration.kind,
+            statefulFeatures: Object.freeze([...revision.stateDeclaration.statefulFeatures]),
+          }),
+        }),
   });
 }
 
@@ -224,6 +232,9 @@ export function projectDecisions(prefix: readonly EventEnvelope[]): DecisionProj
       compositionRevision: decision.compositionRevision,
       composition: cloneCompositionRevision(composition),
       featureStateRefs: Object.freeze(featureStateRefs),
+      ...(decision.featureStateEvidence === undefined
+        ? {}
+        : { featureStateEvidence: Object.freeze({ kind: decision.featureStateEvidence.kind }) }),
       contextPrefix: decision.contextPrefix,
     });
   });
@@ -783,6 +794,9 @@ export class ThreadFeatureComposition {
         implementationIdentity: snapshot.spec.implementationIdentity,
         behaviorIdentity: snapshot.spec.behaviorIdentity,
         axSurface: snapshot.spec.axSurface,
+        ...(snapshot.spec.stateDeclaration === undefined
+          ? {}
+          : { stateDeclaration: snapshot.spec.stateDeclaration }),
         sessionId: this.sessionId,
         generation: this.generation,
       },
@@ -831,6 +845,9 @@ export class ThreadFeatureComposition {
         implementationIdentity: snapshot.spec.implementationIdentity,
         behaviorIdentity: snapshot.spec.behaviorIdentity,
         axSurface: snapshot.spec.axSurface,
+        ...(snapshot.spec.stateDeclaration === undefined
+          ? {}
+          : { stateDeclaration: snapshot.spec.stateDeclaration }),
         sessionId: this.sessionId,
         generation: this.generation,
       },
@@ -898,6 +915,9 @@ export class ThreadFeatureComposition {
           implementationIdentity: candidate.implementationIdentity,
           behaviorIdentity: candidate.behaviorIdentity,
           axSurface: candidate.axSurface,
+          ...(candidate.stateDeclaration === undefined
+            ? {}
+            : { stateDeclaration: candidate.stateDeclaration }),
           sessionId: this.sessionId,
           generation: this.generation,
         },
@@ -1009,9 +1029,19 @@ export class ThreadFeatureComposition {
         'cannot record a decision before an effective composition revision exists',
       );
     }
+    const declaresStateless =
+      effective.stateDeclaration !== undefined
+      && effective.stateDeclaration.kind === 'stateless'
+      && effective.stateDeclaration.statefulFeatures.length === 0;
     let refs: readonly FeatureStateVersionRef[];
     if (explicitRefs !== undefined) {
       refs = explicitRefs;
+      if (refs.length === 0 && !declaresStateless) {
+        return rejected(
+          'feature_state_view_unavailable',
+          'cannot record a decision without feature state refs unless the effective composition declares a stateless assembly',
+        );
+      }
     } else {
       refs = [...state.featureStateViews.entries()]
         .map(([key, view]) => ({ key, view: resolveFeatureStateView(state, view) }))
@@ -1034,13 +1064,15 @@ export class ThreadFeatureComposition {
           if (left.scope === right.scope) return 0;
           return left.scope < right.scope ? -1 : 1;
         });
-      if (refs.length === 0) {
+      if (refs.length === 0 && !declaresStateless) {
         return rejected(
           'feature_state_view_unavailable',
           'cannot record a decision without a continuous feature state view',
         );
       }
     }
+    const featureStateEvidence =
+      refs.length === 0 ? ({ kind: 'stateless-assembly' } as const) : undefined;
     const result = await this.store.commit({
       threadId: this.threadId,
       expectedPosition: prefix.length + 1,
@@ -1055,6 +1087,7 @@ export class ThreadFeatureComposition {
         generation: this.generation,
         compositionRevision: effective.revision,
         featureStateRefs: refs,
+        ...(featureStateEvidence === undefined ? {} : { featureStateEvidence }),
         contextPrefix: input.contextPrefix ?? prefix.length,
       },
     } as ThreadEventCommitRequest);

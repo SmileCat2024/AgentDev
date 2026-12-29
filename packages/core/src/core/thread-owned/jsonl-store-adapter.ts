@@ -638,6 +638,26 @@ const HEAD_ADVANCED_PLAN_DIGEST_KEYS = [
   'planDigest',
   'plan',
 ] as const;
+const COMPOSITION_REVISION_WITH_DECLARATION_KEYS = [
+  'revision',
+  'digest',
+  'declaredVersions',
+  'implementationIdentity',
+  'behaviorIdentity',
+  'axSurface',
+  'stateDeclaration',
+  'sessionId',
+  'generation',
+] as const;
+const DECISION_RECORDED_WITH_EVIDENCE_KEYS = [
+  'decisionId',
+  'sessionId',
+  'generation',
+  'compositionRevision',
+  'featureStateRefs',
+  'featureStateEvidence',
+  'contextPrefix',
+] as const;
 
 function storedPayloadShapeError(kind: ThreadEventKind, payload: Record<string, unknown>): string | null {
   if (kind === 'thread.created') {
@@ -679,6 +699,24 @@ function storedPayloadShapeError(kind: ThreadEventKind, payload: Record<string, 
       return null;
     }
     return 'stored payload for thread.head.advanced has unexpected or missing fields';
+  }
+  if (kind === 'composition.revision.staged' || kind === 'composition.revision.committed') {
+    if (
+      hasExactKeys(payload, PAYLOAD_KEYS[kind])
+      || hasExactKeys(payload, COMPOSITION_REVISION_WITH_DECLARATION_KEYS)
+    ) {
+      return null;
+    }
+    return `stored payload for ${kind} has unexpected or missing fields`;
+  }
+  if (kind === 'decision.recorded') {
+    if (
+      hasExactKeys(payload, PAYLOAD_KEYS['decision.recorded'])
+      || hasExactKeys(payload, DECISION_RECORDED_WITH_EVIDENCE_KEYS)
+    ) {
+      return null;
+    }
+    return 'stored payload for decision.recorded has unexpected or missing fields';
   }
   if (!hasExactKeys(payload, PAYLOAD_KEYS[kind])) {
     return `stored payload for ${kind} has unexpected or missing fields`;

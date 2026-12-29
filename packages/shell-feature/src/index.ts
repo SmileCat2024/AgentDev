@@ -31,7 +31,7 @@ import { createShellCommandTool, findGitBashPath } from './tools.js';
 import { createPowerShellTool, findPowerShellPath } from './powershell.js';
 import { createSafeTrashDeleteTool, createSafeTrashListTool, createSafeTrashRestoreTool } from './tools-trash.js';
 import { BgRegistry, BG_AGGREGATION_WINDOW_MS, FOREGROUND_BUDGET_DEFAULT_MS, createViewerUserTurnDeliver } from './bg-core.js';
-import type { BgObserver, BgTask } from './bg-core.js';
+import type { BgObserver, BgSpawnOptions, BgTask } from './bg-core.js';
 import type { WakeupDeliver } from '@agentdevjs/core';
 import {
   BASH_BG_INLINE_DESCRIPTION,
@@ -59,7 +59,14 @@ export interface ShellFeatureConfig {
   bgObserver?: BgObserver;
   /** 宿主可在登记时捕获工作作用域，并为带作用域的唤醒提供专属投递器。 */
   scopedWakeup?: { getWorkScope: () => string | undefined; deliver: WakeupDeliver;
-    getProcessTracker?: import('./bg-core.js').BgSpawnOptions['getProcessTracker'] };
+    getProcessTracker?: BgSpawnOptions['getProcessTracker'] };
+  /**
+   * 宿主注入的后台唤醒通知投递器。
+   *
+   * 提供后不会构造或使用 Viewer HTTP 投递；ThreadHost 也会经
+   * FeatureInitContext.deliverWakeup 注入同一通道（未注入时拒绝投递，不回退 Viewer）。
+   */
+  deliver?: WakeupDeliver;
   /** 自然收尾前要求处理当前执行范围内运行中的后台 Shell 任务。默认关闭。 */
   requireBackgroundDisposition?: boolean;
   /**
@@ -124,6 +131,9 @@ export class ShellFeature implements AgentFeature {
   private readonly resourceRoot: string;
   private readonly bgObserver?: BgObserver;
   private readonly scopedWakeup?: ShellFeatureConfig['scopedWakeup'];
+  private readonly injectedDeliver?: WakeupDeliver;
+  private resolvedDeliver?: WakeupDeliver;
+  private viewerDeliveryForbidden = false;
   private readonly requireBackgroundDisposition: boolean;
   private readonly bindBackgroundTasksToTurn: boolean;
   private backgroundDispositionPrompts = 0;
@@ -139,6 +149,7 @@ export class ShellFeature implements AgentFeature {
     this.resourceRoot = config.resourceRoot || process.cwd();
     this.bgObserver = typeof config.bgObserver === 'function' ? config.bgObserver : undefined;
     this.scopedWakeup = config.scopedWakeup;
+    this.injectedDeliver = typeof config.deliver === 'function' ? config.deliver : undefined;
     this.requireBackgroundDisposition = config.requireBackgroundDisposition === true;
     this.bindBackgroundTasksToTurn = config.bindBackgroundTasksToTurn === true;
     this.sessionId = typeof config.sessionId === 'string' && config.sessionId ? config.sessionId : undefined;
@@ -351,7 +362,15 @@ export class ShellFeature implements AgentFeature {
    */
   private ensureAccess(agentId: string, registry: BgRegistry): BackgroundAccess {
     if (!this._access) {
-      const deliver = createViewerUserTurnDeliver(agentId);
+      let deliver = this.resolvedDeliver;
+      if (typeof deliver !== 'function') {
+        if (this.viewerDeliveryForbidden) {
+          throw new Error(
+            '[shell] 宿主未注入后台通知投递器（deliver）：ThreadHost 路径禁止回退 Viewer 投递',
+          );
+        }
+        deliver = createViewerUserTurnDeliver(agentId);
+      }
       const scoped = this.scopedWakeup;
       this._access = new BackgroundAccess({
         source: 'shell',
@@ -370,6 +389,13 @@ export class ShellFeature implements AgentFeature {
    * 获取异步工具（bash/powershell 工具，条件注册）
    */
   async getAsyncTools(ctx: FeatureInitContext): Promise<Tool[]> {
+    const hostInjected = this.injectedDeliver
+      ?? (typeof ctx.deliverWakeup === 'function' ? ctx.deliverWakeup : undefined);
+    this.resolvedDeliver = hostInjected;
+    // 显式配置 deliver 或 ThreadHost 注入（属性存在，可能是明确拒绝 handler）均禁止
+    // 回退 Viewer HTTP：只有旧 Agent 路径（无该属性）才允许构造 Viewer 投递器。
+    this.viewerDeliveryForbidden = this.injectedDeliver !== undefined
+      || typeof ctx.deliverWakeup === 'function';
     const config = this.resolveShellConfig(ctx.featureConfig);
     const tools: Tool[] = [];
     const backgroundFinishGuidance = this.requireBackgroundDisposition ? BACKGROUND_DISPOSITION_GUIDANCE : undefined;

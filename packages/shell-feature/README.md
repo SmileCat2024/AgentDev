@@ -39,8 +39,11 @@ const agent = new BasicAgent().use(new ShellFeature());
 
 ### 通知事件身份与工作身份
 
-通知经 `createViewerUserTurnDeliver` 适配器投递到宿主 user-turn 邮箱
-（HTTP 留在 shell 适配层，core 不做网络）。body 契约：
+宿主可注入后台通知投递器：装配时传 `new ShellFeature({ deliver })`，ThreadHost 也会经
+`FeatureInitContext.deliverWakeup`（`ThreadHostOptions.deliverWakeup`）注入；ThreadHost
+未注入时传入明确拒绝的 handler，**永不回退 Viewer HTTP**。仅旧 Agent 无该通道时才使用
+`createViewerUserTurnDeliver` 适配器投递到宿主 user-turn 邮箱（HTTP 留在 shell 适配层，
+core 不做网络）。body 契约：
 
 - `sourceRef` = 通知**事件**身份（`eventId`，每批次稳定唯一，可作宿主幂等
   键；同任务后续通知不会被判重吞掉）；

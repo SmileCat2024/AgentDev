@@ -350,14 +350,19 @@ describe('WO-07 ThreadHost assembly and composition', () => {
     ).rejects.toMatchObject({ code: 'feature_assembly_invalid' });
     expect(await store.readCommittedPrefix(threadId)).toHaveLength(1);
 
+    const destroyed: string[] = [];
+    const partial = Object.assign(new FailAsyncFeature(), { onDestroy() { destroyed.push('partial'); } });
     const tracked = new TrackDestroyFeature();
+    const destroy = tracked.onDestroy.bind(tracked);
+    tracked.onDestroy = (...args) => { destroyed.push('tracked'); return destroy(...args); };
+    const untouched = Object.assign(new TrackDestroyFeature(), { name: 'untouched' });
     await expect(
       assembleThreadHost({
         store,
         threadId,
         sessionId: 's0',
         generation: 1,
-        features: [tracked as never, new FailAsyncFeature() as never],
+        features: [tracked as never, partial as never, untouched as never],
         llm,
       }),
     ).rejects.toMatchObject({
@@ -365,6 +370,8 @@ describe('WO-07 ThreadHost assembly and composition', () => {
       details: expect.objectContaining({ feature: 'fail-async', stage: 'getAsyncTools' }),
     });
     expect(tracked.destroyed).toBe(1);
+    expect(destroyed).toEqual(['partial', 'tracked']);
+    expect(untouched.destroyed).toBe(0);
     expect(await store.readCommittedPrefix(threadId)).toHaveLength(1);
     expect(await store.readComposition(threadId)).toMatchObject({
       effectiveRevision: null,

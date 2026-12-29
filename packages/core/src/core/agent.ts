@@ -79,12 +79,10 @@ import {
 import { TemplateComposer } from '../template/composer.js';
 import { DataSourceRegistry } from '../template/data-source.js';
 import { TemplateLoader } from '../template/loader.js';
-import { discover } from '../skills/loader.js';
-import type { SkillMetadata } from '../skills/types.js';
 import { existsSync, realpathSync } from 'fs';
-import { dirname, join, relative, sep } from 'path';
+import { join, relative, sep } from 'path';
 import { serveResourceFetch, type ResourceFetchResult } from './agent/resource-serve.js';
-import { fileURLToPath } from 'url';
+import { injectFeatureSkills } from './feature-skill-collection.js';
 import { randomUUID } from 'node:crypto';
 
 // 导入重构后的模块
@@ -2479,12 +2477,17 @@ class AgentBase {
       }
 
       // 预收集所有 Feature 自带的 skills，在 onInitiate 之前注入 SkillFeature
-      const featureSkills = await this.collectFeatureSkills();
-      if (featureSkills.length > 0) {
-        const skillFeature = this.features.get('skill') as any;
-        if (skillFeature?.addFeatureSkills) {
-          skillFeature.addFeatureSkills(featureSkills);
-        }
+      const skillFeature = this.features.get('skill') as unknown as
+        | { addFeatureSkills?: (skills: Array<{ name: string; description: string; path: string }>) => void }
+        | undefined;
+      const featureSkills = await injectFeatureSkills(this.features.values(), skillFeature, {
+        resourceRootIds: this.featureResourceRootIds,
+      });
+      if (featureSkills.counts.size > 0) {
+        this.featureSkillCounts = new Map(featureSkills.counts);
+      }
+      if (featureSkills.inspectorSkills.size > 0) {
+        this.featureSkills = new Map(featureSkills.inspectorSkills);
       }
 
       for (const feature of order) {
@@ -3014,62 +3017,6 @@ class AgentBase {
    * 子类可重写此方法注册额外工具（如统一代理工具覆盖同名 feature 工具）。
    */
   protected async onFeatureToolsReady(): Promise<void> {}
-
-  /**
-   * 收集所有 Feature 自带的 skills
-   * 约定：Feature source 同级目录下存在 skills/ 目录则自动发现
-   */
-  private async collectFeatureSkills(): Promise<SkillMetadata[]> {
-    const collected: SkillMetadata[] = [];
-
-    for (const [name, feature] of this.features) {
-      if (name === 'skill') continue;
-      if (!feature.source) continue;
-
-      const filePath = feature.source.startsWith('file://')
-        ? fileURLToPath(feature.source) : feature.source;
-      const skillsDir = join(dirname(filePath), 'skills');
-      if (!existsSync(skillsDir)) continue;
-
-      const found = await discover({ dir: skillsDir });
-      if (found.length > 0) {
-        collected.push(...found);
-        // 数量与资源条目分开记录：条目依赖 withViewer() 注册的 rootId，
-        // 数量不依赖——无 viewer 时面板仍应知道该 feature 带技能。
-        this.featureSkillCounts.set(name, found.length);
-        const pkgInfo = feature.getPackageInfo?.() || getPackageInfoFromSource(feature.source);
-        let packageRoot: string | null = null;
-        try {
-          if (pkgInfo?.root) packageRoot = realpathSync(pkgInfo.root);
-        } catch { /* package root may be unavailable for dynamically supplied features */ }
-        if (packageRoot) {
-          const root = this.featureResourceRootIds.get(name);
-          if (root === undefined) continue;
-          const skills = found.flatMap(skill => {
-            try {
-              const skillPath = realpathSync(skill.path);
-              const packageRootLower = packageRoot!.toLowerCase();
-              const skillPathLower = skillPath.toLowerCase();
-              if (skillPathLower !== packageRootLower && !skillPathLower.startsWith(packageRootLower + sep.toLowerCase())) {
-                return [];
-              }
-              return [{
-                name: skill.name,
-                description: skill.description,
-                root,
-                path: relative(packageRoot!, skillPath).split(sep).join('/'),
-              }];
-            } catch {
-              return [];
-            }
-          });
-          this.featureSkills.set(name, skills);
-        }
-      }
-    }
-
-    return collected;
-  }
 
   // ========== 内部方法 ==========
 

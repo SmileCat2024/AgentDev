@@ -460,6 +460,29 @@ describe('Context', () => {
       const enriched = ctx.getAllEnriched();
       expect(enriched[1].sequence).toBeGreaterThan(enriched[0].sequence);
     });
+
+    it('keeps existing enriched identity and never reuses sequences when restore backfills missing entries', () => {
+      const ctx = new Context();
+      ctx.addUserMessage('a', 0);
+      ctx.addUserMessage('b', 0);
+      ctx.addUserMessage('c', 0);
+      const snapshot = ctx.toJSON();
+      const kept = snapshot.enrichedMessages![0]!;
+      snapshot.enrichedMessages = [kept];
+
+      const restored = new Context();
+      restored.restore(snapshot);
+      const enriched = restored.getAllEnriched();
+      expect(enriched[0].id).toBe(kept.id);
+      expect(enriched[0].sequence).toBe(kept.sequence);
+      const sequences = enriched.map(m => m.sequence);
+      expect(new Set(sequences).size).toBe(sequences.length);
+
+      restored.addUserMessage('d', 1);
+      const after = restored.getAllEnriched().map(m => m.sequence);
+      expect(new Set(after).size).toBe(after.length);
+      expect(after[after.length - 1]).toBeGreaterThan(Math.max(...sequences));
+    });
   });
 
   // ========== 边界原语 ==========

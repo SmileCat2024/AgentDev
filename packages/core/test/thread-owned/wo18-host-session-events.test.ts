@@ -485,7 +485,8 @@ describe('WO-18 ThreadHost session events, outcome and usage (O2)', () => {
       ]);
 
       const outcome = await host.runNextInput();
-      expect(outcome.status).toBe('completed');
+      expect(outcome.status).toBe('continued');
+      expect(outcome.reason).toBe('suspended');
       expect(outcome.source).toBe('feishu');
       expect(outcome.sourceRef).toBe('msg-9');
       expect(outcome.model).toEqual({ providerStopReason: 'content_filter' });
@@ -504,12 +505,12 @@ describe('WO-18 ThreadHost session events, outcome and usage (O2)', () => {
       expect(completed).toMatchObject({
         type: 'turn.completed',
         turn: 0,
+        suspended: true,
         source: 'feishu',
         sourceRef: 'msg-9',
         pendingWakeups: [{ source: 'shell', id: 'w-1', summary: 'sleep 100' }],
         usage: { inputTokens: 3, outputTokens: 2, totalTokens: 5 },
       });
-      expect((completed as { suspended?: boolean } | undefined)?.suspended).toBeUndefined();
     } finally {
       await host.dispose();
     }

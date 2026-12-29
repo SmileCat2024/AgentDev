@@ -398,6 +398,29 @@ export class Context {
     this.enrichedMessages = snapshot.enrichedMessages
       ? cloneEnrichedMessages(snapshot.enrichedMessages)
       : [];
+    // 消息身份契约：sequence 是本 Context 内单调的身份分配器。
+    // 先按已保留 enriched 的最大序号与快照分配器确定起点，再补建缺位：
+    // - 不能沿用旧 Context 的 sequence（会把已存在序号重新分配给新消息）；
+    // - 不能先补建再无条件用 snapshot.sequence 覆盖（会回退分配器，导致后续
+    //   追加与补建条目序号冲突）。
+    let maxExistingSequence = -1;
+    for (const enriched of this.enrichedMessages) {
+      if (
+        typeof enriched.sequence === 'number'
+        && Number.isFinite(enriched.sequence)
+        && enriched.sequence > maxExistingSequence
+      ) {
+        maxExistingSequence = enriched.sequence;
+      }
+    }
+    const snapshotSequence =
+      typeof snapshot.sequence === 'number' && Number.isFinite(snapshot.sequence)
+        ? snapshot.sequence
+        : null;
+    this.sequence =
+      snapshotSequence === null
+        ? Math.max(this.enrichedMessages.length, maxExistingSequence + 1)
+        : Math.max(snapshotSequence, maxExistingSequence + 1);
     // 结构失配的存量快照（旧版本写入路径不落 enriched）：缺位按对应
     // messages 补建对齐，时间锚不可知（null，消费方按"无时间锚"降级）。
     // 不对齐会让后续追加消息的 enriched 索引持续错位。
@@ -410,7 +433,6 @@ export class Context {
         this.updateIndexes(enriched);
       }
     }
-    this.sequence = snapshot.sequence ?? this.enrichedMessages.length;
     this.generation = snapshot.generation ?? this.generation + 1;
     this.tombstones = snapshot.tombstones
       ? snapshot.tombstones.map(cloneTombstone)

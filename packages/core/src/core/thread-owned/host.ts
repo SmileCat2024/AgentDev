@@ -45,6 +45,8 @@ import {
 } from './context-access.js';
 import { ToolRegistry } from '../tool.js';
 import { DataSourceRegistry } from '../../template/data-source.js';
+import type { SkillMetadata } from '../../skills/types.js';
+import { injectFeatureSkills } from '../feature-skill-collection.js';
 import { TemplateComposer } from '../../template/composer.js';
 import { TemplateLoader } from '../../template/loader.js';
 import { PlaceholderResolver } from '../../template/resolver.js';
@@ -89,11 +91,13 @@ import type {
   LLMClient,
   LLMMeta,
   LLMResponse,
+  EnrichedMessage,
   Message,
   Notification,
   Tool,
   ToolCall,
   ToolExecutionContext,
+  ToolTerminationReason,
   TurnKind,
   UserInputRequest,
   UserInputResponse,
@@ -121,9 +125,31 @@ import {
 } from '../notification.js';
 import { ExecutionStatus as ExecutionStatusTracker } from '../execution-status.js';
 import { createLogger, runWithLogScope, type Logger } from '../logging.js';
-import { isWithImagesResult } from '../tool-result-images.js';
-import { isWithDisplayResult } from '../tool-result-display.js';
-import { isWithRewriteResult } from '../tool-call-rewrite.js';
+import { classifyExecutionError } from '../agent/execution-error.js';
+import {
+  MAX_EMPTY_RESPONSE_RETRIES,
+  TRUNCATED_WITHOUT_CONTENT_MESSAGE,
+  TRUNCATION_NOT_CONTINUED_MESSAGE,
+  emptyResponseExhaustedMessage,
+  isEmptyModelResponse,
+  isLegitimateEmptyResponse,
+  isOutputTruncated,
+  isTruncatedWithoutContent,
+  requestModelWithAuthRecovery,
+  withEmptyRetries,
+} from '../agent/model-request.js';
+import {
+  buildErrorExecResult,
+  buildInterruptedToolResult,
+  executeToolWithTermination,
+  toToolExecResult,
+} from '../agent/tool-execution.js';
+import {
+  isStepFinishTruncationError,
+  resolveStepFinishAction,
+  runToolBatch,
+} from '../agent/step-policy.js';
+import { getRetryDelay, sleep } from '../retry.js';
 import type { DataSourceRegistry as DataSourceRegistryType } from '../../template/data-source.js';
 
 import type { ThreadEventStore } from './store.js';
@@ -426,6 +452,14 @@ function pickOutcomeExtras(input: {
   };
 }
 
+/** host 失败结果保留顶层 error 字段（既有存储/会话事件契约）。 */
+function buildHostErrorExecResult(
+  message: string,
+  interrupted?: { reason: ToolTerminationReason },
+): ToolExecResult {
+  return buildErrorExecResult(message, interrupted, { includeErrorField: true });
+}
+
 function digestToolResult(result: ToolExecResult): string {
   const payload = {
     success: result.success,
@@ -440,31 +474,6 @@ function digestToolResult(result: ToolExecResult): string {
   } catch {
     return sha256Prefixed({ fallback: String(payload.result) });
   }
-}
-
-function buildSuccessExecResult(data: unknown): ToolExecResult {
-  if (isWithImagesResult(data)) {
-    return { success: true, result: data.text, images: data.images };
-  }
-  if (isWithDisplayResult(data)) {
-    return { success: true, result: data.text, display: data.display };
-  }
-  if (isWithRewriteResult(data)) {
-    return {
-      success: true,
-      result: data.text,
-      effectiveCall: data.effectiveCall,
-      ...(data.display !== undefined ? { display: data.display } : {}),
-    };
-  }
-  return {
-    success: true,
-    result: typeof data === 'string' ? data : JSON.stringify(data ?? null),
-  };
-}
-
-function buildErrorExecResult(message: string): ToolExecResult {
-  return { success: false, result: { error: message }, error: message };
 }
 
 function cloneMessage(message: Message): Message {
@@ -645,7 +654,7 @@ export type ThreadHostAdoptPendingInputResult =
     };
 
 export interface ThreadHostCallOutcome {
-  readonly status: 'completed' | 'rejected' | 'error' | 'cancelled' | 'limit_reached';
+  readonly status: 'completed' | 'continued' | 'rejected' | 'error' | 'cancelled' | 'limit_reached';
   readonly reason: string;
   readonly inputId: string | null;
   readonly response: string;
@@ -653,7 +662,12 @@ export interface ThreadHostCallOutcome {
   readonly decisionIds: readonly string[];
   readonly toolCallIds: readonly string[];
   readonly facts: readonly EventEnvelope[];
-  readonly error?: { readonly code: string; readonly message: string };
+  readonly error?: {
+    readonly code: string;
+    readonly message: string;
+    readonly statusCode?: number;
+    readonly retryable?: boolean;
+  };
   /** 最后一次模型请求的来源信息（对齐 CallOutcome.model；拿到 stopReason 才带）。 */
   readonly model?: ModelRequestOutcome;
   /** 回合结束时刻仍待唤醒的工作快照；非空才带。 */
@@ -903,6 +917,35 @@ interface ThreadHostSessionTransitionSnapshot {
   readonly sessionTransitionContinuity: boolean;
   readonly consumptionClosed: { readonly reason: string; readonly message: string } | null;
 }
+
+type PreparedToolOutcome =
+  | {
+      readonly kind: 'immediate';
+      readonly result: ToolExecResult;
+      readonly tool: Tool | undefined;
+      readonly toolSource: string | undefined;
+      readonly hookContext: Context;
+      readonly startedAt: number;
+    }
+  | {
+      readonly kind: 'execute';
+      readonly tool: Tool;
+      readonly toolSource: string | undefined;
+      readonly hookContext: Context;
+      readonly executionContext: ToolExecutionContext;
+    };
+
+type PreparedToolRunOutcome =
+  | {
+      readonly status: 'executed';
+      readonly result: ToolExecResult;
+      readonly facts: readonly EventEnvelope[];
+    }
+  | {
+      readonly status: 'failed';
+      readonly error: Error;
+      readonly facts: readonly EventEnvelope[];
+    };
 
 /** 宿主对外暴露的最小 Agent 兼容外观：仅满足官方 Feature 在钩子/tool 上下文里的既有约定。 */
 export class ThreadHostAgentFacade {
@@ -1331,7 +1374,7 @@ export class ThreadHost {
         (() => (this.llm?.modelName ? { modelName: this.llm.modelName } : {})),
       hasModelResolver:
         overrides?.hasModelResolver ??
-        (() => false),
+        (() => typeof overrides?.setModel === 'function'),
     };
   }
 
@@ -2955,12 +2998,36 @@ export class ThreadHost {
     return projectContextBlocks(prefix).blocks.find((block) => block.blockId === blockId);
   }
 
+  /**
+   * 用账本已提交 surface（+ 未提交贡献）重建工作 Context。
+   *
+   * 消息身份契约：重建是同一工作上下文内的副本同步，不是新会话。与当前
+   * 内容相同的已存在消息必须保留其 enriched 身份（id / sequence / timestamp
+   * 等），只有真正新增的消息才从单调分配器领取新序号。否则每轮多次
+   * syncWorkingContext 都会把旧消息重新丰富化，导致 user sequence 漂移、
+   * 依赖稳定消息身份的 Feature 把同一轮误判为新输入。
+   */
   private restoreWorkingContext(messages: readonly Message[]): void {
+    const nextMessages = messages.map((message) => cloneMessage(message));
+    const previousMessages = this.context.getAll();
+    const previousEnriched = this.context.getAllEnriched();
+    const preservedEnriched: EnrichedMessage[] = [];
+    let matched = 0;
+    while (
+      matched < previousMessages.length
+      && matched < nextMessages.length
+      && matched < previousEnriched.length
+      && stableStringify(previousMessages[matched]) === stableStringify(nextMessages[matched])
+    ) {
+      preservedEnriched.push(previousEnriched[matched]!);
+      matched += 1;
+    }
     this.context.restore({
       version: 2,
-      messages: messages.map((message) => cloneMessage(message)),
-      enrichedMessages: [],
-      sequence: messages.length,
+      messages: nextMessages,
+      enrichedMessages: preservedEnriched,
+      // 分配器只前进不回退：被丢弃的消息序号不复用于新消息。
+      sequence: this.context.captureBoundary().sequence,
       generation: this.context.getGeneration(),
     });
   }
@@ -3354,7 +3421,7 @@ export class ThreadHost {
           : 'tool call outcome is unknown or incomplete after runtime recovery; reconcile before retrying';
         message = buildToolBlockMessage(
           { id: callId, name: toolName, arguments: {} },
-          buildErrorExecResult(reason),
+          buildHostErrorExecResult(reason),
           undefined,
         );
       }
@@ -3541,7 +3608,15 @@ export class ThreadHost {
       });
     }
 
+    // 与旧 Agent 同源：初始化各 Feature 前收集自带 skills 并注入 SkillFeature。
+    const skillFeature = this.features.get('skill') as unknown as
+      | { addFeatureSkills?: (skills: SkillMetadata[]) => void }
+      | undefined;
+    await injectFeatureSkills(this.orderedFeatures, skillFeature);
+
     for (const feature of this.orderedFeatures) {
+      // getAsyncTools/onInitiate 可能先申请资源再抛错；进入初始化即交由 dispose 逆序回收。
+      this.initializedFeatures.push(feature);
       await this.initSingleFeature(feature);
     }
 
@@ -3695,7 +3770,6 @@ export class ThreadHost {
           this.contextInjectors.push({ pattern, injector });
         }
       }
-      this.initializedFeatures.push(feature);
     } catch (error) {
       throw new ThreadHostError(
         'feature_init_failed',
@@ -3749,35 +3823,38 @@ export class ThreadHost {
         ...(sourceRef !== undefined ? { sourceRef } : {}),
         ...(currentModel() !== undefined ? { model: currentModel() } : {}),
       });
+    const cancelNow = async (): Promise<ThreadHostCallOutcome> => {
+      await this.dispatchTurnInterrupted({
+        observation,
+        turnId,
+        cause: this.activeTurnCause,
+      });
+      this.currentTurnId = null;
+      return this.finishCall({
+        status: 'cancelled',
+        reason: 'cancelled',
+        inputId: pending.inputId,
+        response: lastResponse,
+        steps,
+        facts,
+        decisionIds,
+        toolCallIds,
+        startedAt,
+        input: effectiveInput,
+        callIndex,
+        turnId,
+        observation,
+        ...(source !== undefined ? { source } : {}),
+        ...(sourceRef !== undefined ? { sourceRef } : {}),
+        ...(currentModel() !== undefined ? { model: currentModel() } : {}),
+        ...(cancelCause() !== undefined ? { interruptedBy: cancelCause()! } : {}),
+      });
+    };
 
     try {
       for (let step = 0; step < maxSteps; step += 1) {
         if (options.signal?.aborted) {
-          await this.dispatchTurnInterrupted({
-            observation,
-            turnId,
-            cause: this.activeTurnCause,
-          });
-          this.currentTurnId = null;
-          return this.finishCall({
-            status: 'cancelled',
-            reason: 'cancelled',
-            inputId: pending.inputId,
-            response: lastResponse,
-            steps,
-            facts,
-            decisionIds,
-            toolCallIds,
-            startedAt,
-            input: effectiveInput,
-            callIndex,
-            turnId,
-            observation,
-            ...(source !== undefined ? { source } : {}),
-            ...(sourceRef !== undefined ? { sourceRef } : {}),
-            ...(currentModel() !== undefined ? { model: currentModel() } : {}),
-            ...(cancelCause() !== undefined ? { interruptedBy: cancelCause()! } : {}),
-          });
+          return cancelNow();
         }
         await this.syncWorkingContext();
         await this.dispatchObserveHooks(CoreLifecycle.StepStart, {
@@ -3820,31 +3897,48 @@ export class ThreadHost {
           );
         }
 
-        // 模型归因以请求发出时刻的 meta 为准（与旧 react-loop 一致）。
-        const modelAtRequest = this.getModelControl().getLLMMeta();
-        let response: LLMResponse;
-        try {
-          const chatOptions: LLMChatOptions | undefined = options.signal
-            ? { ...(options.llmOptions ?? {}), signal: options.signal }
-            : options.llmOptions;
-          response = await runWithLogScope(
+        let response!: LLMResponse;
+        let responseTruncated = false;
+        let legitimateEmpty = false;
+        // 每次物理请求现取当前 LLM、signal/llmOptions，并按请求单独观测。
+        const requestModel = (): Promise<LLMResponse> =>
+          runWithLogScope(
             { namespace: 'thread.host.llm', tags: ['llm'] },
             () =>
-              withObservedModelRequest(() =>
-                this.llm!.chat(requestMessages, this.tools.getAll(), chatOptions),
-              ),
+              withObservedModelRequest(() => {
+                const llm = this.getLLM();
+                if (!llm) {
+                  throw new ThreadHostError(
+                    'model_request_failed',
+                    'ThreadHost.runInput requires an LLMClient (options.llm or options.config.llm)',
+                    { stage: 'request' },
+                  );
+                }
+                const chatOptions: LLMChatOptions | undefined = options.signal
+                  ? { ...(options.llmOptions ?? {}), signal: options.signal }
+                  : options.llmOptions;
+                return llm.chat(requestMessages, this.tools.getAll(), chatOptions);
+              }),
           );
-        } catch (error) {
-          if (options.signal?.aborted) {
-            await this.dispatchTurnInterrupted({
-              observation,
-              turnId,
-              cause: this.activeTurnCause,
+        for (let emptyAttempt = 0; emptyAttempt <= MAX_EMPTY_RESPONSE_RETRIES; emptyAttempt += 1) {
+          // 模型归因以请求发出时刻的 meta 为准（与旧 react-loop 一致）。
+          const modelAtRequest = this.getModelControl().getLLMMeta();
+          try {
+            response = await requestModelWithAuthRecovery(requestModel, {
+              getLLMMeta: () => this.getModelControl().getLLMMeta(),
+              hasModelResolver: () => this.getModelControl().hasModelResolver(),
+              setModel: (presetName, opts) => this.getModelControl().setModel(presetName, opts),
             });
-            this.currentTurnId = null;
+          } catch (error) {
+            if (options.signal?.aborted) {
+              return cancelNow();
+            }
+            const classified = classifyExecutionError(error, {
+              fallbackCategory: 'model_request_failed',
+            });
             return this.finishCall({
-              status: 'cancelled',
-              reason: 'cancelled',
+              status: 'error',
+              reason: classified.category,
               inputId: pending.inputId,
               response: lastResponse,
               steps,
@@ -3856,46 +3950,113 @@ export class ThreadHost {
               callIndex,
               turnId,
               observation,
+              error: {
+                code: classified.category,
+                message: classified.message,
+                ...(typeof classified.statusCode === 'number'
+                  ? { statusCode: classified.statusCode }
+                  : {}),
+                ...(typeof classified.retryable === 'boolean'
+                  ? { retryable: classified.retryable }
+                  : {}),
+              },
               ...(source !== undefined ? { source } : {}),
               ...(sourceRef !== undefined ? { sourceRef } : {}),
               ...(currentModel() !== undefined ? { model: currentModel() } : {}),
-              ...(cancelCause() !== undefined ? { interruptedBy: cancelCause()! } : {}),
             });
           }
-          const message = errorMessage(error);
-          return this.finishCall({
-            status: 'error',
-            reason: 'model_request_failed',
-            inputId: pending.inputId,
-            response: lastResponse,
-            steps,
-            facts,
-            decisionIds,
-            toolCallIds,
-            startedAt,
-            input: effectiveInput,
-            callIndex,
-            turnId,
-            observation,
-            error: { code: 'model_request_failed', message },
-            ...(source !== undefined ? { source } : {}),
-            ...(sourceRef !== undefined ? { sourceRef } : {}),
-            ...(currentModel() !== undefined ? { model: currentModel() } : {}),
-          });
-        }
 
-        providerStopReason = response.stopReason;
-        if (response.usage) {
-          this.usageStats.record(
-            callIndex,
-            step,
-            response.usage,
-            {
-              ...(modelAtRequest.modelName ? { modelName: modelAtRequest.modelName } : {}),
-              ...(modelAtRequest.presetName ? { presetName: modelAtRequest.presetName } : {}),
-            },
-            response.timing,
-          );
+          providerStopReason = response.stopReason;
+          if (response.usage) {
+            this.usageStats.record(
+              callIndex,
+              step,
+              response.usage,
+              {
+                ...(modelAtRequest.modelName ? { modelName: modelAtRequest.modelName } : {}),
+                ...(modelAtRequest.presetName ? { presetName: modelAtRequest.presetName } : {}),
+              },
+              response.timing,
+            );
+          }
+
+          const truncated = isOutputTruncated(response);
+          if (truncated) {
+            response = { ...response, toolCalls: undefined };
+            if (isTruncatedWithoutContent(response)) {
+              const message = TRUNCATED_WITHOUT_CONTENT_MESSAGE;
+              this.currentTurnId = null;
+              return this.finishCall({
+                status: 'error',
+                reason: 'output_truncated',
+                inputId: pending.inputId,
+                response: '',
+                steps,
+                facts,
+                decisionIds,
+                toolCallIds,
+                startedAt,
+                input: effectiveInput,
+                callIndex,
+                turnId,
+                observation,
+                error: { code: 'output_truncated', message },
+                ...(source !== undefined ? { source } : {}),
+                ...(sourceRef !== undefined ? { sourceRef } : {}),
+                ...(currentModel() !== undefined ? { model: currentModel() } : {}),
+              });
+            }
+            responseTruncated = true;
+            if (response.timing && emptyAttempt > 0) {
+              response = { ...response, timing: withEmptyRetries(response.timing, emptyAttempt) };
+            }
+            break;
+          }
+
+          if (isEmptyModelResponse(response)) {
+            const isLegitimateEmpty = isLegitimateEmptyResponse(response);
+            if (isLegitimateEmpty) {
+              legitimateEmpty = true;
+              if (response.timing && emptyAttempt > 0) {
+                response = { ...response, timing: withEmptyRetries(response.timing, emptyAttempt) };
+              }
+              break;
+            }
+            if (emptyAttempt < MAX_EMPTY_RESPONSE_RETRIES) {
+              if (options.signal?.aborted) return cancelNow();
+              try {
+                await sleep(getRetryDelay(emptyAttempt + 1), options.signal);
+              } catch {
+                if (options.signal?.aborted) return cancelNow();
+              }
+              continue;
+            }
+            const message = emptyResponseExhaustedMessage(MAX_EMPTY_RESPONSE_RETRIES);
+            this.currentTurnId = null;
+            return this.finishCall({
+              status: 'error',
+              reason: 'empty_response',
+              inputId: pending.inputId,
+              response: '',
+              steps,
+              facts,
+              decisionIds,
+              toolCallIds,
+              startedAt,
+              input: effectiveInput,
+              callIndex,
+              turnId,
+              observation,
+              error: { code: 'empty_response', message },
+              ...(source !== undefined ? { source } : {}),
+              ...(sourceRef !== undefined ? { sourceRef } : {}),
+              ...(currentModel() !== undefined ? { model: currentModel() } : {}),
+            });
+          }
+          if (response.timing && emptyAttempt > 0) {
+            response = { ...response, timing: withEmptyRetries(response.timing, emptyAttempt) };
+          }
+          break;
         }
 
         // 只有包含目标工具结果的实际模型请求成功取得响应，才确认
@@ -3905,19 +4066,18 @@ export class ThreadHost {
         this.enqueueStoredToolDeliveries(requestLedgerPrefix, requestMessages);
         await this.confirmPendingToolDeliveries(requestMessages, facts);
 
-        const normalizedResponse: LLMResponse =
-          response.stopReason === 'max_tokens' || response.stopReason === 'length'
-            ? { ...response, toolCalls: undefined }
-            : response;
+        const normalizedResponse: LLMResponse = response;
         lastResponse = normalizedResponse.content ?? '';
-        await this.commitBlockMessage({
-          producer: 'model-output',
-          kind: 'assistant',
-          message: buildAssistantBlockMessage(normalizedResponse),
-          factSink: facts,
-        });
-        emitAssistantResponseEvents(normalizedResponse, callIndex, this.sessionEventSink);
-        await this.syncWorkingContext();
+        if (!legitimateEmpty) {
+          await this.commitBlockMessage({
+            producer: 'model-output',
+            kind: 'assistant',
+            message: buildAssistantBlockMessage(normalizedResponse),
+            factSink: facts,
+          });
+          emitAssistantResponseEvents(normalizedResponse, callIndex, this.sessionEventSink);
+          await this.syncWorkingContext();
+        }
 
         const decisionId = this.makeId('decision');
         const recorded = await this.composition.recordDecision(
@@ -3963,14 +4123,43 @@ export class ThreadHost {
           );
           steps = step + 1;
           await this.flushPendingContributions({ factSink: facts });
-          if (stepFinishDecision.decision === Decision.Approve) {
+          const stepFinishResolution = resolveStepFinishAction({
+            hasToolCalls: false,
+            decision: stepFinishDecision.decision,
+          });
+          if (stepFinishResolution.action === 'continue') {
             continue;
           }
           this.currentTurnId = null;
+          if (isStepFinishTruncationError({
+            hasToolCalls: false,
+            responseTruncated,
+            action: stepFinishResolution.action,
+          })) {
+            const message = TRUNCATION_NOT_CONTINUED_MESSAGE;
+            return this.finishCall({
+              status: 'error',
+              reason: 'output_truncated',
+              inputId: pending.inputId,
+              response: lastResponse,
+              steps,
+              facts,
+              decisionIds,
+              toolCallIds,
+              startedAt,
+              input: effectiveInput,
+              callIndex,
+              turnId,
+              observation,
+              error: { code: 'output_truncated', message },
+              ...(source !== undefined ? { source } : {}),
+              ...(sourceRef !== undefined ? { sourceRef } : {}),
+              ...(currentModel() !== undefined ? { model: currentModel() } : {}),
+            });
+          }
           return this.finishCall({
             status: 'completed',
-            reason:
-              stepFinishDecision.decision === Decision.Deny ? 'hook_denied' : 'completed',
+            reason: stepFinishResolution.denied ? 'hook_denied' : 'completed',
             inputId: pending.inputId,
             response: lastResponse,
             steps,
@@ -3988,24 +4177,20 @@ export class ThreadHost {
           });
         }
 
-        for (let index = 0; index < toolCalls.length; index += 1) {
-          // 中止后不再发起新的工具调用；已开始的工具由执行上下文 signal 自行收尾。
-          if (options.signal?.aborted) break;
-          const toolCall = toolCalls[index];
-          const ledgerCallId = `${decisionId}:${index}:${toolCall.id || 'call'}`;
-          await this.executeSingleTool({
-            toolCall,
-            ledgerCallId,
-            step,
-            callIndex,
-            input: effectiveInput,
-            ...(options.signal ? { signal: options.signal } : {}),
-            facts,
-            decisionIds,
-            toolCallIds,
-          });
-        }
+        const toolBatch = await this.executeToolBatch({
+          toolCalls,
+          decisionId,
+          step,
+          callIndex,
+          input: effectiveInput,
+          ...(options.signal ? { signal: options.signal } : {}),
+          facts,
+          toolCallIds,
+        });
         await this.flushPendingContributions({ factSink: facts });
+        if (toolBatch.interrupted) {
+          return cancelNow();
+        }
 
         const stepFinishDecision = await this.dispatchGuardHooks(
           CoreLifecycle.StepFinish,
@@ -4020,18 +4205,22 @@ export class ThreadHost {
             hasActiveSubAgents: false,
             hasPendingMessages: false,
             hasPendingWakeups: this.collectPendingWakeups().length > 0,
-            waitCalled: toolCalls.some((call) => call.name === 'wait'),
+            waitCalled: toolBatch.waitCalled,
           } satisfies StepFinishDecisionContext,
           decisionTarget,
           facts,
         );
         steps = step + 1;
         await this.flushPendingContributions({ factSink: facts });
-        if (stepFinishDecision.decision === Decision.Deny) {
+        const stepFinishResolution = resolveStepFinishAction({
+          hasToolCalls: true,
+          decision: stepFinishDecision.decision,
+        });
+        if (stepFinishResolution.action === 'end') {
           this.currentTurnId = null;
           return this.finishCall({
             status: 'completed',
-            reason: 'hook_denied',
+            reason: stepFinishResolution.denied ? 'hook_denied' : 'completed',
             inputId: pending.inputId,
             response: lastResponse,
             steps,
@@ -4160,21 +4349,30 @@ export class ThreadHost {
     readonly callIndex: number;
     readonly turnId: string;
     readonly observation: RunObservationState;
-    readonly error?: { readonly code: string; readonly message: string };
+    readonly error?: {
+      readonly code: string;
+      readonly message: string;
+      readonly statusCode?: number;
+      readonly retryable?: boolean;
+    };
     readonly source?: string;
     readonly sourceRef?: string;
     readonly model?: ModelRequestOutcome;
     readonly interruptedBy?: string;
   }): Promise<ThreadHostCallOutcome> {
     const finishedAt = this.now();
-    const executionStatus: ExecutionStatus =
-      input.status === 'completed'
+    const pendingWakeups = this.collectPendingWakeups();
+    const suspended = input.status === 'completed' && pendingWakeups.length > 0;
+    const executionStatus: ExecutionStatus = suspended
+      ? 'continued'
+      : input.status === 'completed'
         ? 'completed'
         : input.status === 'cancelled'
           ? 'cancelled'
           : 'failed';
-    const executionReason: ExecutionReason =
-      input.status === 'completed'
+    const executionReason: ExecutionReason = suspended
+      ? 'suspended'
+      : input.status === 'completed'
         ? input.reason === 'hook_denied'
           ? 'completed'
           : 'completed'
@@ -4187,9 +4385,14 @@ export class ThreadHost {
       ? {
           category: input.error.code,
           message: input.error.message,
+          ...(typeof input.error.statusCode === 'number'
+            ? { statusCode: input.error.statusCode }
+            : {}),
+          ...(typeof input.error.retryable === 'boolean'
+            ? { retryable: input.error.retryable }
+            : {}),
         }
       : undefined;
-    const pendingWakeups = this.collectPendingWakeups();
     const extras = pickOutcomeExtras({
       pendingWakeups,
       ...(input.source !== undefined ? { source: input.source } : {}),
@@ -4230,8 +4433,8 @@ export class ThreadHost {
     await this.flushPendingContributions({ factSink: input.facts });
 
     return {
-      status: input.status,
-      reason: input.reason,
+      status: suspended ? 'continued' : input.status,
+      reason: suspended ? 'suspended' : input.reason,
       inputId: input.inputId,
       response: input.response,
       steps: input.steps,
@@ -4245,18 +4448,15 @@ export class ThreadHost {
     };
   }
 
-  private async executeSingleTool(input: {
+  private async prepareToolCall(input: {
     readonly toolCall: ToolCall;
     readonly ledgerCallId: string;
     readonly step: number;
-    readonly callIndex: number;
     readonly input: string;
     readonly signal?: AbortSignal;
     readonly facts: EventEnvelope[];
-    readonly decisionIds: string[];
-    readonly toolCallIds: string[];
-  }): Promise<void> {
-    const { toolCall, ledgerCallId, step, callIndex, input: callInput, facts, toolCallIds } = input;
+  }): Promise<PreparedToolOutcome> {
+    const { toolCall, ledgerCallId, step, input: callInput, facts } = input;
     const toolName = toolCall.name;
     const tool = this.tools.get(toolName);
     const toolSource = this.tools.getSource(toolName);
@@ -4282,42 +4482,29 @@ export class ThreadHost {
       facts,
     );
     if (guard.decision === Decision.Deny) {
-      const result = buildErrorExecResult(guard.reason ?? 'Tool blocked by reverse hook');
-      await this.commitToolResultBlock(toolCall, result, toolSource, facts);
-      emitToolResultEvents(toolCall, result, callIndex, this.sessionEventSink);
-      await this.syncWorkingContext();
-      await this.dispatchToolFinishedObserve({
-        toolCall,
+      return {
+        kind: 'immediate',
+        result: buildHostErrorExecResult(guard.reason ?? 'Tool blocked by reverse hook'),
         tool,
-        step,
-        input: callInput,
-        context: hookContext,
-        result,
+        toolSource,
+        hookContext,
         startedAt: this.now(),
-      });
-      return;
+      };
     }
     if (!tool || this.tools.isDisabled(toolName)) {
       const message = !tool
         ? `Tool "${toolName}" not found`
         : 'This tool is currently disabled and cannot be used.';
-      const result = buildErrorExecResult(message);
-      await this.commitToolResultBlock(toolCall, result, toolSource, facts);
-      emitToolResultEvents(toolCall, result, callIndex, this.sessionEventSink);
-      await this.syncWorkingContext();
-      await this.dispatchToolFinishedObserve({
-        toolCall,
+      return {
+        kind: 'immediate',
+        result: buildHostErrorExecResult(message),
         tool,
-        step,
-        input: callInput,
-        context: hookContext,
-        result,
+        toolSource,
+        hookContext,
         startedAt: this.now(),
-      });
-      return;
+      };
     }
 
-    const startedAt = this.now();
     let executionContext: ToolExecutionContext | undefined;
     for (const { pattern, injector } of this.contextInjectors) {
       const matches =
@@ -4338,66 +4525,155 @@ export class ThreadHost {
       termination: () => null,
       registerContinuationRequest: () => undefined,
     };
+    return { kind: 'execute', tool, toolSource, hookContext, executionContext };
+  }
 
+  private async runPreparedTool(input: {
+    readonly prepared: Extract<PreparedToolOutcome, { kind: 'execute' }>;
+    readonly toolCall: ToolCall;
+    readonly ledgerCallId: string;
+    readonly step: number;
+    readonly callIndex: number;
+    readonly input: string;
+  }): Promise<PreparedToolRunOutcome> {
+    const toolName = input.toolCall.name;
     const adapter = this.createToolSideEffectAdapter({
-      tool,
-      toolCall,
-      ledgerCallId,
+      tool: input.prepared.tool,
+      toolCall: input.toolCall,
+      ledgerCallId: input.ledgerCallId,
       toolName,
-      executionContext,
+      executionContext: input.prepared.executionContext,
     });
-    const run = await this.runtime.executeToolCall(
-      {
-        callId: ledgerCallId,
-        toolName,
-        input: toolCall.arguments,
-      },
-      adapter,
-      this.nextMeta('tool.execute'),
-    );
-    if (run.status === 'rejected') {
-      throw new ThreadHostError(
-        'tool_execution_failed',
-        `tool "${toolName}" was rejected before execution: ${run.message}`,
-        { reason: run.reason, callId: ledgerCallId, toolName },
+    let run;
+    try {
+      run = await this.runtime.executeToolCall(
+        {
+          callId: input.ledgerCallId,
+          toolName,
+          input: input.toolCall.arguments,
+        },
+        adapter,
+        this.nextMeta('tool.execute'),
       );
+    } catch (error) {
+      return {
+        status: 'failed',
+        facts: [],
+        error: error instanceof Error ? error : new Error(String(error)),
+      };
+    }
+    if (run.status === 'rejected') {
+      return {
+        status: 'failed',
+        facts: [],
+        error: new ThreadHostError(
+          'tool_execution_failed',
+          `tool "${toolName}" was rejected before execution: ${run.message}`,
+          { reason: run.reason, callId: input.ledgerCallId, toolName },
+        ),
+      };
     }
     if (run.status === 'partial') {
-      facts.push(run.started);
-      throw new ThreadHostError(
-        'tool_execution_failed',
-        `tool "${toolName}" started but its result was not persisted: ${run.message}`,
-        { reason: run.reason, callId: ledgerCallId, toolName },
-      );
+      return {
+        status: 'failed',
+        facts: [run.started],
+        error: new ThreadHostError(
+          'tool_execution_failed',
+          `tool "${toolName}" started but its result was not persisted: ${run.message}`,
+          { reason: run.reason, callId: input.ledgerCallId, toolName },
+        ),
+      };
     }
-    facts.push(run.started, run.stored);
-    toolCallIds.push(ledgerCallId);
-
-    const entry = this.toolResults.get(ledgerCallId);
+    const entry = this.toolResults.get(input.ledgerCallId);
     if (!entry) {
-      throw new ThreadHostError(
-        'tool_execution_failed',
-        `tool "${toolName}" completed without a host result entry`,
-        { callId: ledgerCallId, toolName },
-      );
+      return {
+        status: 'failed',
+        facts: [run.started, run.stored],
+        error: new ThreadHostError(
+          'tool_execution_failed',
+          `tool "${toolName}" completed without a host result entry`,
+          { callId: input.ledgerCallId, toolName },
+        ),
+      };
     }
+    return { status: 'executed', result: entry.result, facts: [run.started, run.stored] };
+  }
 
-    let deliveredResult = entry.result;
+  private async commitImmediateToolResult(input: {
+    readonly toolCall: ToolCall;
+    readonly prepared: Extract<PreparedToolOutcome, { kind: 'immediate' }>;
+    readonly step: number;
+    readonly callIndex: number;
+    readonly input: string;
+    readonly facts: EventEnvelope[];
+  }): Promise<void> {
+    await this.commitToolResultBlock(
+      input.toolCall,
+      input.prepared.result,
+      input.prepared.toolSource,
+      input.facts,
+    );
+    emitToolResultEvents(
+      input.toolCall,
+      input.prepared.result,
+      input.callIndex,
+      this.sessionEventSink,
+    );
+    await this.syncWorkingContext();
+    await this.dispatchToolFinishedObserve({
+      toolCall: input.toolCall,
+      tool: input.prepared.tool,
+      step: input.step,
+      input: input.input,
+      context: input.prepared.hookContext,
+      result: input.prepared.result,
+      startedAt: input.prepared.startedAt,
+    });
+  }
+
+  private async commitPaddedInterruptedToolResult(input: {
+    readonly toolCall: ToolCall;
+    readonly callIndex: number;
+    readonly facts: EventEnvelope[];
+  }): Promise<void> {
+    const result: ToolExecResult = buildInterruptedToolResult();
+    await this.commitToolResultBlock(input.toolCall, result, undefined, input.facts);
+    emitToolResultEvents(input.toolCall, result, input.callIndex, this.sessionEventSink);
+    await this.syncWorkingContext();
+  }
+
+  private async finalizeExecutedTool(input: {
+    readonly toolCall: ToolCall;
+    readonly ledgerCallId: string;
+    readonly prepared: Extract<PreparedToolOutcome, { kind: 'execute' }>;
+    readonly step: number;
+    readonly callIndex: number;
+    readonly input: string;
+    readonly startedAt: number;
+    readonly runFacts: readonly EventEnvelope[];
+    readonly rawResult: ToolExecResult;
+    readonly facts: EventEnvelope[];
+    readonly toolCallIds: string[];
+  }): Promise<boolean> {
+    const toolName = input.toolCall.name;
+    input.facts.push(...input.runFacts);
+    input.toolCallIds.push(input.ledgerCallId);
+    let deliveredResult = input.rawResult;
     const transformed = await this.dispatchTransformHooks({
-      toolCall,
-      ledgerCallId,
+      toolCall: input.toolCall,
+      ledgerCallId: input.ledgerCallId,
       toolName,
-      tool,
-      step,
+      tool: input.prepared.tool,
+      step: input.step,
       result: deliveredResult,
-      facts,
+      facts: input.facts,
     });
     deliveredResult = transformed;
 
     if (
       deliveredResult.effectiveCall &&
-      tool.rewritable === true &&
-      deliveredResult.effectiveCall.id === toolCall.id &&
+      input.prepared.tool.rewritable === true &&
+      deliveredResult.effectiveCall.id === input.toolCall.id &&
       this.tools.has(deliveredResult.effectiveCall.name)
     ) {
       // 已提交的 assistant 块不可改写；工具执行参数改写仅作用于本次执行/结果，
@@ -4405,35 +4681,147 @@ export class ThreadHost {
       this.logger.debug('effectiveCall rewrite is not applied to committed assistant block', {
         threadId: this.threadId,
         toolName,
-        callId: ledgerCallId,
+        callId: input.ledgerCallId,
       });
     }
 
     const committedResult = await this.commitToolResultBlock(
-      toolCall,
+      input.toolCall,
       deliveredResult,
-      toolSource,
-      facts,
+      input.prepared.toolSource,
+      input.facts,
     );
-    emitToolResultEvents(toolCall, deliveredResult, callIndex, this.sessionEventSink);
+    emitToolResultEvents(
+      input.toolCall,
+      deliveredResult,
+      input.callIndex,
+      this.sessionEventSink,
+    );
     await this.syncWorkingContext();
     const blockMessage = committedResult.message;
-    this.pendingToolDeliveries.set(ledgerCallId, {
+    this.pendingToolDeliveries.set(input.ledgerCallId, {
       toolName,
       toolCallId: typeof blockMessage.toolCallId === 'string'
         ? blockMessage.toolCallId
-        : toolCall.id,
+        : input.toolCall.id,
       content: typeof blockMessage.content === 'string' ? blockMessage.content : '',
     });
-
     await this.dispatchToolFinishedObserve({
-      toolCall,
-      tool,
-      step,
-      input: callInput,
-      context: hookContext,
+      toolCall: input.toolCall,
+      tool: input.prepared.tool,
+      step: input.step,
+      input: input.input,
+      context: input.prepared.hookContext,
       result: deliveredResult,
-      startedAt,
+      startedAt: input.startedAt,
+    });
+    return deliveredResult.interrupted?.reason === 'user';
+  }
+
+  private async executeToolBatch(input: {
+    readonly toolCalls: readonly ToolCall[];
+    readonly decisionId: string;
+    readonly step: number;
+    readonly callIndex: number;
+    readonly input: string;
+    readonly signal?: AbortSignal;
+    readonly facts: EventEnvelope[];
+    readonly toolCallIds: string[];
+  }): Promise<{ readonly interrupted: boolean; readonly waitCalled: boolean }> {
+    const { toolCalls, decisionId, step, callIndex, input: callInput, signal, facts, toolCallIds } = input;
+    const ledgerCallIdAt = (index: number): string =>
+      `${decisionId}:${index}:${toolCalls[index]!.id || 'call'}`;
+    type ImmediateEntry = {
+      readonly prepared: Extract<PreparedToolOutcome, { kind: 'immediate' }>;
+      readonly ledgerCallId: string;
+    };
+    type ExecuteEntry = {
+      readonly prepared: Extract<PreparedToolOutcome, { kind: 'execute' }>;
+      readonly ledgerCallId: string;
+    };
+    type RunEntry = {
+      readonly startedAt: number;
+      readonly result: ToolExecResult;
+      readonly facts: readonly EventEnvelope[];
+    };
+    return await runToolBatch<ImmediateEntry, ExecuteEntry, RunEntry>({
+      toolCalls,
+      ...(signal ? { signal } : {}),
+      callbacks: {
+        isExclusive: (name) => this.tools.isExclusive(name),
+        isParallelizable: (name) => this.tools.isParallelizable(name),
+        prepare: async (toolCall, index) => {
+          const ledgerCallId = ledgerCallIdAt(index);
+          const prepared = await this.prepareToolCall({
+            toolCall,
+            ledgerCallId,
+            step,
+            input: callInput,
+            ...(signal ? { signal } : {}),
+            facts,
+          });
+          if (prepared.kind === 'immediate') {
+            return { kind: 'immediate', value: { prepared, ledgerCallId } };
+          }
+          return { kind: 'execute', value: { prepared, ledgerCallId } };
+        },
+        execute: async (toolCall, _index, entry) => {
+          const startedAt = this.now();
+          const outcome = await this.runPreparedTool({
+            prepared: entry.prepared,
+            toolCall,
+            ledgerCallId: entry.ledgerCallId,
+            step,
+            callIndex,
+            input: callInput,
+          });
+          if (outcome.status === 'failed') {
+            facts.push(...outcome.facts);
+            throw outcome.error;
+          }
+          return { startedAt, result: outcome.result, facts: outcome.facts };
+        },
+        commitExclusiveRejected: async (calls, violation) => {
+          for (const call of calls) {
+            const failResult: ToolExecResult = buildErrorExecResult(violation.message);
+            await this.commitToolResultBlock(call, failResult, undefined, facts);
+            emitToolResultEvents(call, failResult, callIndex, this.sessionEventSink);
+            await this.syncWorkingContext();
+          }
+        },
+        commitImmediate: async (toolCall, _index, entry) => {
+          await this.commitImmediateToolResult({
+            toolCall,
+            prepared: entry.prepared,
+            step,
+            callIndex,
+            input: callInput,
+            facts,
+          });
+        },
+        commitExecuted: async (toolCall, _index, entry, run) => {
+          return await this.finalizeExecutedTool({
+            toolCall,
+            ledgerCallId: entry.ledgerCallId,
+            prepared: entry.prepared,
+            step,
+            callIndex,
+            input: callInput,
+            startedAt: run.startedAt,
+            runFacts: run.facts,
+            rawResult: run.result,
+            facts,
+            toolCallIds,
+          });
+        },
+        commitPadded: async (toolCall) => {
+          await this.commitPaddedInterruptedToolResult({
+            toolCall,
+            callIndex,
+            facts,
+          });
+        },
+      },
     });
   }
 
@@ -4539,13 +4927,15 @@ export class ThreadHost {
         await checkpoint('during-side-effect');
         emitNotification(createToolStart(toolName, toolCall.id));
         const executionStartedAt = this.now();
-        let result: ToolExecResult;
-        try {
-          const data = await tool.execute(toolCall.arguments ?? {}, executionContext);
-          result = buildSuccessExecResult(data);
-        } catch (error) {
-          result = buildErrorExecResult(errorMessage(error));
-        }
+        const outcome = await executeToolWithTermination({
+          tool,
+          call: toolCall,
+          context: executionContext,
+          ...(executionContext.signal ? { externalSignal: executionContext.signal } : {}),
+          execute: (executionContextForTool) =>
+            tool.execute(toolCall.arguments ?? {}, executionContextForTool),
+        });
+        const result = toToolExecResult(outcome, { includeErrorField: true });
         emitNotification(
           createToolComplete(
             toolName,
@@ -5067,7 +5457,7 @@ export class ThreadHost {
     readonly turn: number;
     readonly outcome: CallOutcome;
   }): void {
-    if (input.outcome.status === 'completed') {
+    if (input.outcome.status === 'completed' || input.outcome.reason === 'suspended') {
       const callUsage = this.usageStats.getCallUsage(input.turn)?.totalUsage;
       emitTurnCompleted(
         input.turn,

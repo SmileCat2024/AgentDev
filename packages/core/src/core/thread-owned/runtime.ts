@@ -472,39 +472,45 @@ export class ThreadRuntime {
     adapter: ToolSideEffectAdapter,
     meta: RuntimeFactMeta,
   ): Promise<ToolCallRunResult> {
-    const prefix = await this.store.readCommittedPrefix(this.threadId);
-    const scan = scanCommittedPrefix(prefix);
-    if (!scan.ok) {
-      return { status: 'rejected', reason: scan.reason, message: scan.message };
-    }
-    const check = checkAuthority(scan.projection, this.sessionId, this.generation);
-    if (!check.ok) {
-      return { status: 'rejected', reason: check.reason, message: check.message };
-    }
-    if (scan.state.toolCalls.has(input.callId)) {
-      return {
-        status: 'rejected',
-        reason: 'tool_call_conflict',
-        message: `tool call "${input.callId}" already exists; reconcile it or start an explicit new callId`,
-      };
-    }
+    let started: EventEnvelope | undefined;
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      const prefix = await this.store.readCommittedPrefix(this.threadId);
+      const scan = scanCommittedPrefix(prefix);
+      if (!scan.ok) {
+        return { status: 'rejected', reason: scan.reason, message: scan.message };
+      }
+      const check = checkAuthority(scan.projection, this.sessionId, this.generation);
+      if (!check.ok) {
+        return { status: 'rejected', reason: check.reason, message: check.message };
+      }
+      if (scan.state.toolCalls.has(input.callId)) {
+        return {
+          status: 'rejected',
+          reason: 'tool_call_conflict',
+          message: `tool call "${input.callId}" already exists; reconcile it or start an explicit new callId`,
+        };
+      }
 
-    const startResult = await this.store.commit({
-      threadId: this.threadId,
-      expectedPosition: prefix.length + 1,
-      expectedGeneration: this.generation,
-      idempotencyKey: meta.idempotencyKey,
-      eventId: meta.eventId,
-      cause: meta.cause,
-      kind: 'tool.call.started',
-      payload: {
-        callId: input.callId,
-        generation: this.generation,
-        sessionId: this.sessionId,
-        toolName: input.toolName,
-      },
-    } as ThreadEventCommitRequest);
-    if (startResult.status !== 'committed') {
+      const startResult = await this.store.commit({
+        threadId: this.threadId,
+        expectedPosition: prefix.length + 1,
+        expectedGeneration: this.generation,
+        idempotencyKey: meta.idempotencyKey,
+        eventId: meta.eventId,
+        cause: meta.cause,
+        kind: 'tool.call.started',
+        payload: {
+          callId: input.callId,
+          generation: this.generation,
+          sessionId: this.sessionId,
+          toolName: input.toolName,
+        },
+      } as ThreadEventCommitRequest);
+      if (startResult.status === 'committed') {
+        started = startResult.fact;
+        break;
+      }
+      if (startResult.status === 'rejected' && startResult.reason === 'out_of_order') continue;
       return {
         status: 'rejected',
         reason: startResult.status === 'duplicate' ? 'tool_call_conflict' : startResult.reason,
@@ -514,7 +520,13 @@ export class ThreadRuntime {
             : startResult.message,
       };
     }
-    const started = startResult.fact;
+    if (!started) {
+      return {
+        status: 'rejected',
+        reason: 'out_of_order',
+        message: `tool call "${input.callId}" start did not settle after retries`,
+      };
+    }
     await this.invokeBarrier({
       phase: 'after-call-started',
       callId: input.callId,
@@ -553,22 +565,31 @@ export class ThreadRuntime {
       resultDigest: effect.resultDigest,
     });
 
-    const storedResult = await this.store.commit({
-      threadId: this.threadId,
-      expectedPosition: started.position + 1,
-      expectedGeneration: this.generation,
-      idempotencyKey: `${meta.idempotencyKey}:result`,
-      eventId: `${meta.eventId}:result`,
-      cause: meta.cause,
-      kind: 'tool.result.stored',
-      payload: {
-        callId: input.callId,
-        generation: this.generation,
-        sessionId: this.sessionId,
-        resultDigest: effect.resultDigest,
-      },
-    } as ThreadEventCommitRequest);
-    if (storedResult.status !== 'committed') {
+    let storedFact: EventEnvelope | undefined;
+    let storedProjection: FrameworkControlProjection | undefined;
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      const prefix = await this.store.readCommittedPrefix(this.threadId);
+      const storedResult = await this.store.commit({
+        threadId: this.threadId,
+        expectedPosition: prefix.length + 1,
+        expectedGeneration: this.generation,
+        idempotencyKey: `${meta.idempotencyKey}:result`,
+        eventId: `${meta.eventId}:result`,
+        cause: meta.cause,
+        kind: 'tool.result.stored',
+        payload: {
+          callId: input.callId,
+          generation: this.generation,
+          sessionId: this.sessionId,
+          resultDigest: effect.resultDigest,
+        },
+      } as ThreadEventCommitRequest);
+      if (storedResult.status === 'committed') {
+        storedFact = storedResult.fact;
+        storedProjection = storedResult.projection;
+        break;
+      }
+      if (storedResult.status === 'rejected' && storedResult.reason === 'out_of_order') continue;
       return {
         status: 'partial',
         started,
@@ -579,18 +600,26 @@ export class ThreadRuntime {
             : storedResult.message,
       };
     }
+    if (!storedFact || !storedProjection) {
+      return {
+        status: 'partial',
+        started,
+        reason: 'out_of_order',
+        message: `tool result for "${input.callId}" did not settle after retries`,
+      };
+    }
     await this.invokeBarrier({
       phase: 'after-result-stored',
       callId: input.callId,
-      fact: storedResult.fact,
+      fact: storedFact,
       resultDigest: effect.resultDigest,
     });
     return {
       status: 'executed',
       started,
-      stored: storedResult.fact,
+      stored: storedFact,
       resultDigest: effect.resultDigest,
-      projection: storedResult.projection,
+      projection: storedProjection,
     };
   }
 

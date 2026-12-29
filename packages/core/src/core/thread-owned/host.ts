@@ -1145,6 +1145,7 @@ export class ThreadHost {
   private callCounter = 0;
   private turnCounter = 0;
   private currentTurnId: string | null = null;
+  private acceptingInitTools = true;
   private declarationValue: ThreadHostDeclaration | null = null;
   private effectiveRevision = 0;
 
@@ -3621,6 +3622,8 @@ export class ThreadHost {
       await this.initSingleFeature(feature);
     }
 
+    // Seal before reading tools: staging the revision below is asynchronous.
+    this.acceptingInitTools = false;
     const allTools = this.tools.getAll();
     const declarations = this.orderedFeatures.map((feature) =>
       describeOfficialFeature(feature, this.featureTools.get(feature.name) ?? []),
@@ -3722,6 +3725,10 @@ export class ThreadHost {
       getFeature: <T extends AgentFeature>(featureName: string): T | undefined =>
         this.features.get(featureName) as T | undefined,
       registerTool: (tool) => {
+        this.ensureNotDisposed();
+        if (!this.acceptingInitTools) {
+          throw new ThreadHostError('invalid_options', 'Tool discovery must finish during assembly; reassemble to change tools');
+        }
         this.tools.register(tool, name);
         const list = this.featureTools.get(name) ?? [];
         list.push(tool);

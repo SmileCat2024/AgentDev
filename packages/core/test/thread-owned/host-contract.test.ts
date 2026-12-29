@@ -331,6 +331,30 @@ describe('WO-07 ThreadHost assembly and composition', () => {
     await changed.dispose();
   });
 
+  it('registers discovered tools before sealing the assembly and rejects stale init handles', async () => {
+    const store = openJsonlThreadStore({ rootDir: await freshRoot() });
+    const threadId = 'sealed-tools';
+    await createThread(store, threadId);
+    const [first, late] = new ProbeFeature().getTools();
+    let register!: (tool: Tool) => void;
+    const feature = { name: 'discovery', description: 'discovery',
+      async getAsyncTools(ctx: { registerTool(tool: Tool): void }) {
+        register = ctx.registerTool;
+        register(first);
+        return [];
+      },
+    };
+    const host = await assembleThreadHost({ store, threadId, sessionId: 's0', generation: 1,
+      features: [feature], llm: new ScriptedLLM([]) });
+    try {
+      expect(host.getDeclaration().tools).toContain(first.name);
+      const before = host.getToolSnapshot();
+      expect(() => register(late)).toThrow(/assembly/i);
+      expect(host.getToolSnapshot()).toEqual(before);
+      expect(host.getDeclaration().tools).not.toContain(late.name);
+    } finally { await host.dispose(); }
+  });
+
   it('rejects invalid declarations and cleans up initialized Features on init failure without writing facts', async () => {
     const root = await freshRoot();
     const store = openJsonlThreadStore({ rootDir: root });

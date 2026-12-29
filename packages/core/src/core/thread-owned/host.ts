@@ -71,6 +71,8 @@ import type {
   ToolCall,
   ToolExecutionContext,
   TurnKind,
+  UserInputRequest,
+  UserInputResponse,
 } from '../types.js';
 import {
   emitAssistantResponseEvents,
@@ -541,6 +543,11 @@ export interface ThreadHostOptions {
   readonly idFactory?: (prefix: string) => string;
   readonly now?: () => number;
   readonly featureStateScope?: string;
+  /** 宿主注入的用户交互通道；传给 FeatureInitContext.requestUserInput，不写事实、不影响账本。 */
+  readonly requestUserInput?: (
+    request: UserInputRequest,
+    timeout?: number,
+  ) => Promise<UserInputResponse>;
 }
 
 type ObservationSegment = {
@@ -2264,6 +2271,12 @@ export class ThreadHost {
       },
       dataSourceRegistry: this.dataSourceRegistry as DataSourceRegistryType,
       modelControl: this.getModelControl(),
+      // ThreadHost 永不回落到 DebugHub/Viewer 旧链路：未注入时给出明确拒绝 handler。
+      requestUserInput:
+        this.options.requestUserInput ??
+        (async (_request: UserInputRequest, _timeout?: number): Promise<UserInputResponse> => {
+          throw new Error('Interactive input is not available in this ThreadHost');
+        }),
     };
 
     let stage: 'getTools' | 'getAsyncTools' | 'onInitiate' | 'hooks' = 'getTools';

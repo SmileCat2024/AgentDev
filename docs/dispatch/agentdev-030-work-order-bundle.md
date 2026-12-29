@@ -203,7 +203,7 @@
 
 ## WO-23：ThreadHost 宿主注入的用户交互通道（UserInputFeature）
 
-**状态**：待执行。来源：M8 产品交互补齐（「线程」控制台要让 `ask_user_choice` 等工具可用）。
+**状态**：已完成并验收；实现见后续提交（WO-23 host requestUserInput + ThreadHost 默认拒绝 handler）。来源：M8 产品交互补齐。
 
 **目标**：让 `UserInputFeature` 在不连接 ViewerWorker/DebugHub 的 ThreadHost 宿主中也能向宿主请求用户输入；兼容旧路径（DebugHub）不变。
 

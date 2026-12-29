@@ -7,6 +7,7 @@
 
 import type { Tool } from './types.js';
 import type { ToolCall } from './types.js';
+import type { UserInputRequest, UserInputResponse } from './types.js';
 import type { LLMClient } from './types.js';
 import type { LLMMeta } from './types.js';
 import type { AgentConfig } from './types.js';
@@ -57,6 +58,13 @@ export interface FeatureInitContext {
    * 的 onInitiate（拿到本控制面）再恢复状态，恢复现场可直接 setModel。
    */
   modelControl: FeatureModelControl;
+  /**
+   * 宿主注入的用户交互通道。
+   *
+   * ThreadHost 宿主可直接提供该 handler，使不连接 DebugHub 的宿主也能响应
+   * UserInputFeature 的交互请求；旧 Agent 路径可不提供（undefined），行为不变。
+   */
+  requestUserInput?: (request: UserInputRequest, timeout?: number) => Promise<UserInputResponse>;
 }
 
 /**

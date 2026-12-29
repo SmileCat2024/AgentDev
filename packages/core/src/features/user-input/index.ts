@@ -62,6 +62,9 @@ export class UserInputFeature implements AgentFeature {
   private defaultTimeout: number;
   private nextDraftInput = '';
   private _agentId: string | null = null;
+  private _requestUserInput:
+    | ((request: UserInputRequest, timeout?: number) => Promise<UserInputResponse>)
+    | undefined;
 
   /**
    * 缓存包信息
@@ -109,6 +112,19 @@ export class UserInputFeature implements AgentFeature {
     request: UserInputRequest,
     timeout?: number,
   ): Promise<UserInputResponse> {
+    // 宿主注入的交互通道优先，不依赖 DebugHub 注册/能力。
+    if (this._requestUserInput) {
+      const response = await this._requestUserInput(
+        {
+          ...request,
+          initialValue: request.initialValue ?? this.nextDraftInput,
+        },
+        timeout ?? this.defaultTimeout,
+      );
+      this.nextDraftInput = '';
+      return response;
+    }
+
     // 直接获取 DebugHub 实例
     const debugHub = DebugHub.getInstance();
 
@@ -287,9 +303,11 @@ export class UserInputFeature implements AgentFeature {
   async onInitiate(ctx: FeatureInitContext): Promise<void> {
     // 保存 agentId，后续 requestUserInputEvent 使用此 ID 而非全局 getCurrentAgentId()
     this._agentId = ctx.agentId;
+    this._requestUserInput = ctx.requestUserInput;
   }
 
   async onDestroy(_ctx: FeatureContext): Promise<void> {
+    this._requestUserInput = undefined;
     if (this._agentId) {
       DebugHub.getInstance().cancelInputRequests(
         this._agentId,

@@ -201,6 +201,23 @@
 
 **退出证据**：定向测试结果、受控回归、typecheck、build 实际结果与改动文件。
 
+## WO-23：ThreadHost 宿主注入的用户交互通道（UserInputFeature）
+
+**状态**：待执行。来源：M8 产品交互补齐（「线程」控制台要让 `ask_user_choice` 等工具可用）。
+
+**目标**：让 `UserInputFeature` 在不连接 ViewerWorker/DebugHub 的 ThreadHost 宿主中也能向宿主请求用户输入；兼容旧路径（DebugHub）不变。
+
+**范围**：
+
+1. `FeatureInitContext` 新增可选 `requestUserInput?: (request: UserInputRequest, timeout?: number) => Promise<UserInputResponse>`；旧 `Agent` 的 FeatureInitContext 可不提供（缺省 undefined，行为不变）。
+2. `ThreadHostOptions` 新增可选 `requestUserInput`（同签名）；`ThreadHost.initSingleFeature` 把该函数（不存在时 undefined）传入 FeatureInitContext；不写事实、不影响账本。`ThreadHostCalendar` 等无需改动。
+3. `UserInputFeature`：`onInitiate` 保存 `ctx.requestUserInput`；`requestUserInputEvent` 若已注入 handler 则直接调用 handler(request 含 initialValue 默认逻辑, timeout ?? defaultTimeout)，不检查 DebugHub 注册/能力；未注入时保持现有 DebugHub 路径与原错误文本。onDestroy 清理同前。
+4. 不改事件契约/账本、不改旧 Agent 的 withViewer 行为；不改 Claw 仓库；不提交。
+
+**必须验证**：定向测试（ThreadHost 注入 handler 后 `ask_user_choice`/`getUserInput` 等工具能拿到返回的 text/choices；未注入时仍报原 DebugHub 未连接错误/旧路径行为不变；handler 抛错映射为工具失败；超时/取消）；旧 user-input 测试、thread-owned 受控回归、typecheck、build。
+
+**退出证据**：测试结果、改动文件、未验证项。
+
 ## WO-01：建立 Core 事实模型和事件边界
 
 **目标**：在不改旧运行路径的前提下，建立 0.3.0 新内核的最小类型和模块边界。

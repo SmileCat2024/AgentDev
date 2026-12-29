@@ -413,10 +413,16 @@ function readMetadataImages(
 }
 
 /** 构造用户输入正文块：仅在有合法 images 时写入 images 字段。 */
-function buildUserInputBlockMessage(
+function buildInputBlockMessage(
   content: string,
-  images: readonly BlockImage[] | undefined,
+  metadata: Record<string, unknown>,
+  turnKind?: TurnKind,
 ): BlockMessage {
+  if (turnKind === 'reminder') {
+    const source = readMetadataString(metadata, 'source') ?? 'reminder';
+    return { role: 'system', source, content };
+  }
+  const images = readMetadataImages(metadata);
   return {
     role: 'user',
     content,
@@ -2892,7 +2898,7 @@ export class ThreadHost {
         );
       }
       facts.push(consume.fact);
-      const contribution = await this.commitInputContribution(inputId, effectiveInput, facts, images);
+      const contribution = await this.commitInputContribution(inputId, effectiveInput, facts, buildInputBlockMessage(effectiveInput, metadata, turnKind));
       effectiveInput = contribution.content;
       this.facade.setCurrentInput(effectiveInput);
       await this.syncWorkingContext();
@@ -3239,13 +3245,13 @@ export class ThreadHost {
     inputId: string,
     effectiveInput: string,
     factSink: EventEnvelope[],
-    images?: readonly BlockImage[],
+    message: BlockMessage,
   ): Promise<{ readonly content: string; readonly message: BlockMessage }> {
     const committed = await this.commitBlockMessage({
       blockId: `input:${inputId}`,
-      producer: 'user-input',
-      kind: 'user',
-      message: buildUserInputBlockMessage(effectiveInput, images),
+      producer: typeof message.source === 'string' ? message.source : 'user-input',
+      kind: roleBlockKind(message.role),
+      message,
       factSink,
     });
     const content = typeof committed.message.content === 'string'
@@ -3286,18 +3292,8 @@ export class ThreadHost {
         continue;
       }
       const existing = this.findBlockInPrefix(prefix, blockId);
-      await this.commitBlockMessage({
-        blockId,
-        producer: 'user-input',
-        kind: 'user',
-        message:
-          existing?.message
-          ?? buildUserInputBlockMessage(
-            accepted.text,
-            readMetadataImages(accepted.metadata ?? {}),
-          ),
-        factSink,
-      });
+      await this.commitInputContribution(inputId, accepted.text, factSink,
+        existing?.message ?? buildInputBlockMessage(accepted.text, accepted.metadata ?? {}, accepted.turnKind));
       referenced.add(blockId);
       repaired = true;
     }

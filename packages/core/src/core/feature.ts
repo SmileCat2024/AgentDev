@@ -14,6 +14,7 @@ import type { AgentConfig } from './types.js';
 import type { Logger } from './logging.js';
 import type { DataSourceRegistry } from '../template/data-source.js';
 import type { CapabilityDefinition } from './capability.js';
+import type { WakeupDeliver } from './background-access.js';
 import type { Context } from './context.js';
 import { fileURLToPath } from 'url';
 import { dirname, join } from 'path';
@@ -65,6 +66,14 @@ export interface FeatureInitContext {
    * UserInputFeature 的交互请求；旧 Agent 路径可不提供（undefined），行为不变。
    */
   requestUserInput?: (request: UserInputRequest, timeout?: number) => Promise<UserInputResponse>;
+  /**
+   * 宿主注入的后台唤醒通知投递器（ThreadHost 路径）。
+   *
+   * 属性存在即表示宿主提供了投递通道（未显式注入时 ThreadHost 传入明确
+   * 拒绝的 handler）：Feature 不得再回退到 Viewer/DebugHub HTTP 旧链路。
+   * 旧 Agent 不设置该字段。
+   */
+  deliverWakeup?: WakeupDeliver;
 }
 
 /**

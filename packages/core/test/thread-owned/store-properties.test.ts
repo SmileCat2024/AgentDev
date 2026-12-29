@@ -44,11 +44,23 @@ const consumeActionArb: fc.Arbitrary<RawAction> = fc.record({
 const archiveActionArb: fc.Arbitrary<RawAction> = fc.record({
   type: fc.constant('archive' as const),
 });
+const unarchiveActionArb: fc.Arbitrary<RawAction> = fc.record({
+  type: fc.constant('unarchive' as const),
+});
+const deleteActionArb: fc.Arbitrary<RawAction> = fc.record({
+  type: fc.constant('delete' as const),
+});
+const recoverActionArb: fc.Arbitrary<RawAction> = fc.record({
+  type: fc.constant('recover' as const),
+});
 const anyActionArb: fc.Arbitrary<RawAction> = fc.oneof(
   headActionArb,
   acceptActionArb,
   consumeActionArb,
   archiveActionArb,
+  unarchiveActionArb,
+  deleteActionArb,
+  recoverActionArb,
 );
 
 type SnapshotMutation = 'none' | 'delete' | 'corrupt' | 'forged' | 'stale';

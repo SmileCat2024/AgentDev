@@ -226,6 +226,8 @@ export interface ThreadEventFoldState {
   /** 运行载体阶段；stopped 时撤销执行权并拒绝旧代写入。 */
   runtimeStatus: RuntimeStatus;
   archived: boolean;
+  /** 审计软删终态；为 true 后拒绝一切追加事实。 */
+  deleted: boolean;
   /** 进行中的接续候选；未提交候选不成为 head。 */
   succession: SuccessionFoldState | null;
   /** Thread 内已使用过的 successionId（一次尝试唯一，结束后不可复用）。 */
@@ -281,6 +283,7 @@ function createEmptyFoldState(
     generation,
     runtimeStatus: 'running',
     archived: false,
+    deleted: false,
     succession: null,
     usedSuccessionIds: new Set<string>(),
     historicalSessionIds: new Set<string>(),
@@ -872,6 +875,8 @@ const EVENT_KINDS: ReadonlySet<string> = new Set<ThreadEventKind>([
   'block.committed',
   'block.appended',
   'thread.archived',
+  'thread.unarchived',
+  'thread.deleted',
 ]);
 
 const CONTEXT_BLOCK_ROLES: readonly ContextBlockRole[] = ['system', 'user', 'assistant', 'tool'];
@@ -1943,7 +1948,9 @@ function normalizePayload(kind: unknown, payload: unknown): NormalizedPayloadRes
         },
       };
     }
-    case 'thread.archived': {
+    case 'thread.archived':
+    case 'thread.unarchived':
+    case 'thread.deleted': {
       return { ok: true, kind, payload: {} };
     }
     default:
@@ -2184,6 +2191,8 @@ function payloadSignature(kind: ThreadEventKind, payload: unknown): string {
       return JSON.stringify([value.blockId, value.sessionId]);
     }
     case 'thread.archived':
+    case 'thread.unarchived':
+    case 'thread.deleted':
       return '{}';
   }
 }
@@ -2237,9 +2246,9 @@ export function projectThreadEventFoldState(
 ): FrameworkControlProjection {
   const pendingInputIds = Object.freeze([...state.pendingInputIds]);
   const historicalSessionIds = Object.freeze([...state.historicalSessionIds]);
-  const headFrozen = !state.archived && state.succession !== null;
+  const headFrozen = !state.deleted && !state.archived && state.succession !== null;
   const succession: SuccessionProjection | null =
-    !state.archived && state.succession !== null
+    !state.deleted && !state.archived && state.succession !== null
       ? Object.freeze({
           successionId: state.succession.successionId,
           candidateSessionId: state.succession.candidateSessionId,
@@ -2247,7 +2256,7 @@ export function projectThreadEventFoldState(
         })
       : null;
   const authority =
-    state.archived || headFrozen || state.runtimeStatus !== 'running'
+    state.deleted || state.archived || headFrozen || state.runtimeStatus !== 'running'
       ? null
       : Object.freeze({
           threadId: state.threadId,
@@ -2261,6 +2270,7 @@ export function projectThreadEventFoldState(
     authority,
     pendingInputIds,
     archived: state.archived,
+    deleted: state.deleted,
     headFrozen,
     succession,
     historicalSessionIds,
@@ -2283,7 +2293,12 @@ function effectiveToolCallStatus(
   if (call.status !== 'started') {
     return call.status;
   }
-  if (state.archived || state.runtimeStatus === 'stopped' || state.generation !== call.generation) {
+  if (
+    state.deleted
+    || state.archived
+    || state.runtimeStatus === 'stopped'
+    || state.generation !== call.generation
+  ) {
     return 'unknown';
   }
   return 'started';
@@ -2300,7 +2315,12 @@ export function resolveBindingStatus(
   if (binding.status !== 'created') {
     return binding.status;
   }
-  if (state.archived || state.runtimeStatus === 'stopped' || state.generation !== binding.createdGeneration) {
+  if (
+    state.deleted
+    || state.archived
+    || state.runtimeStatus === 'stopped'
+    || state.generation !== binding.createdGeneration
+  ) {
     return 'unknown';
   }
   return 'created';
@@ -3968,6 +3988,43 @@ function applyPayloadToState(
     case 'thread.archived': {
       state.archived = true;
       state.succession = null;
+      // 归档收敛运行载体为 stopped：取消归档后旧 generation 不能凭原状态复活执行权。
+      state.runtimeStatus = 'stopped';
+      return { ok: true };
+    }
+    case 'thread.unarchived': {
+      if (!state.archived) {
+        return {
+          ok: false,
+          reason: 'thread_not_archived',
+          message: `${where} unarchives a thread that is not archived`,
+        };
+      }
+      state.archived = false;
+      state.succession = null;
+      // 取消归档不恢复执行权：必须经 runtime.recovered 产生新代才重新 running。
+      state.runtimeStatus = 'stopped';
+      return { ok: true };
+    }
+    case 'thread.deleted': {
+      if (!state.archived) {
+        return {
+          ok: false,
+          reason: 'thread_not_archived',
+          message: `${where} deletes a thread that is not archived`,
+        };
+      }
+      if (state.deleted) {
+        return {
+          ok: false,
+          reason: 'thread_deleted',
+          message: `${where} follows thread.deleted`,
+        };
+      }
+      state.deleted = true;
+      state.archived = true;
+      state.succession = null;
+      state.runtimeStatus = 'stopped';
       return { ok: true };
     }
   }
@@ -4115,7 +4172,19 @@ export function applyCommittedFactToState(
     return { ok: false, reason: 'invalid_event', message: `${where}.cause is missing or empty` };
   }
 
-  if (current !== null && current.archived) {
+  if (current !== null && current.deleted) {
+    return {
+      ok: false,
+      reason: 'thread_deleted',
+      message: `${where} follows thread.deleted`,
+    };
+  }
+  if (
+    current !== null
+    && current.archived
+    && kind !== 'thread.unarchived'
+    && kind !== 'thread.deleted'
+  ) {
     return {
       ok: false,
       reason: 'thread_archived',
@@ -4175,7 +4244,8 @@ export function applyCommittedFactToState(
  *
  * 约束：首个事实必须是 thread.created；所有事实属于同一 Thread；position
  * 从 1 连续递增；eventId 与 idempotencyKey 在 Thread 内唯一；消费只能引用
- * 待处理输入；thread.archived 之后不得追加事实。
+ * 待处理输入；thread.archived 之后只允许显式 thread.unarchived 或软删
+ * thread.deleted，thread.deleted 之后不得追加任何事实。
  */
 export function scanCommittedPrefix(prefix: readonly EventEnvelope[]): ScanResult {
   if (!Array.isArray(prefix)) {
@@ -4352,7 +4422,10 @@ export function commitThreadEvent(
         `thread "${prefixThreadId}" already has a creation fact`,
       );
     }
-    if (state.archived) {
+    if (state.deleted) {
+      return reject('thread_deleted', `thread "${prefixThreadId}" is deleted`);
+    }
+    if (state.archived && kind !== 'thread.unarchived' && kind !== 'thread.deleted') {
       return reject('thread_archived', `thread "${prefixThreadId}" is archived`);
     }
     if (request.expectedPosition !== expectedPosition) {

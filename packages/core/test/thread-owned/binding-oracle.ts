@@ -19,6 +19,7 @@ export interface OracleThreadContext {
   generation: number;
   runtimeStatus: RuntimeStatus;
   archived: boolean;
+  deleted: boolean;
   frozen: boolean;
   readonly historicalSessionIds: string[];
   readonly usedSuccessionIds: Set<string>;
@@ -53,6 +54,7 @@ export function oracleThreadContext(prefix: readonly EventEnvelope[]): OracleThr
     generation: first.payload.generation,
     runtimeStatus: 'running',
     archived: false,
+    deleted: false,
     frozen: false,
     historicalSessionIds: [],
     usedSuccessionIds: new Set(),
@@ -80,6 +82,18 @@ export function oracleThreadContext(prefix: readonly EventEnvelope[]): OracleThr
         break;
       case 'thread.archived':
         context.archived = true;
+        context.runtimeStatus = 'stopped';
+        context.frozen = false;
+        break;
+      case 'thread.unarchived':
+        context.archived = false;
+        context.runtimeStatus = 'stopped';
+        context.frozen = false;
+        break;
+      case 'thread.deleted':
+        context.archived = true;
+        context.deleted = true;
+        context.runtimeStatus = 'stopped';
         context.frozen = false;
         break;
     }
@@ -153,7 +167,8 @@ export function oracleBindingEffectiveStatus(
 ): BindingProjection['status'] {
   if (entry.status !== 'created') return entry.status;
   if (
-    context.archived
+    context.deleted
+    || context.archived
     || context.runtimeStatus === 'stopped'
     || context.generation !== entry.createdGeneration
   ) {

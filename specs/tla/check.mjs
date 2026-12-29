@@ -9,8 +9,9 @@ import { join, resolve } from 'node:path';
 // line must occur exactly once in the model so the injection site is unambiguous.
 const cases = {
   ThreadSuccession: [
-    ['NoInputLoss', 'UNCHANGED <<accepted, inbox, consumed>>', "inbox' = {} /\\ UNCHANGED <<accepted, consumed>>"],
+    ['NoInputLoss', 'UNCHANGED <<accepted, inbox, consumed, taken>>', "inbox' = {} /\\ UNCHANGED <<accepted, consumed, taken>>"],
     ['CommitBoundary', 'Commit ==\n  /\\ phase = "ready"', 'Commit ==\n  /\\ phase # "open"'],
+    ['NoDoubleConsume', '  /\\ head \\in writers /\\ i \\in inbox', '  /\\ head \\in writers /\\ (i \\in inbox \\/ i \\in consumed)'],
   ],
   RuntimeRecovery: [
     ['Fence', 'pending \\in authority', 'phase = "running"'],
@@ -22,6 +23,8 @@ const cases = {
   EventProjection: [
     ['PrefixEquivalent', 'Apply(xs[Len(xs)], Replay(SubSeq(xs, 1, Len(xs)-1)))',
       'Apply(xs[1], Replay(Tail(xs)))'],
+    ['ArchivedBoundary', '/\\ (Reference(log).archived => e \\in {"unarchive", "delete"})', '/\\ TRUE'],
+    ['DeleteTerminal', '/\\ ~Reference(log).deleted', '/\\ TRUE'],
   ],
   FeatureReferences: [
     ['ViewSource', 'IF proven THEN Len(versions) ELSE 0', 'Len(versions)'],

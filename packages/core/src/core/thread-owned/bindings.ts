@@ -170,6 +170,14 @@ function checkAuthority(
       readonly message: string;
       readonly projection: FrameworkControlProjection;
     } {
+  if (projection.deleted) {
+    return {
+      ok: false,
+      reason: 'thread_deleted',
+      message: `thread "${projection.threadId}" is deleted`,
+      projection,
+    };
+  }
   if (projection.archived) {
     return {
       ok: false,
@@ -217,6 +225,9 @@ function checkRuntimeGeneration(
   projection: FrameworkControlProjection,
   generation: number,
 ): ThreadEventRejection | null {
+  if (projection.deleted) {
+    return rejected('thread_deleted', `thread "${projection.threadId}" is deleted`);
+  }
   if (projection.archived) {
     return rejected('thread_archived', `thread "${projection.threadId}" is archived`);
   }

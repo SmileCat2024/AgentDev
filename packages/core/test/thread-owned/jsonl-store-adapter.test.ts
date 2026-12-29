@@ -5,7 +5,7 @@
  * - 完整损坏行仍按 corrupted_ledger 拒绝；
  * - 首次物化/已有日志不覆盖（并发物化唯一胜者）；
  * - 持有写锁的真实子进程被杀后另一进程立即接管继续追加；
- * - 存储根代际 5 与旧代际 4 拒绝、日志行格式与 position 连续。
+ * - 存储根代际 6 与旧代际 5 拒绝、日志行格式与 position 连续。
  */
 
 import { afterEach, describe, expect, it } from 'vitest';
@@ -403,16 +403,16 @@ describe('thread-owned JSONL physical adapter (WO-16)', () => {
     ]);
   }, 15_000);
 
-  it('rejects generation 4 roots without rewriting and initializes generation 5', async () => {
+  it('rejects generation 5 roots without rewriting and initializes generation 6', async () => {
     const root = await freshRoot();
     const support = createFileStoreTestSupport(root);
     const store = openJsonlThreadStore({ rootDir: root });
     await seedTwoFacts(store, 'generation');
     expect(await support.readRootMarker()).toBe(
-      JSON.stringify({ formatGeneration: 5 }),
+      JSON.stringify({ formatGeneration: 6 }),
     );
 
-    await support.writeRootMarker(JSON.stringify({ formatGeneration: 4 }));
+    await support.writeRootMarker(JSON.stringify({ formatGeneration: 5 }));
     const before = await support.rootTreeSnapshot();
     const reopened = openJsonlThreadStore({ rootDir: root });
     await expect(reopened.readCommittedPrefix(THREAD_A)).rejects.toBeInstanceOf(
@@ -434,6 +434,6 @@ describe('thread-owned JSONL physical adapter (WO-16)', () => {
       ),
     ).rejects.toMatchObject({ code: 'unsupported_storage_generation' });
     expect(await support.rootTreeSnapshot()).toEqual(before);
-    expect(await support.readRootMarker()).toBe(JSON.stringify({ formatGeneration: 4 }));
+    expect(await support.readRootMarker()).toBe(JSON.stringify({ formatGeneration: 5 }));
   });
 });

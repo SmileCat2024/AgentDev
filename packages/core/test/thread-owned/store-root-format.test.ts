@@ -270,9 +270,9 @@ describe('thread-owned storage root generation (WO-09)', () => {
     const { root, store } = await seededRoot();
     const support = createFileStoreTestSupport(root);
     const originalPrefix = await store.readCommittedPrefix(THREAD_A);
-    // WO-16 物理后端：当前根代际为 5；旧代际（含 4）与未知代际都在读写前拒绝且不改写。
-    expect(support.rootFormatGeneration()).toBe(5);
-    for (const generation of [1, 2, 3, 4, 99]) {
+    // 当前根代际为 6；旧代际（含 5）与未知代际都在读写前拒绝且不改写。
+    expect(support.rootFormatGeneration()).toBe(6);
+    for (const generation of [1, 2, 3, 4, 5, 99]) {
       await support.writeRootMarker(JSON.stringify({ formatGeneration: generation }));
       const before = await snapshotTree(root);
 

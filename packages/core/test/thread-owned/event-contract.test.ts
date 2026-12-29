@@ -126,6 +126,7 @@ describe('thread-owned event contract (WO-01)', () => {
       authority: { threadId: THREAD_A, sessionId: 'session-0', generation: 2 },
       pendingInputIds: [],
       archived: false,
+      deleted: false,
       headFrozen: false,
       succession: null,
       historicalSessionIds: [],

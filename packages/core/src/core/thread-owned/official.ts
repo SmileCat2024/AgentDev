@@ -55,7 +55,11 @@ export type ThreadHostErrorCode =
   | 'hook_effect_failed'
   | 'context_compile_failed'
   | 'context_commit_failed'
-  | 'model_request_failed';
+  | 'model_request_failed'
+  | 'host_busy'
+  | 'consumption_closed'
+  | 'session_transition_rejected'
+  | 'session_transition_failed';
 
 export interface ThreadHostErrorDetails {
   readonly feature?: string;

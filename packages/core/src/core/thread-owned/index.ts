@@ -53,12 +53,17 @@ export {
   ThreadHostAgentFacade,
   ThreadHostError,
   InMemoryThreadHostToolResultArchive,
+  THREAD_INPUT_ACTIVATIONS_METADATA_KEY,
   assembleThreadHost,
 } from './host.js';
+export { ContextWriteDeniedError } from './context-access.js';
 export type {
   ThreadHostAcceptInputResult,
   ThreadHostAdoptPendingInputResult,
   ThreadHostPendingInputAdoption,
+  ThreadHostBaseContextPreview,
+  ThreadHostBaseContextPreviewOptions,
+  ThreadHostBaseContribution,
   ThreadHostCallOutcome,
   ThreadHostDeclaration,
   ThreadHostFeatureStateCaptureResult,
@@ -70,8 +75,16 @@ export type {
   ThreadHostRestoreFeatureStateOptions,
   ThreadHostRestoreFeatureStateResult,
   ThreadHostRunOptions,
+  ThreadHostSessionBinding,
+  ThreadHostSessionBoundHandler,
+  ThreadHostTemplateEntry,
+  ThreadHostTemplateSnapshot,
+  ThreadHostToolRenderSnapshot,
   ThreadHostToolResultArchive,
   ThreadHostToolResultEntry,
+  ThreadHostToolSnapshotEntry,
+  ThreadHostTransitionSessionOptions,
+  ThreadHostTransitionSessionResult,
 } from './host.js';
 
 export {
@@ -259,6 +272,8 @@ export type {
   SuccessionRequestedPayload,
   Thread,
   ThreadArchivedPayload,
+  ThreadDeletedPayload,
+  ThreadUnarchivedPayload,
   ThreadBranchOrigin,
   ThreadBranchProjection,
   ThreadCreatedPayload,

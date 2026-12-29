@@ -10,10 +10,10 @@
 
 | 模型 | 输入标识 | 生成状态 | 不同状态 | 搜索深度 | 剩余队列 | 退出码 |
 |---|---|---:|---:|---:|---:|---:|
-| ThreadSuccession | `ce32a1b0616c` | 291 | 117 | 11 | 0 | 0 |
-| RuntimeRecovery | `5c4a1bea8d37` | 55 | 32 | 7 | 0 | 0 |
+| ThreadSuccession | `26ffb77c3475` | 313 | 130 | 11 | 0 | 0 |
+| RuntimeRecovery | `310f9597fea6` | 120 | 66 | 9 | 0 | 0 |
 | ToolOutcome | `a8084d8c5f1f` | 145 | 64 | 9 | 0 | 0 |
-| EventProjection | `d0461a8bdba6` | 2254 | 654 | 7 | 0 | 0 |
+| EventProjection | `feadea9e12a1` | 3290 | 952 | 7 | 0 | 0 |
 | FeatureReferences | `4e1ba0b56d9b` | 266 | 114 | 7 | 0 | 0 |
 | ThreadOwnedPersistence | `ee84c61e1dfd` | 7517 | 1830 | 16 | 0 | 0 |
 | MessageBlocks（V8 编排与引用追加） | `4682bba61e4e` | 9554 | 4165 | 9 | 0 | 0 |
@@ -24,10 +24,10 @@
 
 | 切片与配置域 | 检查依据 | 留给实现验证的边界 |
 |---|---|---|
-| [ThreadSuccession](../../specs/tla/ThreadSuccession.tla)：3 个 Session、2 个输入；接纳、准备、就绪、撤销、提交、消费 | `SingleHead` 区分权威 head 与可发起新决策者，准备时冻结新决策；`CommitBoundary` 比较前后状态，只从 ready 切到候选并留存旧 head；`NoInputLoss` 要求已接纳集合恰好分成待处理与已消费 | 单候选；不模拟并发写事务、消息顺序、内容或幂等冲突；Runtime 固定，变化交错见联合模型 |
-| [RuntimeRecovery](../../specs/tla/RuntimeRecovery.tla)：最多 3 代、1 条在途请求；崩溃或显式停止后重启 | `RecoveryBoundary` 比较相邻状态，重启换代但不换 Thread/head；`SingleAuthority` 停机撤权；`Fence` 要求收件时严格匹配当前运行代 | 不实现租约、跨进程锁或真实存储；最后一代不再发起停止 |
+| [ThreadSuccession](../../specs/tla/ThreadSuccession.tla)：3 个 Session、2 个输入；接纳、准备、就绪、撤销、重试提交、消费 | `SingleHead` 区分权威 head 与可发起新决策者，准备时冻结新决策；`CommitBoundary` 比较前后状态，只从 ready 切到候选并留存旧 head；`NoInputLoss` 要求已接纳集合恰好分成待处理与已消费；`NoDoubleConsume` 用独立消费序列限制每个输入至多消费一次；`RetrySafe` 检查失败撤销保留旧 head、历史与 Inbox | 单候选；不模拟并发写事务、消息顺序、内容或幂等冲突；Runtime 固定，变化交错见联合模型 |
+| [RuntimeRecovery](../../specs/tla/RuntimeRecovery.tla)：最多 3 代、1 条在途请求；崩溃或显式停止、归档、取消归档、软删后重启 | `RecoveryBoundary` 比较相邻状态，重启换代但不换 Thread/head；`SingleAuthority` 在停机/归档/取消归档/软删后撤权；`Fence` 要求收件时严格匹配当前运行代；`UnarchiveBoundary` 要求取消归档保持原 generation/stopped 且不恢复 authority；`DeleteTerminal` 要求软删后状态不再变化 | 不实现租约、跨进程锁或真实存储；最后一代不再发起停止；取消归档后的重获执行权只由政府边界与重启换代表达 |
 | [ToolOutcome](../../specs/tla/ToolOutcome.tla)：2 次调用；启动、外部生效、结果持久化、崩溃、核对、交付 | `effects` 是外部观察计数，不是恢复可读的业务字段。启动后、结果提交前崩溃时，即使副作用实际为 0 或 1，都保留 unknown。`Evidence` 与 `OutcomeBoundary` 要求交付前已有结果；`NoSilentRepeat` 限制每次调用至多一次副作用 | 核对假定能力方能给可靠证据；无证据可等待。`absent` 指已核实未发生，不授权自动重做。已存结果保留，确认交付另算；未模拟交付回执丢失 |
-| [EventProjection](../../specs/tla/EventProjection.tla)：最多 5 条事件，首条创建、两种后继、输入、消费、归档；提交与推进游标分开 | `AppendOnly` 检查旧前缀不变；`PrefixEquivalent` 按游标核对增量、丢弃与正序回放。独立判据从最后一次 head 变更位置、输入与消费计数差及归档事实直接求值，不调用增量函数 | 只生成合法前缀，归档后不追加；重复命令、损坏快照、输入身份、文件事务和通知丢失另测。五条不是产品限制 |
+| [EventProjection](../../specs/tla/EventProjection.tla)：最多 5 条事件，首条创建、两种后继、输入、消费、归档、取消归档、软删；提交与推进游标分开 | `AppendOnly` 检查旧前缀不变；`PrefixEquivalent` 按游标核对增量、丢弃与正序回放；`ArchivedBoundary` 限制归档后只允许取消归档或软删；`DeleteTerminal` 禁止软删后继续追加。独立判据从最后 head/生命周期变更位置、输入与消费计数差及删除事实直接求值，不调用增量函数 | 只生成合法前缀；重复命令、损坏快照、输入身份、文件事务和通知丢失另测。五条不是产品限制 |
 | [FeatureReferences](../../specs/tla/FeatureReferences.tla)：1 个有状态 Feature、2 个版本、2 个装配 revision、最多 2 次决策 | `ViewSource` 检查来源和父版本，未证明恢复时不暴露连续视图；`HistoricalDecision` 检查旧记录不变，新决策指向当时生效的 revision 与视图 | 固定来源 Session 和 Runtime；版本引用不代表迁移正确。无视图时不作决策是模型选域，不规定产品降级方式；未模拟四维装配内容及 Hook |
 | [ThreadOwnedPersistence](../../specs/tla/ThreadOwnedPersistence.tla)：根与一条分支，每条至多 1 次成功接续、1 个输入、1 次恢复 | `Ownership` 按线程区分版本、收件和执行权；`Isolation` 比较非目标线程全记录；`Lifecycle` 交错提交、失败、崩溃、重启与消费，限制换代、换 head 的时点和输入消失 | 选择从已提交 head 恢复、丢弃未提交候选的路径。分支起点抽象为新身份，不验证内容继承。联合模型不包含完整工具、投影、装配或 Binding 状态机 |
 | [MessageBlocks](../../specs/tla/MessageBlocks.tla)：1 个 Thread、3 代、3 个固定正文符号；每代可追加新块或引用被省略的旧块、提交新块和编排，至多 1 次请求 | `ReplayExact` 比较可丢弃 live 与纯日志回放；`NoDuplicateSessionBlocks` 限制同代引用不重复；`Arrangement` 检查旧前缀、同代只追加、换代整份替换；`DecisionReconstructible` 按请求前固定的位置回放完整顺序，与请求入口实收的测试观察比较；`RequestCut` 检查在途输入不扩大已发前缀。`StableIdentity` 和 `OriginAcyclic` 检查内容身份及来源 | 无块正文内容语义；策略仍抽象成固定有限候选；工具结构、输入消费边界、物理事务和真实宿主错误由实现/进程测试覆盖 |
@@ -38,11 +38,14 @@
 
 | 故障输入标识 | 注入缺陷 | 触发序列与错误结果 | 命中性质 / 退出码 |
 |---|---|---|---|
-| `6fe53d9c876b` | 提交清空 Inbox | 接纳 i1 → 准备 s1 → 就绪 → 提交；i1 未消费却消失 | NoInputLoss / 12 |
-| `6750190e3d2d` | 允许跳过就绪 | 准备 s1 → 提交；直接替换旧 head | CommitBoundary / 13 |
+| `507eb6375155` | 提交清空 Inbox | 接纳 i1 → 准备 s1 → 就绪 → 提交；i1 未消费却消失 | NoInputLoss / 12 |
+| `293361adf103` | 允许跳过就绪 | 准备 s1 → 提交；直接替换旧 head | CommitBoundary / 13 |
+| `78935bbb6c24` | 允许重复消费已消费输入 | 接纳 i1 → 消费 i1 → 再消费 i1；独立序列出现两次 i1 | NoDoubleConsume / 12 |
 | `6e4723383f5b` | 只检查运行状态 | 第 1 代发送 → 崩溃 → 第 2 代重启 → 接收；旧代请求被接受 | Fence / 13 |
 | `d5a06e952ffa` | 未核对即再次执行 | 启动 c1 → 生效 → 崩溃 → 再生效；计数变 2 | NoSilentRepeat / 12 |
-| `220bbc2e6cc5` | 逆序回放 | 创建 → 提交 s1 → 重建；游标 2 却回到 s0 | PrefixEquivalent / 12 |
+| `83cb8fd7ddf2` | 逆序回放 | 创建 → 提交 s1 → 重建；游标 2 却回到 s0 | PrefixEquivalent / 12 |
+| `fe65b2238ab8` | 归档后仍允许普通事件 | 创建 → 归档 → 提交 s1；归档边界被突破 | ArchivedBoundary / 12 |
+| `6b90d3f4fef4` | 软删后仍允许取消归档 | 创建 → 归档 → 软删 → 取消归档；终态被复活 | DeleteTerminal / 12 |
 | `01d1974c8584` | 无证据仍恢复视图 | 未证明恢复 → 仍暴露版本 1 | ViewSource / 12 |
 | `556bbe5591de` | 固定写入旧 revision | 准备 → 发布版本 2 → 决策；记录版本 1 | HistoricalDecision / 13 |
 | `6537d6cae71d` | 新块复用已有身份 | 首次新块即可在已提交库重名 | StableIdentity / 12 |

@@ -110,6 +110,7 @@ function buildProjection(ref: RefState, through: number): FrameworkControlProjec
       : { threadId: THREAD_A, sessionId: ref.headSessionId, generation: ref.generation },
     pendingInputIds: [...ref.pending],
     archived: false,
+    deleted: false,
     headFrozen,
     succession: ref.succession === null ? null : { ...ref.succession },
     historicalSessionIds: [...ref.history],

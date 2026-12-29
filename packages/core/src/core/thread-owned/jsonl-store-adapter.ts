@@ -4,7 +4,7 @@
  * 物理布局（仅本 Adapter 与文件 Adapter 专项测试需要知道）：
  *
  *   <rootDir>/
- *     storage-root.json                        formatGeneration = 5
+ *     storage-root.json                        formatGeneration = 6
  *     threads/thread-<sha256(threadId)>/
  *       events.jsonl                           每行一条已提交事实（position 升序）
  *       projection.json                        投影快照缓存（独立文件）
@@ -23,12 +23,12 @@
  * 立即释放。锁只覆盖单次 append 临界区（含首次物化与 torn tail 截断），读者不
  * 参与锁。
  *
- * 投影快照 `projection.json` 只是缓存：它带格式版本（当前 4）、Thread 绑定、
+ * 投影快照 `projection.json` 只是缓存：它带格式版本（当前 5）、Thread 绑定、
  * 覆盖位置摘要与内容摘要。Adapter 只判定缓存自身的编码、摘要与 Thread 绑定；
  * 与权威事实前缀的一致性由逻辑层复核。
  *
  * 存储根格式代际（WO-09 / WO-16）：存储根下的 `storage-root.json` 只表达目录/
- * 文件布局格式，当前代际为 5。空根首次打开时幂等创建标记；旧代际、未知代际、
+ * 文件布局与事实词表格式，当前代际为 6。空根首次打开时幂等创建标记；旧代际、未知代际、
  * 非法标记、无标记但已有数据的根显式拒绝，且拒绝路径不改写事件或快照。该拒绝
  * 规则留在本 Adapter 内，不扩散到逻辑事实契约。
  */
@@ -67,13 +67,13 @@ export interface JsonlThreadStoreLayout {
 
 /** 存储根格式标记文件名（位于存储根，不进入任何 Thread 目录）。 */
 export const THREAD_STORE_ROOT_MARKER_FILE = 'storage-root.json';
-/** 当前 Thread-Owned 存储根格式代际（WO-16：每 Thread 一个仅追加 JSONL 日志）。 */
-export const THREAD_STORE_ROOT_FORMAT_GENERATION = 5;
+/** 当前 Thread-Owned 存储根格式代际（JSONL 日志 + 归档/取消归档/软删词表）。 */
+export const THREAD_STORE_ROOT_FORMAT_GENERATION = 6;
 const ROOT_MARKER_KEYS = ['formatGeneration'] as const;
 const ROOT_MARKER_KEY_PATTERN = /"formatGeneration"\s*:/g;
 const ROOT_MARKER_TMP_PATTERN = /^\.storage-root\.json\.[0-9]+-[0-9a-f-]+\.tmp$/;
 
-const SNAPSHOT_FORMAT_VERSION = 4;
+const SNAPSHOT_FORMAT_VERSION = 5;
 const EVENT_LOG_FILE = 'events.jsonl';
 const NEWLINE_BYTE = 0x0a;
 const DIGEST_PATTERN = /^sha256:[0-9a-f]{64}$/;
@@ -173,6 +173,8 @@ const PAYLOAD_KEYS: Record<ThreadEventKind, readonly string[]> = {
   'block.committed': ['blockId', 'sourceSessionId', 'producer', 'kind', 'derivedFrom', 'message'],
   'block.appended': ['blockId', 'sessionId'],
   'thread.archived': [],
+  'thread.unarchived': [],
+  'thread.deleted': [],
 };
 const SNAPSHOT_KEYS = ['formatVersion', 'threadId', 'through', 'prefixDigest', 'state', 'digest'] as const;
 const SNAPSHOT_STATE_KEYS = [
@@ -180,6 +182,7 @@ const SNAPSHOT_STATE_KEYS = [
   'generation',
   'runtimeStatus',
   'archived',
+  'deleted',
   'succession',
   'usedSuccessionIds',
   'historicalSessionIds',
@@ -203,6 +206,7 @@ interface SnapshotStateFields {
   readonly generation: number;
   readonly runtimeStatus: RuntimeStatus;
   readonly archived: boolean;
+  readonly deleted: boolean;
   readonly succession: SnapshotSuccessionFields | null;
   readonly usedSuccessionIds: readonly string[];
   readonly historicalSessionIds: readonly string[];
@@ -213,7 +217,7 @@ interface SnapshotStateFields {
 }
 
 interface SnapshotFields {
-  readonly formatVersion: 4;
+  readonly formatVersion: 5;
   readonly threadId: ThreadId;
   readonly through: number;
   readonly prefixDigest: string;
@@ -402,6 +406,7 @@ function snapshotDigestOf(fields: SnapshotFields): string {
       fields.state.generation,
       fields.state.runtimeStatus,
       fields.state.archived,
+      fields.state.deleted,
       fields.state.succession === null
         ? null
         : [
@@ -458,6 +463,10 @@ function validateSnapshot(raw: unknown, threadId: ThreadId): SnapshotFile | stri
     return 'snapshot runtimeStatus is invalid';
   }
   if (typeof stateRaw.archived !== 'boolean') return 'snapshot archived flag is invalid';
+  if (typeof stateRaw.deleted !== 'boolean') return 'snapshot deleted flag is invalid';
+  if (stateRaw.deleted && !stateRaw.archived) {
+    return 'snapshot deleted thread must be archived';
+  }
 
   let succession: SnapshotSuccessionFields | null = null;
   if (stateRaw.succession !== null) {
@@ -553,6 +562,7 @@ function validateSnapshot(raw: unknown, threadId: ThreadId): SnapshotFile | stri
       generation: stateRaw.generation,
       runtimeStatus: stateRaw.runtimeStatus as RuntimeStatus,
       archived: stateRaw.archived,
+      deleted: stateRaw.deleted,
       succession,
       usedSuccessionIds,
       historicalSessionIds,
@@ -586,6 +596,7 @@ function snapshotFieldsFromPayload(snapshot: ThreadProjectionSnapshot): Snapshot
       generation: state.generation,
       runtimeStatus: state.runtimeStatus,
       archived: state.archived,
+      deleted: state.deleted,
       succession,
       usedSuccessionIds: [...state.usedSuccessionIds],
       historicalSessionIds: [...state.historicalSessionIds],

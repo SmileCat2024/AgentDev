@@ -410,6 +410,14 @@ export function threadArchived(options: RequestOptions): ThreadEventCommitReques
   return buildRequest(options, 'thread.archived', {});
 }
 
+export function threadUnarchived(options: RequestOptions): ThreadEventCommitRequest {
+  return buildRequest(options, 'thread.unarchived', {});
+}
+
+export function threadDeleted(options: RequestOptions): ThreadEventCommitRequest {
+  return buildRequest(options, 'thread.deleted', {});
+}
+
 export function runtimeStopped(
   options: RequestOptions & { generation: number; reason?: string },
 ): ThreadEventCommitRequest {
@@ -620,6 +628,7 @@ export function oracleProjection(prefix: readonly EventEnvelope[]): FrameworkCon
   const acceptedInputIds: string[] = [];
   const consumedInputIds = new Set<string>();
   let archived = false;
+  let deleted = false;
 
   for (const fact of prefix) {
     switch (fact.kind) {
@@ -674,21 +683,34 @@ export function oracleProjection(prefix: readonly EventEnvelope[]): FrameworkCon
       case 'thread.archived':
         archived = true;
         succession = null;
+        runtimeStatus = 'stopped';
+        break;
+      case 'thread.unarchived':
+        archived = false;
+        succession = null;
+        runtimeStatus = 'stopped';
+        break;
+      case 'thread.deleted':
+        archived = true;
+        deleted = true;
+        succession = null;
+        runtimeStatus = 'stopped';
         break;
     }
   }
 
-  const headFrozen = !archived && succession !== null;
+  const headFrozen = !deleted && !archived && succession !== null;
   return {
     threadId,
     through: prefix.length,
     headSessionId,
     authority:
-      archived || headFrozen || runtimeStatus !== 'running'
+      deleted || archived || headFrozen || runtimeStatus !== 'running'
         ? null
         : { threadId, sessionId: headSessionId, generation },
     pendingInputIds: acceptedInputIds.filter((inputId) => !consumedInputIds.has(inputId)),
     archived,
+    deleted,
     headFrozen,
     succession,
     historicalSessionIds,
@@ -706,7 +728,10 @@ export type RawAction =
   | { readonly type: 'head'; readonly sessionId: string; readonly prepare?: boolean }
   | { readonly type: 'accept'; readonly inputId: string }
   | { readonly type: 'consume'; readonly pick: number }
-  | { readonly type: 'archive' };
+  | { readonly type: 'archive' }
+  | { readonly type: 'unarchive' }
+  | { readonly type: 'delete' }
+  | { readonly type: 'recover' };
 
 export interface HistoryScript {
   readonly initialSessionId: string;
@@ -722,6 +747,9 @@ export interface HistoryRun {
     readonly accept: number;
     readonly consume: number;
     readonly archive: number;
+    readonly unarchive: number;
+    readonly delete: number;
+    readonly recover: number;
   };
 }
 
@@ -737,12 +765,15 @@ export function runValidHistory(script: HistoryScript): HistoryRun {
   const acceptedInputIds = new Set<string>();
   const pendingInputIds: string[] = [];
   const historicalSessionIds = new Set<string>();
-  const branches = { head: 0, accept: 0, consume: 0, archive: 0 };
+  const branches = { head: 0, accept: 0, consume: 0, archive: 0, unarchive: 0, delete: 0, recover: 0 };
   let keyCounter = 0;
   let eventCounter = 0;
   let successionCounter = 0;
   let archived = false;
+  let deleted = false;
   let headSessionId = script.initialSessionId;
+  let generation = script.generation;
+  let runtimeStatus: RuntimeStatus = 'running';
   let activeSuccession = false;
 
   const commitAccepted = (request: ThreadEventCommitRequest): EventEnvelope => {
@@ -811,11 +842,13 @@ export function runValidHistory(script: HistoryScript): HistoryRun {
   );
 
   for (const action of script.actions) {
-    if (archived) break;
+    if (deleted) break;
     switch (action.type) {
       case 'head': {
         if (
-          activeSuccession
+          archived
+          || runtimeStatus !== 'running'
+          || activeSuccession
           || action.sessionId === headSessionId
           || historicalSessionIds.has(action.sessionId)
         ) {
@@ -861,7 +894,7 @@ export function runValidHistory(script: HistoryScript): HistoryRun {
         break;
       }
       case 'accept': {
-        if (acceptedInputIds.has(action.inputId)) break;
+        if (archived || acceptedInputIds.has(action.inputId)) break;
         commitAccepted(nextRequest('input.accepted', { inputId: action.inputId, text: `text:${action.inputId}` }, 'input'));
         acceptedInputIds.add(action.inputId);
         pendingInputIds.push(action.inputId);
@@ -869,7 +902,14 @@ export function runValidHistory(script: HistoryScript): HistoryRun {
         break;
       }
       case 'consume': {
-        if (activeSuccession || pendingInputIds.length === 0) break;
+        if (
+          archived
+          || runtimeStatus !== 'running'
+          || activeSuccession
+          || pendingInputIds.length === 0
+        ) {
+          break;
+        }
         const index = action.pick % pendingInputIds.length;
         const inputId = pendingInputIds[index];
         commitAccepted(
@@ -880,10 +920,45 @@ export function runValidHistory(script: HistoryScript): HistoryRun {
         break;
       }
       case 'archive': {
+        if (archived) break;
         commitAccepted(nextRequest('thread.archived', {}, 'archive'));
         branches.archive += 1;
         archived = true;
         activeSuccession = false;
+        runtimeStatus = 'stopped';
+        break;
+      }
+      case 'unarchive': {
+        if (!archived || deleted) break;
+        commitAccepted(nextRequest('thread.unarchived', {}, 'unarchive'));
+        branches.unarchive += 1;
+        archived = false;
+        activeSuccession = false;
+        runtimeStatus = 'stopped';
+        break;
+      }
+      case 'delete': {
+        if (!archived || deleted) break;
+        commitAccepted(nextRequest('thread.deleted', {}, 'delete'));
+        branches.delete += 1;
+        archived = true;
+        deleted = true;
+        activeSuccession = false;
+        runtimeStatus = 'stopped';
+        break;
+      }
+      case 'recover': {
+        if (archived || deleted || runtimeStatus === 'running') break;
+        commitAccepted(
+          nextRequest(
+            'runtime.recovered',
+            { fromGeneration: generation, generation: generation + 1 },
+            'recover',
+          ),
+        );
+        branches.recover += 1;
+        generation += 1;
+        runtimeStatus = 'running';
         break;
       }
     }

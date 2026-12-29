@@ -203,6 +203,7 @@ interface SnapshotJson {
     generation: number;
     runtimeStatus: string;
     archived: boolean;
+    deleted: boolean;
     succession: {
       successionId: string;
       candidateSessionId: string;
@@ -231,6 +232,7 @@ function recomputeSnapshotDigest(snapshot: Omit<SnapshotJson, 'digest'>): string
       snapshot.state.generation,
       snapshot.state.runtimeStatus,
       snapshot.state.archived,
+      snapshot.state.deleted,
       snapshot.state.succession === null
         ? null
         : [
@@ -1162,6 +1164,12 @@ describe('thread-owned event store (WO-02)', () => {
         name: 'wrong archived flag',
         mutate: (snapshot) => {
           snapshot.state.archived = true;
+        },
+      },
+      {
+        name: 'wrong deleted flag',
+        mutate: (snapshot) => {
+          snapshot.state.deleted = true;
         },
       },
       {

@@ -187,6 +187,16 @@
 - **依据**：[ADR-0002](../adr/0002-thread-owned-persistence-agentdev-030.md)、[编排契约](agentdev-030-session-arrangement.md)。
 - **状态**：`verified`（WO-14 校验请求切点，WO-15 以真实 ThreadHost 捕获请求与独立回放对比，并覆盖恢复、在途输入、接续与旧代迟到）。
 
+### INV-020：归档后门控、取消归档无旧代执行权、软删终态与失败接续不重复消费
+
+- **规则**：`thread.archived` 收敛运行时为 stopped，之后只允许显式 `thread.unarchived` 或审计软删 `thread.deleted`；取消归档保持 stopped 与原 generation，必须经 `runtime.recovered` 产生新代才恢复 authority，旧 generation 不得复活；`thread.deleted` 是终态，之后拒绝一切事实且不可复活；`succession.failed` 保留旧 head 与完整 Inbox，可用新 `successionId` 重新申请同一候选，输入至多被消费一次。
+- **风险**：归档后用本地标记双写或旧 generation 复活造成执行权漂移；软删后仍追加事实造成账本与产品视图分叉；失败接续重试重复消费输入或丢失待处理队列。
+- **输入域**：归档/取消归档循环、取消归档后换代、软删及删除重放、接续失败后旧 head 消费与新 attempt 重试、快照命中/失效与重启。
+- **反例**：取消归档后旧 generation 直接消费输入；删除后仍有事实追加或 `thread.unarchived` 成功；失败接续后同一 `inputId` 被二次消费或待处理输入丢失。
+- **依据**：AgentDevClaw-0.3.0 `docs/plans/2026-12-29-coder-thread-owned-c1.md` §4；ADR-0002、ADR-0079 D6、D8。
+- **测试层级**：TLA+（`EventProjection`、`RuntimeRecovery`、`ThreadSuccession`）、实现性质测试（`projection-properties`、`store-properties`）、固定回归与存储重启（`thread-lifecycle-contract`、`store-contract`）。
+- **状态**：implemented（详见 [Thread-Owned 事件与存储契约](agentdev-030-thread-owned-event-contract.md)）。
+
 ## 6. 装配与观察
 
 ### INV-013：Composition revision 可解释
@@ -254,6 +264,7 @@
 | INV-017 | MessageBlocks V8：Arrangement | 同代只追加、换代整份替换、旧代只读且可指定历史前缀读取 | WO-14 / V8 |
 | INV-018 | MessageBlocks V8：OriginAcyclic | 来源仅为本 Thread 更早已提交块，派生与新位置分别表达 | WO-14 / V8 |
 | INV-019 | MessageBlocks V8：DecisionReconstructible、RequestCut | 真实模型请求固定位置与完整顺序可由独立判据回放，恢复与在途输入不污染 | WO-14、WO-15 / V8 |
+| INV-020 | EventProjection：ArchivedBoundary、DeleteTerminal；RuntimeRecovery：UnarchiveBoundary、DeleteTerminal；ThreadSuccession：NoDoubleConsume、RetrySafe | 归档后只放行取消归档/软删；取消归档后旧代拒绝且有/无新代 authority 对照；删除后拒绝一切；失败重试 consumed 计数与待处理集合守恒 | 2026-12-29 增补 |
 
 > WO-07 官方运行包接入的公共宿主装配、逐包真实接入、加载来源/重连结果与剩余限制见 [官方运行包接入契约与逐包矩阵](agentdev-030-official-package-contract.md)。WO-07 提供 Core `ThreadHost` / `assembleThreadHost` 与全部 workspace 包的 build/严格 typecheck/官方契约测试、共享生命周期 fast-check、受控并发与本地确定性替身证据，可作为 V6 场景 8 的包级实现证据；但未执行 WO-08 全场景长链路复验与 TLC 复跑，不变量卡片状态仍保持 `confirmed`，不提前标记 `verified`。
 

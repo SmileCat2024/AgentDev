@@ -212,6 +212,14 @@ function checkAuthority(
   sessionId: SessionId,
   generation: number,
 ): RuntimeAuthorityCheck {
+  if (projection.deleted) {
+    return {
+      ok: false,
+      reason: 'thread_deleted',
+      message: `thread "${projection.threadId}" is deleted`,
+      projection,
+    };
+  }
   if (projection.archived) {
     return {
       ok: false,

@@ -14,16 +14,35 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { existsSync, realpathSync } from 'node:fs';
+import { join, relative, sep } from 'node:path';
 
-import type {
-  AgentFeature,
-  ContextInjector,
-  FeatureContext,
-  FeatureInitContext,
-  FeatureModelControl,
-  RestoreOrigin,
+import {
+  getPackageInfoFromSource,
+  type AgentFeature,
+  type ContextInjector,
+  type FeatureContext,
+  type FeatureInitContext,
+  type FeatureModelControl,
+  type PackageInfo,
+  type RestoreOrigin,
 } from '../feature.js';
 import { Context, withMessageSource, type ToolExecResult } from '../context.js';
+import {
+  CapabilityRegistry,
+  type CapabilityContext,
+  type CapabilityEntryPoint,
+  type CapabilityInvokeResult,
+  type CapabilitySnapshot,
+} from '../capability.js';
+import type { WakeupDeliver } from '../background-access.js';
+import { getToolRenderConfig } from '../render.js';
+import {
+  createContextWriteWindow,
+  createGuardedContextView,
+  createReadOnlyContextView,
+  type ContextWriteGuardState,
+} from './context-access.js';
 import { ToolRegistry } from '../tool.js';
 import { DataSourceRegistry } from '../../template/data-source.js';
 import { TemplateComposer } from '../../template/composer.js';
@@ -59,8 +78,13 @@ import type {
 } from '../lifecycle.js';
 import type {
   AgentConfig,
+  AgentOverviewSnapshot,
   CallTurnOptions,
   ExecutionStatusSnapshot,
+  FeatureInspectorSnapshot,
+  HookInspectorSnapshot,
+  HookLifecycleSnapshot,
+  InlineRenderTemplate,
   LLMChatOptions,
   LLMClient,
   LLMMeta,
@@ -136,6 +160,7 @@ import type {
   BlockMessage,
   CompositionRevisionSpec,
   ContextBlock,
+  ContextBlockKind,
   EventEnvelope,
   FeatureStateProjection,
   FeatureStateVersionRef,
@@ -146,6 +171,7 @@ import type {
   InputAcceptedPayload,
   InputConsumedPayload,
   InputReceipt,
+  NewContextBlockInput,
   SessionId,
   ThreadEventCommitRequest,
   ThreadEventCommitResult,
@@ -179,6 +205,148 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * 输入 `metadata` 中保留给能力激活列表的键。
+ *
+ * `input.accepted` payload 形状不变：激活列表随 metadata 持久化，由
+ * `ThreadHost` 在读取输入时还原为独立的 turns activations，并从传给
+ * Feature / CallStart 的 metadata 中剥离。
+ */
+export const THREAD_INPUT_ACTIVATIONS_METADATA_KEY = 'capabilityActivations';
+
+function normalizeActivationRefs(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const refs: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of value) {
+    if (typeof entry !== 'string') continue;
+    if (entry.length === 0 || seen.has(entry)) continue;
+    seen.add(entry);
+    refs.push(entry);
+  }
+  return refs.length > 0 ? refs : undefined;
+}
+
+function mergeActivationRefs(...groups: Array<readonly string[] | undefined>): string[] | undefined {
+  const refs: string[] = [];
+  const seen = new Set<string>();
+  for (const group of groups) {
+    if (!group) continue;
+    for (const ref of group) {
+      if (typeof ref !== 'string' || ref.length === 0 || seen.has(ref)) continue;
+      seen.add(ref);
+      refs.push(ref);
+    }
+  }
+  return refs.length > 0 ? refs : undefined;
+}
+
+function splitInputMetadata(metadata: Record<string, unknown> | undefined): {
+  readonly metadata: Record<string, unknown> | undefined;
+  readonly activations: string[] | undefined;
+} {
+  if (!isRecord(metadata)) return { metadata: undefined, activations: undefined };
+  const rest: Record<string, unknown> = {};
+  let activations: string[] | undefined;
+  for (const [key, value] of Object.entries(metadata)) {
+    if (key === THREAD_INPUT_ACTIVATIONS_METADATA_KEY) {
+      activations = normalizeActivationRefs(value);
+      continue;
+    }
+    rest[key] = value;
+  }
+  return {
+    metadata: Object.keys(rest).length > 0 ? rest : undefined,
+    activations,
+  };
+}
+
+function createUnavailableWakeupDeliver(): WakeupDeliver {
+  return async () => {
+    throw new Error('Background wakeup delivery is not available in this ThreadHost');
+  };
+}
+
+function normalizeTransitionMode(value: unknown): string | null {
+  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : null;
+}
+
+function summarizeToolDescription(description: string | undefined): string {
+  if (!description) return '';
+  const normalized = description.replace(/\r\n/g, '\n').replace(/\s+/g, ' ').trim();
+  if (!normalized) return '';
+  return normalized.length > 180 ? `${normalized.slice(0, 177)}...` : normalized;
+}
+
+function structuredCloneSafe<T>(value: T): T {
+  try {
+    return structuredClone(value);
+  } catch {
+    return value;
+  }
+}
+
+/**
+ * 只读基座预览用的 Feature 影子副本：隔离 ContextConstruct 钩子对 Feature
+ * 可写业务字段的修改（普通对象/数组/Map/Set/Date 递归复制，函数与外部资源
+ * 实例保持共享引用），原始 Feature 实例与连接不被触碰。
+ */
+function clonePreviewValue(value: unknown, seen: Map<object, unknown>): unknown {
+  if (value === null || typeof value !== 'object') return value;
+  if (seen.has(value)) return seen.get(value);
+  if (Array.isArray(value)) {
+    const cloned: unknown[] = [];
+    seen.set(value, cloned);
+    for (const item of value) cloned.push(clonePreviewValue(item, seen));
+    return cloned;
+  }
+  if (value instanceof Map) {
+    const cloned = new Map<unknown, unknown>();
+    seen.set(value, cloned);
+    for (const [key, item] of value) {
+      cloned.set(clonePreviewValue(key, seen), clonePreviewValue(item, seen));
+    }
+    return cloned;
+  }
+  if (value instanceof Set) {
+    const cloned = new Set<unknown>();
+    seen.set(value, cloned);
+    for (const item of value) cloned.add(clonePreviewValue(item, seen));
+    return cloned;
+  }
+  if (value instanceof Date) return new Date(value.getTime());
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype === Object.prototype || prototype === null) {
+    const cloned: Record<string, unknown> = {};
+    seen.set(value, cloned);
+    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+      cloned[key] = clonePreviewValue(item, seen);
+    }
+    return cloned;
+  }
+  return value;
+}
+
+function cloneFeatureForPreview(feature: AgentFeature): AgentFeature {
+  const seen = new Map<object, unknown>();
+  const prototype = Object.getPrototypeOf(feature);
+  const clone = Object.create(prototype) as AgentFeature;
+  seen.set(feature, clone);
+  for (const key of Reflect.ownKeys(feature)) {
+    const descriptor = Object.getOwnPropertyDescriptor(feature, key);
+    if (!descriptor) continue;
+    if ('value' in descriptor) {
+      Object.defineProperty(clone, key, {
+        ...descriptor,
+        value: clonePreviewValue(descriptor.value, seen),
+      });
+    } else {
+      Object.defineProperty(clone, key, descriptor);
+    }
+  }
+  return clone;
 }
 
 /** 从 input/options metadata 里读取来源身份字符串；缺省或空串返回 undefined。 */
@@ -427,6 +595,8 @@ export interface ThreadHostInputOptions {
   readonly inputId?: string;
   readonly metadata?: Record<string, unknown>;
   readonly turnKind?: TurnKind;
+  /** 随本条输入流动的能力激活通知（capability refs；持久化进 metadata 保留键）。 */
+  readonly activations?: readonly string[];
 }
 
 export interface ThreadHostRunOptions {
@@ -435,6 +605,8 @@ export interface ThreadHostRunOptions {
   readonly turnKind?: TurnKind;
   readonly maxSteps?: number;
   readonly llmOptions?: Omit<LLMChatOptions, 'signal'>;
+  /** 本轮临时附带的能力激活通知；与输入落账的激活列表合并去重。 */
+  readonly activations?: readonly string[];
 }
 
 export type ThreadHostAcceptInputResult =
@@ -559,6 +731,94 @@ export interface ThreadHostObserver {
   onExecutionStatus?(snapshot: ExecutionStatusSnapshot, scope: ThreadHostObservationScope): void;
 }
 
+/** 同一 generation 内 Session 绑定切换完成后的宿主可观测生效点。 */
+export interface ThreadHostSessionBinding {
+  readonly threadId: ThreadId;
+  readonly generation: number;
+  readonly fromSessionId: SessionId;
+  readonly toSessionId: SessionId;
+  readonly mode: string | null;
+}
+
+export type ThreadHostSessionBoundHandler = (
+  binding: ThreadHostSessionBinding,
+) => void | Promise<void>;
+
+export interface ThreadHostTransitionSessionOptions {
+  readonly toSessionId: SessionId;
+  /** 本次接续形态（trim / summary 等），随绑定生效点回传宿主。 */
+  readonly mode?: string;
+}
+
+export interface ThreadHostTransitionSessionResult {
+  readonly status: 'switched' | 'unchanged';
+  readonly changed: boolean;
+  readonly binding: ThreadHostSessionBinding;
+  readonly contextConstructed: boolean;
+}
+
+export interface ThreadHostBaseContextPreviewOptions {
+  /** 目标（候选）Session 身份；缺省使用当前 Session。 */
+  readonly sessionId?: SessionId;
+  /** 接续来源 Session；缺省使用当前 Session。 */
+  readonly sourceSessionId?: SessionId;
+  readonly mode?: string;
+}
+
+export interface ThreadHostBaseContribution {
+  readonly blockId: string;
+  readonly producer: string;
+  readonly kind: ContextBlockKind;
+  readonly message: BlockMessage;
+  /** 该稳定 blockId 是否已存在于本 Thread 的已提交块库。 */
+  readonly exists: boolean;
+  readonly newBlock?: NewContextBlockInput;
+}
+
+/** 接续计划确定前的只读新基座收集结果（不写事实、不改宿主/Feature 状态）。 */
+export interface ThreadHostBaseContextPreview {
+  readonly threadId: ThreadId;
+  readonly fromSessionId: SessionId;
+  readonly sessionId: SessionId;
+  readonly mode: string | null;
+  readonly systemMessage: string;
+  readonly contributions: readonly ThreadHostBaseContribution[];
+  readonly orderedBlockIds: readonly string[];
+  readonly newBlocks: readonly NewContextBlockInput[];
+}
+
+export interface ThreadHostToolRenderSnapshot {
+  readonly call: string;
+  readonly result: string;
+  readonly inlineCall?: InlineRenderTemplate;
+  readonly inlineResult?: InlineRenderTemplate;
+}
+
+export interface ThreadHostToolSnapshotEntry {
+  readonly name: string;
+  readonly description: string;
+  readonly parameters?: Record<string, unknown>;
+  readonly render: ThreadHostToolRenderSnapshot;
+  readonly executionMode?: 'normal' | 'exclusive';
+  readonly parallelizable: boolean;
+  readonly rewritable: boolean;
+  readonly timeout?: Tool['timeout'];
+  readonly source: string | null;
+  readonly state: 'enabled' | 'disabled' | 'removed' | 'superseded';
+  readonly enabled: boolean;
+}
+
+export interface ThreadHostTemplateEntry {
+  readonly root: number;
+  readonly rel: string;
+}
+
+/** 工具模板加载所需窄查询：宿主资源根与模板条目（与旧 Viewer 注册载荷同形）。 */
+export interface ThreadHostTemplateSnapshot {
+  readonly resourceRoots: readonly string[];
+  readonly entries: Readonly<Record<string, ThreadHostTemplateEntry>>;
+}
+
 export interface ThreadHostOptions {
   readonly store: ThreadEventStore;
   readonly threadId: ThreadId;
@@ -590,6 +850,16 @@ export interface ThreadHostOptions {
     request: UserInputRequest,
     timeout?: number,
   ) => Promise<UserInputResponse>;
+  /**
+   * 宿主注入的后台唤醒通知投递器；传给 FeatureInitContext.deliverWakeup。
+   * 未注入时向 Feature 提供明确拒绝的 handler（ThreadHost 永不回退 Viewer HTTP）。
+   */
+  readonly deliverWakeup?: WakeupDeliver;
+  /**
+   * 新 Session 绑定生效点：`transitionSession` 成功切换后（新 Context、runtime、
+   * composition、observer scope 均已生效）调用；同一绑定重复调用不重复通知。
+   */
+  readonly onSessionBound?: ThreadHostSessionBoundHandler;
 }
 
 type ObservationSegment = {
@@ -605,6 +875,33 @@ interface RunObservationState {
   finished: boolean;
   /** 本轮是否已派发过 TurnInterrupted（AbortSignal 导致取消终态时每轮至多一次）。 */
   turnInterrupted: boolean;
+}
+
+interface ThreadHostSessionTransitionSnapshot {
+  readonly sessionId: SessionId;
+  readonly runtime: ThreadRuntime;
+  readonly composition: ThreadFeatureComposition;
+  readonly runtimeInstanceId: string;
+  readonly context: Context;
+  readonly contextView: Context;
+  readonly committedSurfaceMessages: Message[];
+  readonly pendingContributions: Message[];
+  readonly contextConstructed: boolean;
+  readonly sessionContinuity:
+    | { readonly kind: 'continuity-import'; readonly sourceSessionId?: SessionId; readonly mode?: string }
+    | null;
+  readonly callCounter: number;
+  readonly turnCounter: number;
+  readonly currentTurnId: string | null;
+  readonly usageStats: UsageStats;
+  readonly lastCallOutcome: ThreadHostCallOutcome | null;
+  readonly executionStatus: ExecutionStatusTracker;
+  readonly pendingToolDeliveries: Map<string, { readonly toolName: string; readonly toolCallId: string | undefined; readonly content: string }>;
+  readonly activeTurnController: AbortController | null;
+  readonly activeTurnCause: string | null;
+  readonly lastSessionBindingValue: ThreadHostSessionBinding | null;
+  readonly sessionTransitionContinuity: boolean;
+  readonly consumptionClosed: { readonly reason: string; readonly message: string } | null;
 }
 
 /** 宿主对外暴露的最小 Agent 兼容外观：仅满足官方 Feature 在钩子/tool 上下文里的既有约定。 */
@@ -707,16 +1004,22 @@ export class ThreadHostAgentFacade {
   getCurrentInput(): string {
     return this.currentInput;
   }
+
+  /** Session 切换时清理会话级的输入缓存（实例身份保持不变）。 */
+  resetSessionState(): void {
+    this.currentInput = '';
+  }
 }
 
 export class ThreadHost {
   readonly store: ThreadEventStore;
   readonly threadId: ThreadId;
-  readonly sessionId: SessionId;
   readonly generation: number;
   readonly agentId: string;
-  readonly runtime: ThreadRuntime;
-  readonly composition: ThreadFeatureComposition;
+
+  private _sessionId: SessionId;
+  private _runtime: ThreadRuntime;
+  private _composition: ThreadFeatureComposition;
 
   private readonly options: ThreadHostOptions;
   private readonly llm: LLMClient | undefined;
@@ -724,10 +1027,12 @@ export class ThreadHost {
   private readonly orderedFeatures: AgentFeature[];
   private readonly tools = new ToolRegistry();
   private readonly hooksRegistry = new HooksRegistry();
+  private readonly capabilities = new CapabilityRegistry();
   private readonly dataSourceRegistry: DataSourceRegistry = new DataSourceRegistry();
   private readonly contextInjectors: Array<{ pattern: string | RegExp; injector: ContextInjector }> = [];
   private readonly featureTools = new Map<string, Tool[]>();
-  private readonly context = new Context();
+  private context: Context;
+  private contextView: Context;
   /** 权威账本当前 Session surface 的工作副本快照；模型请求只以账本块为准。 */
   private committedSurfaceMessages: Message[] = [];
   /** Hook 在提交前贡献的新消息；提交成功后成为块，不改写已提交前缀。 */
@@ -757,8 +1062,9 @@ export class ThreadHost {
   private readonly idPrefix: string;
   private readonly now: () => number;
   private readonly configValue: AgentConfig;
-  private readonly runtimeInstanceId: string;
-  private readonly executionStatus: ExecutionStatusTracker;
+  private readonly wakeupDeliver: WakeupDeliver;
+  private runtimeInstanceId: string;
+  private executionStatus: ExecutionStatusTracker;
   private readonly templateLoader = new TemplateLoader();
   /** 当前轮合并后的 AbortController（interrupt() 与 options.signal 共用）。 */
   private activeTurnController: AbortController | null = null;
@@ -766,7 +1072,7 @@ export class ThreadHost {
   private activeTurnCause: string | null = null;
   private readonly initializedFeatures: AgentFeature[] = [];
   private readonly facade: ThreadHostAgentFacade;
-  private readonly usageStats = new UsageStats();
+  private usageStats = new UsageStats();
   private readonly sessionEventSink: SessionEventSink = (event) => {
     this.deliverObserverSessionEvent(event);
   };
@@ -775,6 +1081,20 @@ export class ThreadHost {
 
   private contextConstructed = false;
   private disposed = false;
+  private executingDepth = 0;
+  private transitioning = false;
+  private consumptionClosed: { readonly reason: string; readonly message: string } | null = null;
+  private sessionContinuity:
+    | {
+        readonly kind: 'continuity-import';
+        readonly sourceSessionId?: SessionId;
+        readonly mode?: string;
+      }
+    | null = null;
+  private lastSessionBindingValue: ThreadHostSessionBinding | null = null;
+  private lastNotifiedSessionBindingKey: string | null = null;
+  /** 正常接续切换后 Feature 实例内存连续：允许下一轮自动捕获在新 Session 证明为 live。 */
+  private sessionTransitionContinuity = false;
   private idCounter = 0;
   private inputCounter = 0;
   private decisionCounter = 0;
@@ -788,7 +1108,7 @@ export class ThreadHost {
     this.options = options;
     this.store = options.store;
     this.threadId = options.threadId;
-    this.sessionId = options.sessionId;
+    this._sessionId = options.sessionId;
     this.generation = options.generation;
     this.agentId = options.agentId ?? `${options.threadId}:${options.sessionId}`;
     this.orderedFeatures = orderedFeatures;
@@ -797,7 +1117,10 @@ export class ThreadHost {
     this.featureStateScope = options.featureStateScope ?? `thread:${options.threadId}`;
     this.idPrefix = options.idFactory ? `factory` : randomUUID().slice(0, 8);
     this.now = options.now ?? (() => Date.now());
-    this.runtimeInstanceId = `${this.threadId}:${this.sessionId}:${this.generation}`;
+    this.wakeupDeliver = options.deliverWakeup ?? createUnavailableWakeupDeliver();
+    this.runtimeInstanceId = `${this.threadId}:${this._sessionId}:${this.generation}`;
+    this.context = new Context();
+    this.contextView = createReadOnlyContextView(this.context);
     this.executionStatus = new ExecutionStatusTracker(
       () => this.publishExecutionStatusToObserver(),
       (turnId, outcome) => this.publishExecutionFinishToObserver(turnId, outcome),
@@ -825,20 +1148,32 @@ export class ThreadHost {
       this.features.set(feature.name, feature);
     }
 
-    this.runtime = new ThreadRuntime({
+    this._runtime = new ThreadRuntime({
       store: this.store,
       threadId: this.threadId,
-      sessionId: this.sessionId,
+      sessionId: this._sessionId,
       generation: this.generation,
       ...(options.runtimeBarrier ? { runtimeBarrier: options.runtimeBarrier } : {}),
     } satisfies ThreadRuntimeOptions);
-    this.composition = new ThreadFeatureComposition({
+    this._composition = new ThreadFeatureComposition({
       store: this.store,
       threadId: this.threadId,
-      sessionId: this.sessionId,
+      sessionId: this._sessionId,
       generation: this.generation,
     });
     this.facade = new ThreadHostAgentFacade(this);
+  }
+
+  get sessionId(): SessionId {
+    return this._sessionId;
+  }
+
+  get runtime(): ThreadRuntime {
+    return this._runtime;
+  }
+
+  get composition(): ThreadFeatureComposition {
+    return this._composition;
   }
 
   static async assemble(options: ThreadHostOptions): Promise<ThreadHost> {
@@ -920,7 +1255,7 @@ export class ThreadHost {
   }
 
   getContext(): Context {
-    return this.context;
+    return this.contextView;
   }
 
   getMessages(): Message[] {
@@ -960,6 +1295,16 @@ export class ThreadHost {
   /** 最新实时执行状态快照（与旧 Agent 同名查询口）。 */
   readExecutionStatus(): ExecutionStatusSnapshot {
     return this.executionStatus.read(this.runtimeInstanceId);
+  }
+
+  /** 最近一次成功切换后的 Session 绑定（未切换过时为 null）。 */
+  getSessionBinding(): ThreadHostSessionBinding | null {
+    return this.lastSessionBindingValue ? { ...this.lastSessionBindingValue } : null;
+  }
+
+  /** 当前观察回调携带的 scope（Session 切换后自动跟随新绑定）。 */
+  getObservationScope(): ThreadHostObservationScope {
+    return this.observationScope();
   }
 
   /** 当前实例累计用量统计（与旧 Agent 同名查询口）。 */
@@ -1041,22 +1386,656 @@ export class ThreadHost {
     return this.store.readFeatureStates(this.threadId);
   }
 
+  /**
+   * 同一 runtime generation 内切换到已提交 head Session（常驻 Host，Feature 实例
+   * 与业务内存保持不变）。
+   *
+   * 前置校验全部读取已提交事实：generation 必须与当前已提交代际一致、运行中、
+   * 未冻结且 `toSessionId` 是当前权威 head；并发执行中的调用（runCall / runInput）
+   * 或并发过渡一律以 `host_busy` 拒绝。校验拒绝不改动任何宿主状态也不关闭消费。
+   * 切换成功后 Context、runtime/composition 绑定、observer scope 与会话级计数
+   * 一并切换，并调用 `onSessionBound` 生效点（含 from/to/mode）；对同一已生效
+   * 绑定重复调用返回 `unchanged` 且不重复通知。切换中的意外失败恢复旧内存状态、
+   * 关闭后续消费（不回滚已提交 head），由 `consumption_closed` 显式拒绝。
+   */
+  async transitionSession(
+    options: ThreadHostTransitionSessionOptions,
+  ): Promise<ThreadHostTransitionSessionResult> {
+    this.ensureNotDisposed();
+    if (
+      !isRecord(options)
+      || typeof options.toSessionId !== 'string'
+      || options.toSessionId.trim().length === 0
+    ) {
+      throw new ThreadHostError('invalid_options', 'transitionSession requires a non-empty toSessionId');
+    }
+    const toSessionId = options.toSessionId;
+    const mode = normalizeTransitionMode(options.mode);
+    const fromSessionId = this._sessionId;
+    if (this.transitioning || this.executingDepth > 0) {
+      throw new ThreadHostError(
+        'host_busy',
+        'ThreadHost cannot transition session while a call or another transition is in progress',
+        {
+          operation: 'transition-session',
+          fromSessionId,
+          toSessionId,
+          generation: this.generation,
+        },
+      );
+    }
+
+    this.transitioning = true;
+    try {
+      const rejection = await this.validateSessionTransition(toSessionId);
+      if (rejection) {
+        throw new ThreadHostError('session_transition_rejected', rejection.message, {
+          reason: rejection.reason,
+          fromSessionId,
+          toSessionId,
+          generation: this.generation,
+        });
+      }
+
+      if (fromSessionId === toSessionId) {
+        const binding: ThreadHostSessionBinding = this.lastSessionBindingValue
+          && this.lastSessionBindingValue.toSessionId === toSessionId
+          ? { ...this.lastSessionBindingValue }
+          : {
+              threadId: this.threadId,
+              generation: this.generation,
+              fromSessionId,
+              toSessionId,
+              mode,
+            };
+        await this.notifySessionBound(binding);
+        return {
+          status: 'unchanged',
+          changed: false,
+          binding,
+          contextConstructed: this.contextConstructed,
+        };
+      }
+
+      const snapshot = this.captureTransitionSnapshot();
+      try {
+        const binding: ThreadHostSessionBinding = {
+          threadId: this.threadId,
+          generation: this.generation,
+          fromSessionId,
+          toSessionId,
+          mode,
+        };
+        this.applySessionBinding(toSessionId, fromSessionId, mode);
+        await this.syncWorkingContext();
+        this.lastSessionBindingValue = binding;
+        await this.notifySessionBound(binding);
+        return {
+          status: 'switched',
+          changed: true,
+          binding: { ...binding },
+          contextConstructed: this.contextConstructed,
+        };
+      } catch (error) {
+        this.restoreTransitionSnapshot(snapshot);
+        const reason = error instanceof ThreadHostError ? error.code : 'session_transition_failed';
+        const message = errorMessage(error);
+        this.consumptionClosed = { reason, message };
+        throw new ThreadHostError(
+          'session_transition_failed',
+          `ThreadHost could not switch to session "${toSessionId}": ${message}`,
+          {
+            reason,
+            fromSessionId,
+            toSessionId,
+            generation: this.generation,
+            cause: message,
+          },
+        );
+      }
+    } finally {
+      this.transitioning = false;
+    }
+  }
+
+  /**
+   * 在接续计划确定前只读收集新 Session 的基座内容（系统提示词 + ContextConstruct）。
+   *
+   * 使用隔离 scratch Context 与一次性写窗口执行 ContextConstruct 钩子，不写账本
+   * 事实、不改宿主工作 Context / pendingContributions / contextConstructed，也不
+   * 触发业务状态提交。返回与 ensureBaseContext 同源的稳定 blockId（base:<i>:<hash16>）
+   * 与待引入 newBlocks；宿主可据此把新基座放在新 Session 编排首位，切换后基座
+   * 只消费既有块，不在种子尾部重复追加。
+   */
+  async previewBaseContext(
+    options: ThreadHostBaseContextPreviewOptions = {},
+  ): Promise<ThreadHostBaseContextPreview> {
+    this.ensureNotDisposed();
+    if (this.transitioning || this.executingDepth > 0) {
+      throw new ThreadHostError(
+        'host_busy',
+        'ThreadHost cannot preview base context while a call or a transition is in progress',
+        {
+          operation: 'preview-base-context',
+          sessionId: this._sessionId,
+          generation: this.generation,
+        },
+      );
+    }
+    const fromSessionId = typeof options.sourceSessionId === 'string' && options.sourceSessionId.trim().length > 0
+      ? options.sourceSessionId
+      : this._sessionId;
+    const sessionId = typeof options.sessionId === 'string' && options.sessionId.trim().length > 0
+      ? options.sessionId
+      : this._sessionId;
+    const mode = normalizeTransitionMode(options.mode);
+    const systemMessage = await this.previewSystemMessage();
+    const prefix = await this.store.readCommittedPrefix(this.threadId);
+
+    const scratch = new Context();
+    const baseline: Message[] = [];
+    if (systemMessage.trim().length > 0) {
+      const message: Message = { role: 'system', content: systemMessage };
+      scratch.add(message);
+      baseline.push(message);
+    }
+    const continuity =
+      typeof options.sourceSessionId === 'string'
+      || mode !== null
+      || (typeof options.sessionId === 'string' && options.sessionId.trim().length > 0)
+        ? {
+            kind: 'continuity-import' as const,
+            sourceSessionId: fromSessionId,
+            ...(mode !== null ? { mode } : {}),
+          }
+        : undefined;
+    const previewFeatures = new Map<string, AgentFeature>();
+    for (const feature of this.orderedFeatures) {
+      try {
+        previewFeatures.set(feature.name, cloneFeatureForPreview(feature));
+      } catch {
+        previewFeatures.set(feature.name, feature);
+      }
+    }
+    const previewAgent = this.createPreviewFacade(scratch, previewFeatures);
+    const hooks = this.hooksRegistry
+      .get(CoreLifecycle.ContextConstruct)
+      .filter((hook) => hook.enabled);
+    for (const hook of orderHooks(hooks)) {
+      const previewFeature = previewFeatures.get(hook.feature.name) ?? hook.feature;
+      const method = (previewFeature as unknown as Record<string, unknown>)[hook.methodName];
+      if (typeof method !== 'function') continue;
+      const before = scratch.toJSON();
+      const window = createContextWriteWindow();
+      const featureContext = this.bindHookContext(
+        hook,
+        {
+          context: scratch,
+          agent: previewAgent,
+          ...(continuity !== undefined ? { continuity } : {}),
+        },
+        scratch,
+        window.guard,
+      );
+      try {
+        await this.invokeWithWriteWindow(window, () =>
+          runWithLogScope(
+            {
+              feature: hook.feature.name,
+              lifecycle: CoreLifecycle.ContextConstruct,
+              hookMethod: hook.methodName,
+              hookKind: hook.kind,
+              namespace: 'thread.host.hook',
+              tags: [`feature:${hook.feature.name}`, 'hook:ContextConstruct', 'preview'],
+            },
+            () => (method as (this: unknown, ctx: unknown) => unknown).call(previewFeature, featureContext),
+          ),
+        );
+      } catch (error) {
+        scratch.restore(before);
+        this.logger.warn('context construct preview hook failed', {
+          feature: hook.feature.name,
+          lifecycle: CoreLifecycle.ContextConstruct,
+          method: hook.methodName,
+          message: errorMessage(error),
+        });
+      }
+    }
+
+    let messages = scratch.getAll();
+    const baselineIntact = messages.length >= baseline.length
+      && baseline.every((message, index) => stableStringify(messages[index]) === stableStringify(message));
+    if (!baselineIntact) {
+      this.logger.warn('context construct preview attempted to modify base prefix; baseline kept', {
+        threadId: this.threadId,
+        sessionId,
+      });
+      messages = baseline.map((message) => ({ ...message }));
+    }
+
+    const existingIds = new Set(
+      projectContextBlocks(prefix).blocks.map((block) => block.blockId),
+    );
+    const contributions: ThreadHostBaseContribution[] = [];
+    for (let index = 0; index < messages.length; index += 1) {
+      const message = messages[index]!;
+      const source = typeof message.source === 'string' && message.source.trim().length > 0
+        ? message.source.trim()
+        : 'host-system';
+      const hash = sha256Prefixed(message).slice('sha256:'.length, 'sha256:'.length + 16);
+      const blockId = `base:${index}:${hash}`;
+      const blockMessage = messageToBlockMessage(message);
+      const kind = roleBlockKind(message.role);
+      const exists = existingIds.has(blockId);
+      const newBlock: NewContextBlockInput | undefined = exists
+        ? undefined
+        : {
+            blockId,
+            producer: source,
+            kind,
+            derivedFrom: [],
+            message: blockMessage,
+          };
+      contributions.push(Object.freeze({
+        blockId,
+        producer: source,
+        kind,
+        message: blockMessage,
+        exists,
+        ...(newBlock ? { newBlock } : {}),
+      }));
+    }
+    const orderedBlockIds = contributions.map((contribution) => contribution.blockId);
+    return Object.freeze({
+      threadId: this.threadId,
+      fromSessionId,
+      sessionId,
+      mode,
+      systemMessage,
+      contributions: Object.freeze(contributions),
+      orderedBlockIds: Object.freeze(orderedBlockIds),
+      newBlocks: Object.freeze(
+        contributions
+          .map((contribution) => contribution.newBlock)
+          .filter((block): block is NewContextBlockInput => block !== undefined),
+      ),
+    });
+  }
+
+  /** Capability 清单快照（宿主命令/技能菜单消费；与旧 Agent 同签名）。 */
+  async getCapabilitySnapshot(
+    filter?: { readonly entryPoint?: CapabilityEntryPoint },
+  ): Promise<CapabilitySnapshot[]> {
+    this.ensureNotDisposed();
+    return this.capabilities.list(filter);
+  }
+
+  /** 调用已注册 capability 命令（与旧 Agent 同语义的 entryPoints 契约检查）。 */
+  async invokeCapability(
+    ref: string,
+    args: Record<string, unknown>,
+    entryPoint: CapabilityEntryPoint,
+    opts?: { readonly timeoutMs?: number },
+  ): Promise<CapabilityInvokeResult> {
+    this.ensureNotDisposed();
+    if (this.transitioning) {
+      throw new ThreadHostError(
+        'host_busy',
+        'ThreadHost cannot invoke a capability while a session transition is in progress',
+        { operation: 'invoke-capability', ref, sessionId: this._sessionId, generation: this.generation },
+      );
+    }
+    const capabilityLogger = createLogger('capability', { agentId: this.agentId });
+    const capabilityContext: CapabilityContext = {
+      agentId: this.agentId,
+      getFeature: <T extends AgentFeature>(name: string): T | undefined =>
+        this.features.get(name) as T | undefined,
+      logger: capabilityLogger,
+    };
+    const startedAt = this.now();
+    const result = await this.capabilities.invoke(
+      ref,
+      {
+        args,
+        entryPoint,
+        ...(opts?.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+      },
+      capabilityContext,
+    );
+    const base = {
+      ref,
+      entryPoint,
+      durationMs: this.now() - startedAt,
+      argKeys: Object.keys(args ?? {}),
+    };
+    if (result.ok) {
+      capabilityLogger.info('capability invoked', base);
+      if (entryPoint === 'feature' && this.capabilities.kindOf(ref) === 'prompt') {
+        await this.dispatchTurnActivations([ref]);
+      }
+    } else if (result.code === 'not_found' || result.code === 'entry_point_denied') {
+      capabilityLogger.warn('capability invoke rejected', { ...base, code: result.code, message: result.message });
+    } else {
+      capabilityLogger.error('capability invoke failed', { ...base, code: result.code, message: result.message });
+    }
+    return result;
+  }
+
+  /**
+   * 把随输入/调用流动的能力激活通知派发给所属 Feature（onCapabilityActivations）。
+   *
+   * refs 按注册归属去重分组；每个 Feature 获得本次调用专属的受控可写 Context
+   * 视图，调用结束即撤销。单个 Feature 失败只回滚它本次产生的贡献并记日志，不
+   * 阻断其余派发。成功追加进入 pendingContributions，由后续 flush 落块。
+   */
+  async dispatchTurnActivations(refs: readonly string[]): Promise<void> {
+    this.ensureNotDisposed();
+    await this.dispatchFeatureActivations(refs, 'turn-activation');
+  }
+
+  /**
+   * 运行中插话/步边界元数据派发入口（与旧 Agent 的 dispatchTurnMetadata 同形）。
+   *
+   * 消费入口互斥：call 边界的 metadata 只经 CallStartContext.metadata 交 Feature
+   * 自取（本方法不会在 runInput 的 call 边界自动调用），消费方不会重复收到。
+   */
+  async dispatchTurnMetadata(metadata: Record<string, unknown>): Promise<void> {
+    this.ensureNotDisposed();
+    if (!isRecord(metadata)) return;
+    const metadataLogger = createLogger('turn-metadata', { agentId: this.agentId });
+    for (const [key, value] of Object.entries(metadata)) {
+      if (key === THREAD_INPUT_ACTIVATIONS_METADATA_KEY) continue;
+      const feature = this.features.get(key);
+      if (!feature || typeof (feature as unknown as { onTurnMetadata?: unknown }).onTurnMetadata !== 'function') {
+        metadataLogger.warn('turn metadata dropped (no owning feature handler)', { key });
+        continue;
+      }
+      const window = createContextWriteWindow();
+      const context = withMessageSource(
+        createGuardedContextView(this.context, window.guard),
+        feature.name,
+      );
+      try {
+        await this.invokeWithWriteWindow(window, () =>
+          runWithLogScope(
+            {
+              feature: feature.name,
+              namespace: 'thread.host.turn-metadata',
+              tags: [`feature:${feature.name}`, 'turn-metadata'],
+            },
+            () =>
+              (feature as unknown as {
+                onTurnMetadata(value: unknown, ctx: { context: Context; agent: unknown }): Promise<void> | void;
+              }).onTurnMetadata(value, { context, agent: this.facade }),
+          ),
+        );
+        this.captureWorkingContributions();
+        metadataLogger.info('turn metadata dispatched', { key });
+      } catch (error) {
+        this.restoreWorkingContext([...this.committedSurfaceMessages, ...this.pendingContributions]);
+        metadataLogger.error('turn metadata dispatch failed', {
+          key,
+          error: errorMessage(error),
+        });
+      }
+    }
+  }
+
+  /**
+   * 工具模板/工具面板窄查询：工具名、摘要、参数 schema、规范化 render 配置、
+   * 来源与启停态；不暴露 execute 函数。
+   */
+  getToolSnapshot(): readonly ThreadHostToolSnapshotEntry[] {
+    return Object.freeze(this.tools.getEntries().map((entry) => {
+      const tool = entry.tool;
+      const renderConfig = getToolRenderConfig(tool.name, tool.render);
+      const callIsInline = typeof tool.render?.call === 'object' && tool.render.call !== null;
+      const resultIsInline = typeof tool.render?.result === 'object' && tool.render.result !== null;
+      const callName = typeof renderConfig.call === 'string' ? renderConfig.call : 'json';
+      const resultName = typeof renderConfig.result === 'string' ? renderConfig.result : 'json';
+      return Object.freeze({
+        name: tool.name,
+        description: tool.description,
+        ...(tool.parameters !== undefined
+          ? { parameters: structuredCloneSafe(tool.parameters) as Record<string, unknown> }
+          : {}),
+        render: Object.freeze({
+          call: callIsInline ? '__inline__' : callName,
+          result: resultIsInline ? '__inline__' : resultName,
+          ...(callIsInline ? { inlineCall: tool.render!.call as InlineRenderTemplate } : {}),
+          ...(resultIsInline ? { inlineResult: tool.render!.result as InlineRenderTemplate } : {}),
+        }),
+        ...(tool.executionMode !== undefined ? { executionMode: tool.executionMode } : {}),
+        parallelizable: tool.parallelizable === true,
+        rewritable: tool.rewritable === true,
+        ...(tool.timeout !== undefined ? { timeout: { ...tool.timeout } } : {}),
+        source: entry.source ?? null,
+        state: entry.state,
+        enabled: entry.enabled,
+      });
+    }));
+  }
+
+  /**
+   * 工具模板加载窄查询：Feature 包资源根与模板名 → 根内相对路径。
+   * 与旧 Viewer 注册的资源条目形状一致，供宿主把模板映射为可加载 URL。
+   */
+  getTemplateSnapshot(): ThreadHostTemplateSnapshot {
+    const resourceRoots: string[] = [];
+    const resourceRootIds = new Map<string, number>();
+    const entries: Record<string, ThreadHostTemplateEntry> = {};
+    for (const feature of this.orderedFeatures) {
+      let packageInfo: PackageInfo | null;
+      try {
+        packageInfo = feature.getPackageInfo?.() ?? getPackageInfoFromSource(feature.source);
+      } catch {
+        packageInfo = null;
+      }
+      if (!packageInfo) continue;
+      let rootAbs: string;
+      try {
+        rootAbs = realpathSync(packageInfo.root);
+      } catch {
+        continue;
+      }
+      let rootId = resourceRootIds.get(rootAbs);
+      if (rootId === undefined) {
+        rootId = resourceRoots.length;
+        resourceRoots.push(rootAbs);
+        resourceRootIds.set(rootAbs, rootId);
+      }
+      let templateNames: string[];
+      try {
+        templateNames = feature.getTemplateNames?.() ?? [];
+      } catch {
+        templateNames = [];
+      }
+      for (const templateName of templateNames) {
+        const candidates = [
+          join(rootAbs, 'dist', 'templates', `${templateName}.render.js`),
+          join(rootAbs, 'dist', 'features', feature.name, 'templates', `${templateName}.render.js`),
+        ];
+        const templatePath = candidates.find((candidate) => existsSync(candidate));
+        if (!templatePath) continue;
+        try {
+          entries[templateName] = Object.freeze({
+            root: rootId,
+            rel: relative(rootAbs, realpathSync(templatePath)).split(sep).join('/'),
+          });
+        } catch {
+          // 模板文件不可解析时跳过该条目，由宿主显式告警；不伪造模板路径。
+        }
+      }
+    }
+    return Object.freeze({
+      resourceRoots: Object.freeze([...resourceRoots]),
+      entries: Object.freeze(entries),
+    });
+  }
+
+  /** 观测窄查询：已注册 Hook 生命周期快照（含启用态、角色、来源）。 */
+  getHookSnapshot(): readonly HookLifecycleSnapshot[] {
+    return Object.freeze(this.hooksRegistry.getSnapshot());
+  }
+
+  /** 观测窄查询：Feature / Hook / 工具面板快照（与旧 HookInspectorSnapshot 同形）。 */
+  getHookInspectorSnapshot(): HookInspectorSnapshot {
+    const hookGroups = this.hooksRegistry.getSnapshot();
+    const hookCountByFeature = new Map<string, number>();
+    for (const group of hookGroups) {
+      for (const entry of group.entries) {
+        hookCountByFeature.set(
+          entry.featureName,
+          (hookCountByFeature.get(entry.featureName) ?? 0) + 1,
+        );
+      }
+    }
+    type ToolInspectorEntry = FeatureInspectorSnapshot['tools'][number];
+    const toolsBySource = new Map<string, ToolInspectorEntry[]>();
+    for (const entry of this.tools.getEntries()) {
+      const sourceKey = entry.source ?? '__no_source__';
+      const list = toolsBySource.get(sourceKey) ?? [];
+      const renderCall = typeof entry.tool.render?.call === 'string'
+        ? entry.tool.render.call
+        : entry.tool.render?.call
+          ? 'inline'
+          : undefined;
+      const renderResult = typeof entry.tool.render?.result === 'string'
+        ? entry.tool.render.result
+        : entry.tool.render?.result
+          ? 'inline'
+          : undefined;
+      list.push({
+        name: entry.tool.name,
+        description: summarizeToolDescription(entry.tool.description),
+        state: entry.state,
+        enabled: entry.enabled,
+        ...(renderCall !== undefined ? { renderCall } : {}),
+        ...(renderResult !== undefined ? { renderResult } : {}),
+        ...(entry.tool.parameters !== undefined
+          ? { parameters: structuredCloneSafe(entry.tool.parameters) as Record<string, unknown> }
+          : {}),
+      });
+      toolsBySource.set(sourceKey, list);
+    }
+    const features: FeatureInspectorSnapshot[] = this.orderedFeatures.map((feature) => {
+      const tools = toolsBySource.get(feature.name) ?? [];
+      const activeToolCount = tools.filter((tool) => tool.state !== 'superseded').length;
+      const enabledToolCount = tools.filter((tool) => tool.state === 'enabled').length;
+      const disabledToolCount = tools.filter((tool) => tool.state === 'disabled').length;
+      const removedToolCount = tools.filter((tool) => tool.state === 'removed').length;
+      const status: FeatureInspectorSnapshot['status'] =
+        activeToolCount === 0
+          ? 'enabled'
+          : removedToolCount === activeToolCount
+            ? 'removed'
+            : disabledToolCount === activeToolCount
+              ? 'disabled'
+              : enabledToolCount === activeToolCount
+                ? 'enabled'
+                : 'partial';
+      return {
+        name: feature.name,
+        enabled: status === 'enabled',
+        status,
+        hookCount: hookCountByFeature.get(feature.name) ?? 0,
+        toolCount: tools.length,
+        enabledToolCount,
+        ...(typeof feature.source === 'string' ? { source: feature.source } : {}),
+        ...(typeof feature.description === 'string' ? { description: feature.description } : {}),
+        tools,
+      };
+    });
+    const featureNames = new Set(this.features.keys());
+    const standaloneTools: NonNullable<HookInspectorSnapshot['standaloneTools']> = [];
+    for (const [sourceKey, tools] of toolsBySource) {
+      if (featureNames.has(sourceKey)) continue;
+      for (const tool of tools) {
+        standaloneTools.push({
+          ...tool,
+          ...(sourceKey !== '__no_source__' ? { source: sourceKey } : {}),
+        });
+      }
+    }
+    return {
+      lifecycleOrder: hookGroups.map((group) => group.lifecycle),
+      features,
+      hooks: hookGroups,
+      ...(standaloneTools.length > 0 ? { standaloneTools } : {}),
+    };
+  }
+
+  /** 观测窄查询：当前上下文计量、用量、执行状态与模型元数据概览。 */
+  getOverviewSnapshot(): AgentOverviewSnapshot {
+    const messages = this.context.getAll();
+    const contextChars = messages.reduce((sum, message) => {
+      const contentLength = typeof message.content === 'string' ? message.content.length : 0;
+      const reasoningLength = typeof message.reasoning === 'string' ? message.reasoning.length : 0;
+      const thinkingLength = Array.isArray(message.thinkingBlocks)
+        ? message.thinkingBlocks.reduce(
+            (blockSum, block) => blockSum + ((block as { thinking?: string }).thinking?.length ?? 0),
+            0,
+          )
+        : 0;
+      const toolCallLength = Array.isArray(message.toolCalls)
+        ? JSON.stringify(message.toolCalls).length
+        : 0;
+      return sum + contentLength + reasoningLength + thinkingLength + toolCallLength;
+    }, 0);
+    const toolCallCount = messages.reduce(
+      (sum, message) => sum + (message.toolCalls?.length ?? 0),
+      0,
+    );
+    const turnCount = messages.reduce(
+      (maxTurn, message) => Math.max(maxTurn, typeof message.turn === 'number' ? message.turn + 1 : maxTurn),
+      0,
+    );
+    const meta = this.getModelControl().getLLMMeta();
+    return {
+      updatedAt: this.now(),
+      context: {
+        messageCount: messages.length,
+        charCount: contextChars,
+        toolCallCount,
+        turnCount,
+      },
+      usageStats: this.usageStats.toSnapshot(),
+      runtime: this.readExecutionStatus(),
+      ...(meta.modelRevision !== undefined ? { modelRevision: meta.modelRevision } : {}),
+      ...(meta.provider !== undefined ? { provider: meta.provider } : {}),
+      ...(meta.modelName !== undefined ? { modelName: meta.modelName } : {}),
+      ...(meta.presetName !== undefined ? { presetName: meta.presetName } : {}),
+      ...(meta.thinkingEffort !== undefined ? { thinkingEffort: meta.thinkingEffort } : {}),
+      ...(meta.contextLength !== undefined ? { contextLength: meta.contextLength } : {}),
+      ...(meta.compressRatio !== undefined ? { compressRatio: meta.compressRatio } : {}),
+    };
+  }
+
   async acceptInput(
     input: string,
     options: ThreadHostInputOptions = {},
   ): Promise<ThreadHostAcceptInputResult> {
-    this.ensureNotDisposed();
+    this.ensureConsumable();
     if (typeof input !== 'string') {
       throw new ThreadHostError('invalid_options', 'acceptInput requires string input');
     }
     const inputId =
       options.inputId ??
       this.makeId('input');
+    const split = splitInputMetadata(options.metadata);
+    const activations = mergeActivationRefs(
+      split.activations,
+      normalizeActivationRefs(options.activations),
+    );
+    const storedMetadata = {
+      ...(split.metadata ?? {}),
+      ...(activations !== undefined ? { [THREAD_INPUT_ACTIVATIONS_METADATA_KEY]: activations } : {}),
+    };
     const meta = this.nextMeta('input.accept');
     const payload: InputAcceptedPayload = {
       inputId,
       text: input,
-      ...(options.metadata !== undefined ? { metadata: options.metadata } : {}),
+      ...(Object.keys(storedMetadata).length > 0 ? { metadata: storedMetadata } : {}),
       ...(options.turnKind !== undefined ? { turnKind: options.turnKind } : {}),
     };
 
@@ -1141,7 +2120,7 @@ export class ThreadHost {
   async adoptPendingInput(
     input: ThreadHostPendingInputAdoption,
   ): Promise<ThreadHostAdoptPendingInputResult> {
-    this.ensureNotDisposed();
+    this.ensureConsumable();
     if (!isRecord(input) || typeof input.inputId !== 'string' || input.inputId.trim().length === 0) {
       throw new ThreadHostError('invalid_options', 'adoptPendingInput requires a non-empty inputId');
     }
@@ -1218,67 +2197,395 @@ export class ThreadHost {
     };
   }
 
+  private async withExecutionGuard<T>(operation: string, fn: () => Promise<T>): Promise<T> {
+    this.ensureConsumable();
+    if (this.transitioning) {
+      throw new ThreadHostError(
+        'host_busy',
+        'ThreadHost cannot start a call while a session transition is in progress',
+        { operation, sessionId: this._sessionId, generation: this.generation },
+      );
+    }
+    this.executingDepth += 1;
+    try {
+      return await fn();
+    } finally {
+      this.executingDepth -= 1;
+    }
+  }
+
+  private ensureConsumable(): void {
+    this.ensureNotDisposed();
+    if (this.consumptionClosed) {
+      throw new ThreadHostError(
+        'consumption_closed',
+        `ThreadHost consumption is closed after a failed session transition: ${this.consumptionClosed.message}`,
+        {
+          reason: this.consumptionClosed.reason,
+          sessionId: this._sessionId,
+          generation: this.generation,
+        },
+      );
+    }
+  }
+
+  private async validateSessionTransition(
+    toSessionId: SessionId,
+  ): Promise<{ readonly reason: ThreadEventRejectionReason; readonly message: string } | null> {
+    let projection: Awaited<ReturnType<ThreadEventStore['readProjection']>>;
+    try {
+      projection = await this.store.readProjection(this.threadId);
+    } catch (error) {
+      if (error instanceof ThreadOwnedValidationError) {
+        return { reason: error.reason, message: error.message };
+      }
+      return {
+        reason: 'missing_thread',
+        message: `thread "${this.threadId}" projection could not be read: ${errorMessage(error)}`,
+      };
+    }
+    if (projection.deleted) {
+      return {
+        reason: 'thread_deleted',
+        message: `thread "${this.threadId}" is deleted`,
+      };
+    }
+    if (projection.archived) {
+      return {
+        reason: 'thread_archived',
+        message: `thread "${this.threadId}" is archived`,
+      };
+    }
+    if (projection.runtimeGeneration !== this.generation) {
+      return {
+        reason: 'stale_generation',
+        message: `runtime generation ${this.generation} is not the current generation ${projection.runtimeGeneration}`,
+      };
+    }
+    if (projection.runtimeStatus !== 'running') {
+      return {
+        reason: 'runtime_not_running',
+        message: `thread "${this.threadId}" runtime is stopped`,
+      };
+    }
+    if (projection.headFrozen) {
+      return {
+        reason: 'succession_active',
+        message: `thread "${this.threadId}" head is frozen by an active succession`,
+      };
+    }
+    if (projection.headSessionId !== toSessionId) {
+      return {
+        reason: 'session_not_authority',
+        message: `session "${toSessionId}" is not the authoritative head "${projection.headSessionId}"`,
+      };
+    }
+    if (
+      this._sessionId !== toSessionId
+      && !projection.historicalSessionIds.includes(this._sessionId)
+    ) {
+      return {
+        reason: 'session_not_authority',
+        message: `session "${this._sessionId}" is not a historical predecessor of head "${toSessionId}"`,
+      };
+    }
+    return null;
+  }
+
+  private captureTransitionSnapshot(): ThreadHostSessionTransitionSnapshot {
+    return {
+      sessionId: this._sessionId,
+      runtime: this._runtime,
+      composition: this._composition,
+      runtimeInstanceId: this.runtimeInstanceId,
+      context: this.context,
+      contextView: this.contextView,
+      committedSurfaceMessages: this.committedSurfaceMessages,
+      pendingContributions: this.pendingContributions,
+      contextConstructed: this.contextConstructed,
+      sessionContinuity: this.sessionContinuity,
+      callCounter: this.callCounter,
+      turnCounter: this.turnCounter,
+      currentTurnId: this.currentTurnId,
+      usageStats: this.usageStats,
+      lastCallOutcome: this.lastCallOutcome,
+      executionStatus: this.executionStatus,
+      pendingToolDeliveries: new Map(this.pendingToolDeliveries),
+      activeTurnController: this.activeTurnController,
+      activeTurnCause: this.activeTurnCause,
+      lastSessionBindingValue: this.lastSessionBindingValue,
+      sessionTransitionContinuity: this.sessionTransitionContinuity,
+      consumptionClosed: this.consumptionClosed,
+    };
+  }
+
+  private restoreTransitionSnapshot(snapshot: ThreadHostSessionTransitionSnapshot): void {
+    this._sessionId = snapshot.sessionId;
+    this._runtime = snapshot.runtime;
+    this._composition = snapshot.composition;
+    this.runtimeInstanceId = snapshot.runtimeInstanceId;
+    this.context = snapshot.context;
+    this.contextView = snapshot.contextView;
+    this.committedSurfaceMessages = snapshot.committedSurfaceMessages;
+    this.pendingContributions = snapshot.pendingContributions;
+    this.contextConstructed = snapshot.contextConstructed;
+    this.sessionContinuity = snapshot.sessionContinuity;
+    this.callCounter = snapshot.callCounter;
+    this.turnCounter = snapshot.turnCounter;
+    this.currentTurnId = snapshot.currentTurnId;
+    this.usageStats = snapshot.usageStats;
+    this.lastCallOutcome = snapshot.lastCallOutcome;
+    this.executionStatus = snapshot.executionStatus;
+    this.pendingToolDeliveries.clear();
+    for (const [key, value] of snapshot.pendingToolDeliveries) {
+      this.pendingToolDeliveries.set(key, value);
+    }
+    this.activeTurnController = snapshot.activeTurnController;
+    this.activeTurnCause = snapshot.activeTurnCause;
+    this.lastSessionBindingValue = snapshot.lastSessionBindingValue;
+    this.sessionTransitionContinuity = snapshot.sessionTransitionContinuity;
+    this.consumptionClosed = snapshot.consumptionClosed;
+    this.facade.resetSessionState();
+  }
+
+  private applySessionBinding(toSessionId: SessionId, fromSessionId: SessionId, mode: string | null): void {
+    this._sessionId = toSessionId;
+    this.sessionTransitionContinuity = true;
+    this._runtime = new ThreadRuntime({
+      store: this.store,
+      threadId: this.threadId,
+      sessionId: toSessionId,
+      generation: this.generation,
+      ...(this.options.runtimeBarrier ? { runtimeBarrier: this.options.runtimeBarrier } : {}),
+    } satisfies ThreadRuntimeOptions);
+    this._composition = new ThreadFeatureComposition({
+      store: this.store,
+      threadId: this.threadId,
+      sessionId: toSessionId,
+      generation: this.generation,
+    });
+    this.runtimeInstanceId = `${this.threadId}:${toSessionId}:${this.generation}`;
+    this.context = new Context();
+    this.contextView = createReadOnlyContextView(this.context);
+    this.committedSurfaceMessages = [];
+    this.pendingContributions = [];
+    this.contextConstructed = false;
+    this.sessionContinuity = {
+      kind: 'continuity-import',
+      sourceSessionId: fromSessionId,
+      ...(mode !== null ? { mode } : {}),
+    };
+    this.callCounter = 0;
+    this.turnCounter = 0;
+    this.currentTurnId = null;
+    this.usageStats = new UsageStats();
+    this.lastCallOutcome = null;
+    this.pendingToolDeliveries.clear();
+    this.executionStatus = new ExecutionStatusTracker(
+      () => this.publishExecutionStatusToObserver(),
+      (turnId, outcome) => this.publishExecutionFinishToObserver(turnId, outcome),
+    );
+    this.activeTurnController = null;
+    this.activeTurnCause = null;
+    this.consumptionClosed = null;
+    this.facade.resetSessionState();
+  }
+
+  private async notifySessionBound(binding: ThreadHostSessionBinding): Promise<void> {
+    const handler = this.options.onSessionBound;
+    if (typeof handler !== 'function') return;
+    const key = `${binding.fromSessionId}->${binding.toSessionId}@${binding.generation}:${binding.mode ?? ''}`;
+    if (this.lastNotifiedSessionBindingKey === key) return;
+    try {
+      await handler({ ...binding });
+      this.lastNotifiedSessionBindingKey = key;
+    } catch (error) {
+      this.logger.warn('onSessionBound callback failed', {
+        ...binding,
+        message: errorMessage(error),
+      });
+    }
+  }
+
+  private createPreviewFacade(
+    previewContext: Context,
+    previewFeatures: Map<string, AgentFeature>,
+  ): ThreadHostAgentFacade {
+    const facade = this.facade;
+    return new Proxy(facade, {
+      get(target, property) {
+        if (property === '_callIndex') return -1;
+        if (property === 'getContext') {
+          return () => createReadOnlyContextView(previewContext);
+        }
+        if (property === 'getFeature') {
+          return <T extends AgentFeature>(name: string): T | undefined =>
+            previewFeatures.get(name) as T | undefined;
+        }
+        if (property === 'registerPendingWorkProvider') {
+          return () => () => undefined;
+        }
+        const value = Reflect.get(target, property, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    }) as ThreadHostAgentFacade;
+  }
+
+  /**
+   * 在受控写入窗口内执行 Feature 回调：同步返回时窗口在调用栈内立即撤销
+   * （阻止同 tick 的未等待微任务晚写），返回 Promise 时保持到 Promise 落定，
+   * 保证正常 `await` 注入可用。
+   */
+  private async invokeWithWriteWindow<T>(
+    window: { revoke(): void },
+    invoke: () => T | Promise<T>,
+  ): Promise<T> {
+    try {
+      const result = invoke();
+      if (
+        result !== null
+        && (typeof result === 'object' || typeof result === 'function')
+        && typeof (result as { then?: unknown }).then === 'function'
+      ) {
+        return await (result as Promise<T>);
+      }
+      return result as T;
+    } finally {
+      window.revoke();
+    }
+  }
+
+  private async dispatchFeatureActivations(
+    refs: readonly string[] | undefined,
+    source: string,
+  ): Promise<void> {
+    if (!Array.isArray(refs) || refs.length === 0) return;
+    const activationLogger = createLogger('capability', { agentId: this.agentId });
+    const byFeature = new Map<string, string[]>();
+    const unknown: string[] = [];
+    for (const ref of refs) {
+      if (typeof ref !== 'string' || ref.length === 0) continue;
+      const owner = this.capabilities.ownerOf(ref);
+      if (!owner) {
+        unknown.push(ref);
+        continue;
+      }
+      const group = byFeature.get(owner) ?? [];
+      if (!group.includes(ref)) group.push(ref);
+      byFeature.set(owner, group);
+    }
+    if (unknown.length > 0) {
+      activationLogger.warn('turn activations ignored (refs not registered)', { refs: unknown, source });
+    }
+    for (const [featureName, groupRefs] of byFeature) {
+      const feature = this.features.get(featureName) as
+        | (AgentFeature & {
+            onCapabilityActivations?: (
+              refs: string[],
+              ctx: { context: Context },
+            ) => Promise<void> | void;
+          })
+        | undefined;
+      if (!feature || typeof feature.onCapabilityActivations !== 'function') continue;
+      const window = createContextWriteWindow();
+      const context = withMessageSource(
+        createGuardedContextView(this.context, window.guard),
+        feature.name,
+      );
+      try {
+        await this.invokeWithWriteWindow(window, () =>
+          runWithLogScope(
+            {
+              feature: featureName,
+              namespace: 'thread.host.activation',
+              tags: [`feature:${featureName}`, 'turn-activation'],
+            },
+            () => feature.onCapabilityActivations!(groupRefs, { context }),
+          ),
+        );
+        this.captureWorkingContributions();
+        activationLogger.info('turn activations dispatched', {
+          feature: featureName,
+          refs: groupRefs,
+          source,
+        });
+      } catch (error) {
+        this.restoreWorkingContext([...this.committedSurfaceMessages, ...this.pendingContributions]);
+        activationLogger.error('turn activation dispatch failed', {
+          feature: featureName,
+          refs: groupRefs,
+          source,
+          error: errorMessage(error),
+        });
+      }
+    }
+  }
+
   async runCall(
     input: string,
     options: ThreadHostRunOptions = {},
   ): Promise<ThreadHostCallOutcome> {
-    const startedAt = this.now();
-    this.ensureNotDisposed();
-    const projection = await this.store.readProjection(this.threadId);
-    const authority = this.authorityRejection(projection);
-    if (authority) {
-      return this.rejectedOutcome(authority.reason, authority.message, startedAt, null);
-    }
-    const accepted = await this.acceptInput(input, options);
-    if (accepted.status === 'rejected') {
-      return this.rejectedOutcome(accepted.reason, accepted.message, startedAt, null);
-    }
-    return this.runInput(accepted.inputId, options);
+    return this.withExecutionGuard('run-call', async () => {
+      const startedAt = this.now();
+      const projection = await this.store.readProjection(this.threadId);
+      const authority = this.authorityRejection(projection);
+      if (authority) {
+        return this.rejectedOutcome(authority.reason, authority.message, startedAt, null);
+      }
+      const accepted = await this.acceptInput(input, options);
+      if (accepted.status === 'rejected') {
+        return this.rejectedOutcome(accepted.reason, accepted.message, startedAt, null);
+      }
+      return this.runInput(accepted.inputId, options);
+    });
   }
 
   async runNextInput(
     options: ThreadHostRunOptions = {},
   ): Promise<ThreadHostCallOutcome> {
-    this.ensureNotDisposed();
-    const projection = await this.store.readProjection(this.threadId);
-    const authority = this.authorityRejection(projection);
-    if (authority) {
-      return this.rejectedOutcome(authority.reason, authority.message, this.now(), null);
-    }
-    const next = projection.pendingInputIds[0];
-    if (!next) {
-      return this.rejectedOutcome('input_not_pending', 'thread has no pending input', this.now(), null);
-    }
-    return this.runInput(next, options);
+    return this.withExecutionGuard('run-next-input', async () => {
+      const projection = await this.store.readProjection(this.threadId);
+      const authority = this.authorityRejection(projection);
+      if (authority) {
+        return this.rejectedOutcome(authority.reason, authority.message, this.now(), null);
+      }
+      const next = projection.pendingInputIds[0];
+      if (!next) {
+        return this.rejectedOutcome('input_not_pending', 'thread has no pending input', this.now(), null);
+      }
+      return this.runInput(next, options);
+    });
   }
 
   async runPendingInputs(
     options: ThreadHostRunOptions & { readonly max?: number } = {},
   ): Promise<ThreadHostCallOutcome[]> {
-    const outcomes: ThreadHostCallOutcome[] = [];
-    const limit = options.max ?? Number.MAX_SAFE_INTEGER;
-    while (outcomes.length < limit) {
-      const projection = await this.store.readProjection(this.threadId);
-      if (projection.pendingInputIds.length === 0) break;
-      const outcome = await this.runNextInput(options);
-      outcomes.push(outcome);
-      if (outcome.status === 'rejected' || outcome.status === 'error') break;
-    }
-    return outcomes;
+    return this.withExecutionGuard('run-pending-inputs', async () => {
+      const outcomes: ThreadHostCallOutcome[] = [];
+      const limit = options.max ?? Number.MAX_SAFE_INTEGER;
+      while (outcomes.length < limit) {
+        const projection = await this.store.readProjection(this.threadId);
+        if (projection.pendingInputIds.length === 0) break;
+        const outcome = await this.runNextInput(options);
+        outcomes.push(outcome);
+        if (outcome.status === 'rejected' || outcome.status === 'error') break;
+      }
+      return outcomes;
+    });
   }
 
   async runInput(
     inputId: string,
     options: ThreadHostRunOptions = {},
   ): Promise<ThreadHostCallOutcome> {
-    const startedAt = this.now();
-    this.ensureNotDisposed();
-    if (!this.llm) {
-      throw new ThreadHostError(
-        'invalid_options',
-        'ThreadHost.runInput requires an LLMClient (options.llm or options.config.llm)',
-      );
-    }
+    return this.withExecutionGuard('run-input', async () => {
+      const startedAt = this.now();
+      if (!this.llm) {
+        throw new ThreadHostError(
+          'invalid_options',
+          'ThreadHost.runInput requires an LLMClient (options.llm or options.config.llm)',
+        );
+      }
     const projection = await this.store.readProjection(this.threadId);
     const authority = this.authorityRejection(projection);
     if (authority) {
@@ -1357,6 +2664,7 @@ export class ThreadHost {
     } finally {
       this.endTurnAbort(turnAbort);
     }
+    });
   }
 
   /** 创建当前轮 AbortController，并把外部 options.signal 合并进来。 */
@@ -1420,10 +2728,17 @@ export class ThreadHost {
       callIndex,
       observation,
     } = input;
+    const pendingSplit = splitInputMetadata(pending.metadata);
+    const optionsSplit = splitInputMetadata(options.metadata);
     const metadata = {
-      ...(pending.metadata ?? {}),
-      ...(options.metadata ?? {}),
+      ...(pendingSplit.metadata ?? {}),
+      ...(optionsSplit.metadata ?? {}),
     };
+    const activations = mergeActivationRefs(
+      pendingSplit.activations,
+      optionsSplit.activations,
+      normalizeActivationRefs(options.activations),
+    );
     const source = readMetadataString(metadata, 'source');
     const sourceRef = readMetadataString(metadata, 'sourceRef');
     const images = readMetadataImages(metadata);
@@ -1478,6 +2793,11 @@ export class ThreadHost {
       turnId = this.makeId('turn');
       this.currentTurnId = turnId;
       this.facade.setCurrentInput(pending.text);
+      // 随本条输入流动的能力激活先于 CallStart 反向钩子与用户消息落位（旧
+      // Agent 同序）；贡献进入 pendingContributions，随后与 CallStart 贡献一并落块。
+      if (activations !== undefined && activations.length > 0) {
+        await this.dispatchFeatureActivations(activations, 'input-activation');
+      }
       await this.dispatchObserveHooks(CoreLifecycle.CallStart, {
         input: pending.text,
         context: this.context,
@@ -1961,6 +3281,7 @@ export class ThreadHost {
     await this.dispatchObserveHooks(CoreLifecycle.ContextConstruct, {
       context: this.context,
       agent: this.facade,
+      ...(this.sessionContinuity ? { continuity: { ...this.sessionContinuity } } : {}),
     });
     await this.flushPendingContributions({
       idPrefix: 'base',
@@ -2326,9 +3647,11 @@ export class ThreadHost {
         (async (_request: UserInputRequest, _timeout?: number): Promise<UserInputResponse> => {
           throw new Error('Interactive input is not available in this ThreadHost');
         }),
+      // 后台唤醒投递通道同样永不走 Viewer HTTP：未注入时提供明确拒绝的 handler。
+      deliverWakeup: this.wakeupDeliver,
     };
 
-    let stage: 'getTools' | 'getAsyncTools' | 'onInitiate' | 'hooks' = 'getTools';
+    let stage: 'getTools' | 'getAsyncTools' | 'onInitiate' | 'capabilities' | 'hooks' = 'getTools';
     try {
       const syncTools = feature.getTools?.() ?? [];
       for (const tool of syncTools) {
@@ -2356,6 +3679,14 @@ export class ThreadHost {
           { feature: name, namespace: `feature.${name}`, tags: [`feature:${name}`] },
           () => feature.onInitiate!(initContext),
         );
+      }
+      stage = 'capabilities';
+      const capabilityDefinitions = runWithLogScope(
+        { feature: name, namespace: `feature.${name}`, tags: [`feature:${name}`] },
+        () => feature.getCapabilities?.() ?? [],
+      ) ?? [];
+      for (const definition of capabilityDefinitions) {
+        this.capabilities.register(name, definition);
       }
       stage = 'hooks';
       this.hooksRegistry.collectFromFeature(feature);
@@ -2890,7 +4221,7 @@ export class ThreadHost {
     this.emitTurnSessionEvent({ turn: input.callIndex, outcome });
     await this.dispatchObserveHooks(CoreLifecycle.TurnSettled, {
       turnId: input.turnId,
-      runtimeInstanceId: `${this.threadId}:${this.sessionId}:${this.generation}`,
+      runtimeInstanceId: this.runtimeInstanceId,
       outcome,
       revoked: false,
       cause: null,
@@ -3322,7 +4653,7 @@ export class ThreadHost {
     input.observation.turnInterrupted = true;
     await this.dispatchObserveHooks(CoreLifecycle.TurnInterrupted, {
       turnId: input.turnId,
-      runtimeInstanceId: `${this.threadId}:${this.sessionId}:${this.generation}`,
+      runtimeInstanceId: this.runtimeInstanceId,
       cause: input.cause ?? null,
       revokedAt: this.now(),
       callActive: true,
@@ -3339,18 +4670,21 @@ export class ThreadHost {
     for (const hook of orderHooks(hooks)) {
       const method = (hook.feature as unknown as Record<string, unknown>)[hook.methodName];
       if (typeof method !== 'function') continue;
-      const featureContext = this.bindHookContext(hook, context);
+      const window = createContextWriteWindow();
+      const featureContext = this.bindHookContext(hook, context, this.context, window.guard);
       try {
-        await runWithLogScope(
-          {
-            feature: hook.feature.name,
-            lifecycle,
-            hookMethod: hook.methodName,
-            hookKind: hook.kind,
-            namespace: 'thread.host.hook',
-            tags: [`feature:${hook.feature.name}`, `hook:${lifecycle}`],
-          },
-          () => (method as (this: unknown, ctx: unknown) => unknown).call(hook.feature, featureContext),
+        await this.invokeWithWriteWindow(window, () =>
+          runWithLogScope(
+            {
+              feature: hook.feature.name,
+              lifecycle,
+              hookMethod: hook.methodName,
+              hookKind: hook.kind,
+              namespace: 'thread.host.hook',
+              tags: [`feature:${hook.feature.name}`, `hook:${lifecycle}`],
+            },
+            () => (method as (this: unknown, ctx: unknown) => unknown).call(hook.feature, featureContext),
+          ),
         );
         this.captureWorkingContributions();
       } catch (error) {
@@ -3376,22 +4710,27 @@ export class ThreadHost {
     for (const hook of orderHooks(hooks)) {
       const method = (hook.feature as unknown as Record<string, unknown>)[hook.methodName];
       if (typeof method !== 'function') continue;
-      const featureContext = this.bindHookContext(hook, context);
+      const window = createContextWriteWindow();
+      const featureContext = this.bindHookContext(hook, context, this.context, window.guard);
       const argumentsBefore = this.snapshotToolArguments(context);
       let returned: unknown;
+      let hookFailed = false;
       try {
-        returned = await runWithLogScope(
-          {
-            feature: hook.feature.name,
-            lifecycle,
-            hookMethod: hook.methodName,
-            hookKind: hook.kind,
-            namespace: 'thread.host.hook',
-            tags: [`feature:${hook.feature.name}`, `hook:${lifecycle}`],
-          },
-          () => (method as (this: unknown, ctx: unknown) => unknown).call(hook.feature, featureContext),
+        returned = await this.invokeWithWriteWindow(window, () =>
+          runWithLogScope(
+            {
+              feature: hook.feature.name,
+              lifecycle,
+              hookMethod: hook.methodName,
+              hookKind: hook.kind,
+              namespace: 'thread.host.hook',
+              tags: [`feature:${hook.feature.name}`, `hook:${lifecycle}`],
+            },
+            () => (method as (this: unknown, ctx: unknown) => unknown).call(hook.feature, featureContext),
+          ),
         );
       } catch (error) {
+        hookFailed = true;
         this.restoreWorkingContext([...this.committedSurfaceMessages, ...this.pendingContributions]);
         const message = errorMessage(error);
         this.logger.warn('hook execution failed', {
@@ -3400,16 +4739,17 @@ export class ThreadHost {
           method: hook.methodName,
           message,
         });
-        if (hook.kind !== 'guard') continue;
-        await this.recordHookEffect(
-          hook,
-          'error',
-          target,
-          { feature: hook.feature.name, method: hook.methodName, message },
-          facts,
-        );
-        continue;
+        if (hook.kind === 'guard') {
+          await this.recordHookEffect(
+            hook,
+            'error',
+            target,
+            { feature: hook.feature.name, method: hook.methodName, message },
+            facts,
+          );
+        }
       }
+      if (hookFailed) continue;
       this.captureWorkingContributions();
       if (hook.kind !== 'guard') continue;
       const argumentsAfter = this.snapshotToolArguments(context);
@@ -3552,11 +4892,16 @@ export class ThreadHost {
   private bindHookContext(
     hook: RegisteredHook,
     context: Record<string, unknown> | object,
+    baseContext: Context = this.context,
+    guard?: ContextWriteGuardState,
   ): Record<string, unknown> | object {
     if (isRecord(context) && 'context' in context && context.context instanceof Context) {
+      const writable = guard
+        ? createGuardedContextView(baseContext, guard)
+        : baseContext;
       return {
         ...context,
-        context: withMessageSource(context.context, hook.feature.name),
+        context: withMessageSource(writable, hook.feature.name),
       };
     }
     return context;
@@ -3618,9 +4963,14 @@ export class ThreadHost {
             view.status === 'migration_failed' ||
             view.status === 'stateless')
         ) {
-          // 上下文变化或恢复失败后的自动捕获不得把缺失的连续性伪装成 live；
-          // 必须由宿主显式 restoreFeatureStates 收敛。
-          continue;
+          // 正常 Session 接续不重建 Feature 实例，业务内存连续，但旧 live 视图
+          // 因 head 改变按契约派生为 unproven(context_changed)；此时允许下一次
+          // 自动捕获在新 Session 下显式记录新的状态版本。其它 unproven/恢复
+          // 失败仍不得把缺失的连续性伪装成 live，必须由宿主显式收敛。
+          const continuousTransition = this.sessionTransitionContinuity
+            && view.status === 'unproven'
+            && view.reason === 'context_changed';
+          if (!continuousTransition) continue;
         }
       }
       let state: unknown;
@@ -3805,6 +5155,9 @@ export class ThreadHost {
   private authorityRejection(
     projection: Awaited<ReturnType<ThreadEventStore['readProjection']>>,
   ): { readonly reason: ThreadEventRejectionReason; readonly message: string } | null {
+    if (projection.deleted) {
+      return { reason: 'thread_deleted', message: `thread "${this.threadId}" is deleted` };
+    }
     if (projection.archived) {
       return { reason: 'thread_archived', message: `thread "${this.threadId}" is archived` };
     }

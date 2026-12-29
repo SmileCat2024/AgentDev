@@ -47,6 +47,15 @@ const consumeActionArb: fc.Arbitrary<RawAction> = fc.record({
 const archiveActionArb: fc.Arbitrary<RawAction> = fc.record({
   type: fc.constant('archive' as const),
 });
+const unarchiveActionArb: fc.Arbitrary<RawAction> = fc.record({
+  type: fc.constant('unarchive' as const),
+});
+const deleteActionArb: fc.Arbitrary<RawAction> = fc.record({
+  type: fc.constant('delete' as const),
+});
+const recoverActionArb: fc.Arbitrary<RawAction> = fc.record({
+  type: fc.constant('recover' as const),
+});
 
 const activeActionArb: fc.Arbitrary<RawAction> = fc.oneof(
   headActionArb,
@@ -58,6 +67,9 @@ const anyActionArb: fc.Arbitrary<RawAction> = fc.oneof(
   acceptActionArb,
   consumeActionArb,
   archiveActionArb,
+  unarchiveActionArb,
+  deleteActionArb,
+  recoverActionArb,
 );
 
 const scriptArb: fc.Arbitrary<
@@ -105,7 +117,15 @@ function expectValidationError(fn: () => unknown, reason: ThreadEventRejectionRe
 
 describe('thread-owned projection properties (WO-01)', () => {
   it('derives the same projection from commit, zero-based rebuild and an independent oracle', () => {
-    const reached = { head: 0, accept: 0, consume: 0, archive: 0 };
+    const reached = {
+      head: 0,
+      accept: 0,
+      consume: 0,
+      archive: 0,
+      unarchive: 0,
+      delete: 0,
+      recover: 0,
+    };
 
     const probe = runValidHistory({
       initialSessionId: 'session-probe',
@@ -115,9 +135,23 @@ describe('thread-owned projection properties (WO-01)', () => {
         { type: 'consume', pick: 0 },
         { type: 'head', sessionId: 'session-next' },
         { type: 'archive' },
+        { type: 'unarchive' },
+        { type: 'recover' },
+        { type: 'accept', inputId: 'input-after' },
+        { type: 'consume', pick: 0 },
+        { type: 'archive' },
+        { type: 'delete' },
       ],
     });
-    expect(probe.branches).toEqual({ head: 1, accept: 1, consume: 1, archive: 1 });
+    expect(probe.branches).toEqual({
+      head: 1,
+      accept: 2,
+      consume: 2,
+      archive: 2,
+      unarchive: 1,
+      delete: 1,
+      recover: 1,
+    });
 
     fc.assert(
       fc.property(scriptArb, (script) => {
@@ -126,6 +160,9 @@ describe('thread-owned projection properties (WO-01)', () => {
         reached.accept += run.branches.accept;
         reached.consume += run.branches.consume;
         reached.archive += run.branches.archive;
+        reached.unarchive += run.branches.unarchive;
+        reached.delete += run.branches.delete;
+        reached.recover += run.branches.recover;
 
         const finalPrefix = run.prefix;
         const expected = oracleProjection(finalPrefix);
@@ -174,6 +211,9 @@ describe('thread-owned projection properties (WO-01)', () => {
     expect(reached.accept).toBeGreaterThan(0);
     expect(reached.consume).toBeGreaterThan(0);
     expect(reached.archive).toBeGreaterThan(0);
+    expect(reached.unarchive).toBeGreaterThan(0);
+    expect(reached.delete).toBeGreaterThan(0);
+    expect(reached.recover).toBeGreaterThan(0);
   });
 
   it('rejects bad positions, cross-thread requests and missing thread ids without changing the prefix', () => {

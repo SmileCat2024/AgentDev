@@ -132,6 +132,7 @@ export interface ThreadProjectionSnapshotState {
   readonly generation: number;
   readonly runtimeStatus: RuntimeStatus;
   readonly archived: boolean;
+  readonly deleted: boolean;
   readonly succession: ThreadProjectionSnapshotSuccession | null;
   readonly usedSuccessionIds: readonly string[];
   readonly historicalSessionIds: readonly string[];
@@ -318,6 +319,7 @@ function snapshotStateOf(state: ThreadEventFoldState): ThreadProjectionSnapshotS
     generation: state.generation,
     runtimeStatus: state.runtimeStatus,
     archived: state.archived,
+    deleted: state.deleted,
     succession: state.succession === null
       ? null
       : {
@@ -384,6 +386,7 @@ function snapshotStateMatches(
   if (state.generation !== snapshotState.generation) return false;
   if (state.runtimeStatus !== snapshotState.runtimeStatus) return false;
   if (state.archived !== snapshotState.archived) return false;
+  if (state.deleted !== snapshotState.deleted) return false;
   if (state.succession === null) {
     if (snapshotState.succession !== null) return false;
   } else {
@@ -435,6 +438,8 @@ function normalizeSnapshotPayload(
     return null;
   }
   if (typeof stateRaw.archived !== 'boolean') return null;
+  if (typeof stateRaw.deleted !== 'boolean') return null;
+  if (stateRaw.deleted && !stateRaw.archived) return null;
 
   let succession: ThreadProjectionSnapshotSuccession | null = null;
   if (stateRaw.succession !== null) {
@@ -504,6 +509,7 @@ function normalizeSnapshotPayload(
       generation: stateRaw.generation,
       runtimeStatus: stateRaw.runtimeStatus as RuntimeStatus,
       archived: stateRaw.archived,
+      deleted: stateRaw.deleted,
       succession,
       usedSuccessionIds,
       historicalSessionIds,

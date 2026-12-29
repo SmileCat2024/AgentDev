@@ -806,6 +806,7 @@ describe('thread-owned runtime recovery and tool outcome contract (WO-04)', () =
         generation: number;
         runtimeStatus: string;
         archived: boolean;
+        deleted: boolean;
         succession: {
           successionId: string;
           candidateSessionId: string;
@@ -819,7 +820,8 @@ describe('thread-owned runtime recovery and tool outcome contract (WO-04)', () =
         idempotencyKeys: string[];
       };
     };
-    expect(snapshot.formatVersion).toBe(4);
+    expect(snapshot.formatVersion).toBe(5);
+    expect(snapshot.state.deleted).toBe(false);
     expect(snapshot.state.runtimeStatus).toBe('stopped');
     expect(snapshot.state.generation).toBe(2);
     // 工具状态不进入快照缓存，始终从事实前缀重建。
@@ -903,6 +905,7 @@ function recomputeSnapshotDigest(snapshot: {
     generation: number;
     runtimeStatus: string;
     archived: boolean;
+    deleted: boolean;
     succession: { successionId: string; candidateSessionId: string; phase: string } | null;
     usedSuccessionIds: string[];
     historicalSessionIds: string[];
@@ -923,6 +926,7 @@ function recomputeSnapshotDigest(snapshot: {
       snapshot.state.generation,
       snapshot.state.runtimeStatus,
       snapshot.state.archived,
+      snapshot.state.deleted,
       snapshot.state.succession === null
         ? null
         : [

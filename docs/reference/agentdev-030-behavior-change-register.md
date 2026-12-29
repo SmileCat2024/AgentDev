@@ -143,6 +143,28 @@
 - **验证证据**：WO-17（O1，`62d1672`）、WO-18（O2，`6cae0a8`）、WO-19（O3，`83931f1`）、WO-20（O4，`ad2b02c`）；WO-20 用同一确定性场景驱动旧 Agent 与 ThreadHost，场景 1–7 归一化后一致、8–9 新侧通过，已知差异（`llm.requesting` 额外投递、`steps` 口径、模型失败错误码、失败工具 error 文案、`model.providerStopReason` 超集）记录在 [WO-20 验收报告](agentdev-030-wo20-acceptance-report.md)。
 - **后续入口**：Claw 侧仍需把 observer 接入 UI/SSE/用量通道（Claw 接入计划 C3/C5）；TurnAuthority 撤销模型未引入。WO-21 起 `TurnInterrupted` 也可由 `ThreadHost.interrupt(cause)` 触发并透传 `cause` 与 outcome `interruptedBy`（见 [WO-21 验收报告](agentdev-030-wo21-acceptance-report.md)）。
 
+### BC-011：ThreadHost 常驻 Session 过渡、受控上下文写入、能力面与后台投递注入
+
+- **影响层**：Core ThreadHost / Feature 上下文 / ShellFeature
+- **影响对象**：宿主平台（Claw）接续编排、Feature 作者、工具模板与观测面板、后台任务通知投递
+- **旧行为**：同 generation 内换 head 需 dispose/重建 ThreadHost 与 Feature 并 restoreState；Feature 捕获的 Context 可任意晚写；facade `getContext()` 可旁路写入；ThreadHost 无能力目录/invoke/激活/metadata 派发；ShellFeature 后台通知固定走 Viewer HTTP。
+- **新行为**：`ThreadHost.transitionSession` 从已提交 head 校验同代后原子切换 Context/runtime/composition/observer scope 与会话级状态，Feature 实例/内存/工具/provider/连接不变且不 restore，旧决策版本仍有效；并发/旧代/非 head 拒绝，切换意外失败恢复旧内存状态、关闭消费且不回滚 head；`onSessionBound({fromSessionId,toSessionId,mode,generation,threadId})` 为显式新 Session 绑定生效点（重复通知幂等）。Feature 仅在单次钩子/激活/元数据回调窗口内可向 Context 只追加，旧引用/异步晚写/结构改写/facade 旁路均抛 `ContextWriteDeniedError`，正常 await 注入保持可用。`previewBaseContext` 在接续计划前以影子 Feature 与隔离 scratch Context 只读收集新基座（system + ContextConstruct），返回稳定 `base:i:<hash>` blockId 与 newBlocks，不写事实/不改业务状态；新基座随计划置顶且不在种子尾重复。ThreadHost 提供真实能力目录、invoke、输入激活与显式 `dispatchTurnMetadata`（call 边界 metadata 只走 CallStart，互斥去重）、工具/模板/Hook/Overview 窄查询。ShellFeature 支持 config.deliver / FeatureInitContext.deliverWakeup（ThreadHostOptions.deliverWakeup），ThreadHost 未注入时明确拒绝，禁止 Viewer 回退。
+- **原因**：接续期间保持业务 Feature 连续并同时遵守严格上下文写入与只追加账本；能力目录/元数据/模板数据面与后台投递需由 Core 提供可接入的真实接口。
+- **依据**：ADR-0002、ADR-0074、ADR-0079；[ThreadHost 常驻 Session 契约](agentdev-030-host-resident-session-contract.md)。
+- **状态**：implemented（定向与回归证据见下；未把整体性质标为 verified）
+- **验证证据**：新增 `host-session-transition.test.ts`（真实账本连续多次换头、Feature 同实例/内存/工具/连接不变、决策版本与状态版本连续、基座不重复/种子尾不重复/旧代只读、并发与旧代拒绝、切换失败关闭消费且不回滚 head、预览只读与影子隔离）、`host-context-write-guard.test.ts`（await 注入、同步微任务/延迟晚写/旧引用拒绝、facade 与结构旁路拒绝）、`host-capability-metadata.test.ts`（能力目录/entryPoint/invoke/输入激活/保留 metadata 键剥离/metadata 互斥去重）、`host-narrow-queries.test.ts`（工具/模板/Hook/Inspector/Overview 窄查询）、`shell-feature/test/deliver-injection.test.ts`（config.deliver、ThreadHost deliverWakeup、失败保留未送达且不触 Viewer、旧路径仅无宿主通道时保留）；新增 4 个 core 定向测试文件与 5 个既有 Host/Observation 契约文件合计 9 文件 / 37 项通过；既有 9 个核心 ThreadHost/观测契约文件 57 项通过；shell 全量 13 文件 / 160 项通过；core/shell 类型检查与构建通过（详见 [契约文档](agentdev-030-host-resident-session-contract.md)）。
+
+### BC-012：归档后仅允许取消归档或审计软删，取消归档不复活旧执行权
+
+- **影响层**：Core 事实契约 / 存储版本 / 宿主生命周期适配
+- **影响对象**：宿主平台（Claw）归档/取消归档/删除动作、Runtime 启动策略、审计与列表过滤
+- **旧行为**：`thread.archived` 是唯一终态，归档后取消归档或软删都没有对应事实；若直接改本地标记会造成双写；取消归档也没有执行权边界。
+- **新行为**：新增 `thread.unarchived` 与 `thread.deleted` 事实。`thread.archived` 收敛 `runtimeStatus = 'stopped'` 并只放行取消归档或软删；`thread.unarchived` 仅清归档标记、保持 stopped 与原 generation，必须经 `runtime.recovered` 产生新代才恢复 authority；`thread.deleted` 为可审计软删终态，投影新增 `deleted` 字段，之后拒绝一切追加且不可复活；原删除请求同键重放仍返回 duplicate。失败接续仍可保留旧 head 与完整 Inbox 以新 `successionId` 重新申请，输入只能被 `input.consumed` 移除一次，不重复消费。
+- **原因**：归档需支持恢复与审计删除，但旧 generation、旧候选和已消费输入不能在恢复路径被悄悄复活或重复消费；事实账本不能靠物理布局或 catalog 双写伪造生命周期。
+- **依据**：AgentDevClaw-0.3.0 `docs/plans/2026-12-29-coder-thread-owned-c1.md` §4；ADR-0002、ADR-0079 D6/D8；INV-003、INV-009、INV-020。
+- **验证证据**：`thread-lifecycle-contract.test.ts` 固定回归覆盖归档门控、取消归档无执行权直到新代、旧代 fence、取消归档后软删、删除后拒绝一切与删除同键重放、失败接续重试与消费计数；`projection-properties.test.ts` / `store-properties.test.ts` 生成式序列加入取消归档/删除/新代恢复；`event-contract` / `runtime-contract` / `succession-contract` / `store-contract` 快照 v5、根代际 6 与摘要重算更新；TLA `EventProjection` 增补归档边界/删除终态与故障对照，`RuntimeRecovery` 增补归档/取消归档/软删与新代边界，`ThreadSuccession` 增补 `NoDoubleConsume`/`RetrySafe`；详细命令结果见[Thread-Owned 事件与存储契约](agentdev-030-thread-owned-event-contract.md)。
+- **状态**：implemented（Core 契约、存储、模型与定向测试已落地；Claw 路由/前端接入尚未实施）
+
 ## 维护记录
 
 | 日期 | 事项 | 证据 |
@@ -163,3 +185,5 @@
 | 2026-12-28 | WO-15 完成宿主真实请求、输入正文与工具结果持久、请求原点回指、Hook 前缀保护和恢复；修复新 Session 显式省略已提交输入块时的丢失窗口，新增 `block.appended` 与反向恢复；BC-009 标 `verified` | `a334a32`、[WO-15 验收报告](agentdev-030-wo15-acceptance-report.md) |
 | 2026-12-28 | WO-17–WO-20 观测面对齐：observer 接口与通知通道、会话事件/outcome/usage、PreCallStart/TurnInterrupted Hook 补齐与逐字段对照、旧 Agent 与 ThreadHost 对等性 harness；新增 BC-010 并标 `verified` | `62d1672`、`6cae0a8`、`83931f1`、`ad2b02c`、[WO-20 验收报告](agentdev-030-wo20-acceptance-report.md) |
 | 2026-12-28 | WO-21 宿主兼容补齐：ThreadHost 系统提示词模板渲染与 `systemContext`、facade `llm`/`getContext`/`_callIndex`/`interrupt`、`ThreadHost.interrupt(cause)` 与 outcome `interruptedBy`；供 Claw PH (M6.1) 装配 | [WO-21 验收报告](agentdev-030-wo21-acceptance-report.md) |
+| 2026-12-29 | ThreadHost 常驻 Session 过渡/受控上下文写入/只读新基座预览/能力面/metadata 互斥/窄查询与 Shell 后台投递注入；新增 BC-011 与契约文档 | [ThreadHost 常驻 Session 契约](agentdev-030-host-resident-session-contract.md) |
+| 2026-12-29 | 增补 Thread 归档后门控、`thread.unarchived` / `thread.deleted` 事实、取消归档无执行权直到新代、软删不可复活与失败接续重试不重复消费；投影快照 v5、根代际 6、TLA 模型与测试同步；新增 BC-012 | [Thread-Owned 事件与存储契约](agentdev-030-thread-owned-event-contract.md)、`thread-lifecycle-contract.test.ts` |

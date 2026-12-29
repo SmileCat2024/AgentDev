@@ -79,6 +79,8 @@ export interface InputConsumedPayload {
 }
 
 export type ThreadArchivedPayload = Record<string, never>;
+export type ThreadUnarchivedPayload = Record<string, never>;
+export type ThreadDeletedPayload = Record<string, never>;
 
 export interface SuccessionRequestedPayload {
   /** Thread 内一次尝试唯一；结束后不可用新键重用。 */
@@ -501,6 +503,8 @@ export interface ThreadEventPayloads {
   readonly 'block.committed': BlockCommittedPayload;
   readonly 'block.appended': BlockAppendedPayload;
   readonly 'thread.archived': ThreadArchivedPayload;
+  readonly 'thread.unarchived': ThreadUnarchivedPayload;
+  readonly 'thread.deleted': ThreadDeletedPayload;
 }
 
 export type ThreadEventKind = keyof ThreadEventPayloads;
@@ -574,6 +578,8 @@ export interface FrameworkControlProjection {
   /** 尚未消费的已接纳输入 ID，按接纳顺序排列。 */
   readonly pendingInputIds: readonly string[];
   readonly archived: boolean;
+  /** 审计软删终态；删除后拒绝一切追加事实且不可取消归档复活。 */
+  readonly deleted: boolean;
   /** 接续进行中冻结旧 head 的新决策（包括消费输入）；提交或失败后解除。 */
   readonly headFrozen: boolean;
   /** 当前进行中的接续候选；无或已收口时为 null。 */
@@ -745,6 +751,8 @@ export type ThreadEventRejectionReason =
   | 'out_of_order'
   | 'idempotency_conflict'
   | 'thread_archived'
+  | 'thread_not_archived'
+  | 'thread_deleted'
   | 'invalid_event'
   | 'input_conflict'
   | 'input_not_pending'

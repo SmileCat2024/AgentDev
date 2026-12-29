@@ -132,6 +132,7 @@ import {
   type OfficialHookDeclaration,
 } from './official.js';
 import type {
+  BlockImage,
   BlockMessage,
   CompositionRevisionSpec,
   ContextBlock,
@@ -187,6 +188,47 @@ function readMetadataString(
 ): string | undefined {
   const value = metadata[key];
   return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
+/**
+ * 从 input/options metadata 读取 images 元数据（Claw 持久图片库 fenced path）。
+ *
+ * 只接受对象数组；每个合法图片项必须是对象且携带非空字符串 `path`，仅保留
+ * `path` / `mediaType` / `source` 三个允许字段（非空字符串），其余字段与非法项
+ * 一律忽略；没有任何合法项时返回 undefined，保持无图输入行为不变。
+ */
+function readMetadataImages(
+  metadata: Record<string, unknown>,
+): BlockImage[] | undefined {
+  const raw = metadata.images;
+  if (!Array.isArray(raw)) return undefined;
+  const images: BlockImage[] = [];
+  for (const entry of raw) {
+    if (!isRecord(entry)) continue;
+    const path = entry.path;
+    if (typeof path !== 'string' || path.length === 0) continue;
+    const image: Record<string, unknown> = { path };
+    const mediaType = entry.mediaType;
+    if (typeof mediaType === 'string' && mediaType.length > 0) image.mediaType = mediaType;
+    const source = entry.source;
+    if (typeof source === 'string' && source.length > 0) image.source = source;
+    images.push(image as BlockImage);
+  }
+  return images.length > 0 ? images : undefined;
+}
+
+/** 构造用户输入正文块：仅在有合法 images 时写入 images 字段。 */
+function buildUserInputBlockMessage(
+  content: string,
+  images: readonly BlockImage[] | undefined,
+): BlockMessage {
+  return {
+    role: 'user',
+    content,
+    ...(images !== undefined && images.length > 0
+      ? { images: images.map((image) => ({ ...image })) }
+      : {}),
+  } as BlockMessage;
 }
 
 interface ThreadHostOutcomeExtras {
@@ -1384,6 +1426,7 @@ export class ThreadHost {
     };
     const source = readMetadataString(metadata, 'source');
     const sourceRef = readMetadataString(metadata, 'sourceRef');
+    const images = readMetadataImages(metadata);
     const turnKind: TurnKind = options.turnKind ?? pending.turnKind ?? 'user';
     let turnId = '';
 
@@ -1484,7 +1527,7 @@ export class ThreadHost {
         );
       }
       facts.push(consume.fact);
-      const contribution = await this.commitInputContribution(inputId, effectiveInput, facts);
+      const contribution = await this.commitInputContribution(inputId, effectiveInput, facts, images);
       effectiveInput = contribution.content;
       this.facade.setCurrentInput(effectiveInput);
       await this.syncWorkingContext();
@@ -1807,12 +1850,13 @@ export class ThreadHost {
     inputId: string,
     effectiveInput: string,
     factSink: EventEnvelope[],
+    images?: readonly BlockImage[],
   ): Promise<{ readonly content: string; readonly message: BlockMessage }> {
     const committed = await this.commitBlockMessage({
       blockId: `input:${inputId}`,
       producer: 'user-input',
       kind: 'user',
-      message: { role: 'user', content: effectiveInput },
+      message: buildUserInputBlockMessage(effectiveInput, images),
       factSink,
     });
     const content = typeof committed.message.content === 'string'
@@ -1857,7 +1901,12 @@ export class ThreadHost {
         blockId,
         producer: 'user-input',
         kind: 'user',
-        message: existing?.message ?? { role: 'user', content: accepted.text },
+        message:
+          existing?.message
+          ?? buildUserInputBlockMessage(
+            accepted.text,
+            readMetadataImages(accepted.metadata ?? {}),
+          ),
         factSink,
       });
       referenced.add(blockId);

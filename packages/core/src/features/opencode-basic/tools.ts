@@ -69,8 +69,20 @@ const readDedupState = new Map<string, ReadDedupEntry>();
  * 序列化 readDedupState（模块级状态），供 feature captureState 导出。
  * 用于会话精简/恢复时保持 edit/write 的"先读后写"校验状态。
  */
-export function serializeReadDedupState(): Record<string, ReadDedupEntry> {
-  return Object.fromEntries(readDedupState);
+export function serializeReadDedupState(): Record<string, { mtimeMs: number; offset?: number; limit?: number }> {
+  const serialized: Record<string, { mtimeMs: number; offset?: number; limit?: number }> = {};
+  for (const [filePath, entry] of readDedupState) {
+    const snapshot: { mtimeMs: number; offset?: number; limit?: number } = { mtimeMs: entry.mtimeMs };
+    // 缺省 offset / limit 不输出键：ThreadHost 状态快照按 JSON 值契约校验，undefined 会被拒绝
+    if (typeof entry.offset === 'number' && Number.isFinite(entry.offset)) {
+      snapshot.offset = entry.offset;
+    }
+    if (typeof entry.limit === 'number' && Number.isFinite(entry.limit)) {
+      snapshot.limit = entry.limit;
+    }
+    serialized[filePath] = snapshot;
+  }
+  return serialized;
 }
 
 /**

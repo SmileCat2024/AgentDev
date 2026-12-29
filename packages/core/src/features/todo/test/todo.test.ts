@@ -211,6 +211,18 @@ describe('TodoFeature', () => {
   // ========== captureState / restoreState ==========
 
   describe('captureState() / restoreState()', () => {
+    it('omits missing optional task fields before and after restore without losing metadata', () => {
+      feature.createTask('minimal');
+      feature.createTask('full', 'check', { kind: 'verify', deliver: 'report', metadata: { count: 0, done: false } });
+      const state = feature.captureState();
+      const saved = JSON.parse(JSON.stringify(state));
+      expect(state).toStrictEqual(saved);
+      expect(saved.tasks[1]).toMatchObject({ kind: 'verify', description: 'check', deliver: 'report', metadata: { count: 0, done: false } });
+      const restored = new TodoFeature();
+      restored.restoreState(saved);
+      expect(restored.captureState()).toStrictEqual(saved);
+    });
+
     it('should capture tasks and counter', () => {
       feature.createTask('Task 1', 'Desc 1');
       feature.createTask('Task 2', 'Desc 2');

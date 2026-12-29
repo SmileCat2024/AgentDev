@@ -150,7 +150,15 @@ export class TodoFeature implements AgentFeature {
 
   captureState(): FeatureStateSnapshot {
     return {
-      tasks: Array.from(this.tasks.values()),
+      // ThreadHost validates snapshots before JSON encoding. Omit absent optionals
+      // on both new and restored tasks, without coercing invalid metadata.
+      tasks: Array.from(this.tasks.values(), task => {
+        const snapshot = { ...task };
+        for (const key of ['description', 'deliver', 'kind', 'metadata'] as const) {
+          if (snapshot[key] === undefined) delete snapshot[key];
+        }
+        return snapshot;
+      }),
       counter: this.counter,
       reminderContent: this.reminderContent,
       consecutiveNoTodoTurns: this.consecutiveNoTodoTurns,

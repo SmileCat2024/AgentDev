@@ -349,7 +349,7 @@ describe('WO-15 ThreadHost request and recovery closure', () => {
       expect(llm1.requests[0]!.messages).toEqual([
         { role: 'system', content: 'wo15 base system' },
         { role: 'system', content: 'wo15 base hook doc', source: 'wo15-base-hook' },
-        { role: 'user', content: 'persisted body' },
+        { role: 'user', content: 'persisted body', source: 'thread', sourceRef: 'in-1' },
       ]);
 
       const duplicate = await host2.acceptInput('persisted body', { inputId: 'in-1' });
@@ -395,9 +395,9 @@ describe('WO-15 ThreadHost request and recovery closure', () => {
       expect(llm2.requests[0]!.messages).toEqual([
         { role: 'system', content: 'wo15 base system' },
         { role: 'system', content: 'wo15 base hook doc', source: 'wo15-base-hook' },
-        { role: 'user', content: 'persisted body' },
+        { role: 'user', content: 'persisted body', source: 'thread', sourceRef: 'in-1' },
         { role: 'assistant', content: 'answer one' },
-        { role: 'user', content: 'second body' },
+        { role: 'user', content: 'second body', source: 'thread', sourceRef: expect.any(String) },
       ]);
       const decisions = projectDecisions(ledger).decisions;
       expect(decisions).toHaveLength(2);
@@ -596,8 +596,8 @@ describe('WO-15 ThreadHost request and recovery closure', () => {
       expect(recovered.response).toBe('after failure answer');
       const ledger = await store.readCommittedPrefix(threadId);
       expect(llm.requests[1]!.messages).toEqual([
-        { role: 'user', content: 'first input' },
-        { role: 'user', content: 'second input' },
+        { role: 'user', content: 'first input', source: 'thread', sourceRef: expect.any(String) },
+        { role: 'user', content: 'second input', source: 'thread', sourceRef: expect.any(String) },
       ]);
       const decisions = projectDecisions(ledger).decisions;
       expect(decisions).toHaveLength(1);
@@ -701,7 +701,7 @@ describe('WO-15 ThreadHost request and recovery closure', () => {
       expect(feature2.executions).toBe(1);
       const ledger = await store.readCommittedPrefix(threadId);
       expect(llm2.requests[0]!.messages).toEqual([
-        { role: 'user', content: 'first' },
+        { role: 'user', content: 'first', source: 'thread', sourceRef: expect.any(String) },
         {
           role: 'assistant',
           content: '',
@@ -714,7 +714,7 @@ describe('WO-15 ThreadHost request and recovery closure', () => {
           source: 'wo15-tools',
         },
         { role: 'assistant', content: 'first complete' },
-        { role: 'user', content: 'second' },
+        { role: 'user', content: 'second', source: 'thread', sourceRef: expect.any(String) },
       ]);
       const outcomes = projectToolOutcomes(ledger);
       expect(outcomes.calls).toHaveLength(1);
@@ -796,8 +796,8 @@ describe('WO-15 ThreadHost request and recovery closure', () => {
       const ledger = await store.readCommittedPrefix(lateThread);
       expect(JSON.stringify(ledger)).not.toContain('LATE OLD GENERATION OUTPUT');
       expect(lateLlm2.requests[0]!.messages).toEqual([
-        { role: 'user', content: 'late input' },
-        { role: 'user', content: 'after late input' },
+        { role: 'user', content: 'late input', source: 'thread', sourceRef: expect.any(String) },
+        { role: 'user', content: 'after late input', source: 'thread', sourceRef: expect.any(String) },
       ]);
       const decisions = projectDecisions(ledger).decisions;
       expect(decisions).toHaveLength(1);
@@ -913,9 +913,9 @@ describe('WO-15 ThreadHost request and recovery closure', () => {
       expectRequestReplaysDecision(ledger, llm2.requests[0]!.messages, decisions.at(-1)!);
       expect(llm2.requests[0]!.messages).toEqual([
         { role: 'system', content: 'folded summary of turn one' },
-        { role: 'user', content: 'turn two' },
+        { role: 'user', content: 'turn two', source: 'thread', sourceRef: 'u2' },
         { role: 'assistant', content: 'a2' },
-        { role: 'user', content: 'turn three' },
+        { role: 'user', content: 'turn three', source: 'thread', sourceRef: 'u3' },
       ]);
       // 旧 Session 保持只读历史：[u1,a1,u2,a2] 不变，新块只追加到 s1。
       const model = independentModel(ledger);
@@ -959,7 +959,9 @@ describe('WO-15 ThreadHost request and recovery closure', () => {
     try {
       const branchOutcome = await branchHost.runCall('branch input');
       expect(branchOutcome.status, JSON.stringify(branchOutcome.error)).toBe('completed');
-      expect(branchLlm.requests[0]!.messages).toEqual([{ role: 'user', content: 'branch input' }]);
+      expect(branchLlm.requests[0]!.messages).toEqual([
+        { role: 'user', content: 'branch input', source: 'thread', sourceRef: expect.any(String) },
+      ]);
       const branchLedger = await store.readCommittedPrefix('wo15-branch');
       expect(projectDecisions(branchLedger).decisions).toHaveLength(1);
       expect(await store.readCommittedPrefix(threadId)).toEqual(sourcePrefixBeforeBranch);
@@ -1101,7 +1103,7 @@ describe('WO-15 ThreadHost request and recovery closure', () => {
         { role: 'system', content: 'successor preamble' },
         { role: 'user', content: 'explicit omitted input' },
         { role: 'assistant', content: 's1 explicit answer' },
-        { role: 'user', content: 'after explicit restart' },
+        { role: 'user', content: 'after explicit restart', source: 'thread', sourceRef: expect.any(String) },
       ]);
       const ledger = await store.readCommittedPrefix(threadId);
       expect(
@@ -1167,14 +1169,22 @@ describe('WO-15 ThreadHost request and recovery closure', () => {
     const afterAssembly = await store.readCommittedPrefix(threadId);
     expect(
       projectContextBlocks(afterAssembly).surface.map((entry) => entry.message),
-    ).toEqual([{ role: 'user', content: 'reverse consumed body', timestamp: expect.any(Number) }]);
+    ).toEqual([
+      {
+        role: 'user',
+        content: 'reverse consumed body',
+        source: 'thread',
+        sourceRef: 'reverse-1',
+        timestamp: expect.any(Number),
+      },
+    ]);
     try {
       const next = await host1.runCall('next input');
       expect(next.status, JSON.stringify(next.error)).toBe('completed');
       expect(next.response).toBe('after reverse recovery');
       expect(llm1.requests[0]!.messages).toEqual([
-        { role: 'user', content: 'reverse consumed body' },
-        { role: 'user', content: 'next input' },
+        { role: 'user', content: 'reverse consumed body', source: 'thread', sourceRef: 'reverse-1' },
+        { role: 'user', content: 'next input', source: 'thread', sourceRef: expect.any(String) },
       ]);
       const ledger = await store.readCommittedPrefix(threadId);
       expect(
@@ -1204,10 +1214,10 @@ describe('WO-15 ThreadHost request and recovery closure', () => {
       const third = await host2.runCall('third input');
       expect(third.status, JSON.stringify(third.error)).toBe('completed');
       expect(llm2.requests[0]!.messages).toEqual([
-        { role: 'user', content: 'reverse consumed body' },
-        { role: 'user', content: 'next input' },
+        { role: 'user', content: 'reverse consumed body', source: 'thread', sourceRef: 'reverse-1' },
+        { role: 'user', content: 'next input', source: 'thread', sourceRef: expect.any(String) },
         { role: 'assistant', content: 'after reverse recovery' },
-        { role: 'user', content: 'third input' },
+        { role: 'user', content: 'third input', source: 'thread', sourceRef: expect.any(String) },
       ]);
       const ledger = await store.readCommittedPrefix(threadId);
       expect(
@@ -1259,7 +1269,9 @@ describe('WO-15 ThreadHost request and recovery closure', () => {
     try {
       const outcome = await host.runCall('actual input', { inputId: 'actual-1' });
       expect(outcome.status, JSON.stringify(outcome.error)).toBe('completed');
-      expect(llm.requests[0]!.messages).toEqual([{ role: 'user', content: 'actual input' }]);
+      expect(llm.requests[0]!.messages).toEqual([
+        { role: 'user', content: 'actual input', source: 'thread', sourceRef: 'actual-1' },
+      ]);
       const ledger = await store.readCommittedPrefix(threadId);
       expect(
         projectContextBlocks(ledger).blocks.some(

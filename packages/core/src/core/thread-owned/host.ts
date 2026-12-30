@@ -3321,11 +3321,18 @@ export class ThreadHost {
     factSink: EventEnvelope[],
     message: BlockMessage,
   ): Promise<{ readonly content: string; readonly message: BlockMessage }> {
+    // 用户输入块的身份戳：前端按命令 ID（Claw 侧 commandId === inputId）把乐观
+    // 回显临时行收敛到权威 transcript，匹配依据就是 source:"thread" +
+    // sourceRef:inputId，与 WorkThread bridge 投递契约同一形状。reminder 块
+    // （role:"system"，source 由 metadata 决定）不是用户输入，不盖这两个字段。
+    const blockMessage: BlockMessage = message.role === 'user'
+      ? { ...message, source: 'thread', sourceRef: inputId }
+      : message;
     const committed = await this.commitBlockMessage({
       blockId: `input:${inputId}`,
       producer: typeof message.source === 'string' ? message.source : 'user-input',
       kind: roleBlockKind(message.role),
-      message,
+      message: blockMessage,
       factSink,
     });
     const content = typeof committed.message.content === 'string'

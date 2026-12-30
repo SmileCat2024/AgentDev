@@ -139,6 +139,8 @@ describe('WO-24 ThreadHost input metadata images', () => {
         role: 'user',
         content: 'describe this image',
         images: expectedImages,
+        source: 'thread',
+        sourceRef: 'img-1',
       });
 
       const ledger = await store.readCommittedPrefix(threadId);
@@ -149,6 +151,8 @@ describe('WO-24 ThreadHost input metadata images', () => {
         role: 'user',
         content: 'describe this image',
         images: expectedImages,
+        source: 'thread',
+        sourceRef: 'img-1',
         timestamp: expect.any(Number),
       });
       const surfaceMessage = projectSessionSurface(ledger, { sessionId: 's0' }).entries.find(
@@ -161,6 +165,8 @@ describe('WO-24 ThreadHost input metadata images', () => {
         role: 'user',
         content: 'describe this image',
         images: expectedImages,
+        source: 'thread',
+        sourceRef: 'img-1',
       });
     } finally {
       await host.dispose();
@@ -190,12 +196,20 @@ describe('WO-24 ThreadHost input metadata images', () => {
       expect(userMessage(llm.requests[0]!.messages, 'plain input')).toEqual({
         role: 'user',
         content: 'plain input',
+        source: 'thread',
+        sourceRef: 'plain-1',
       });
       const plainLedger = await store.readCommittedPrefix(threadId);
       expect(
         projectContextBlocks(plainLedger).blocks.find((block) => block.blockId === 'input:plain-1')
           ?.message,
-      ).toEqual({ role: 'user', content: 'plain input', timestamp: expect.any(Number) });
+      ).toEqual({
+        role: 'user',
+        content: 'plain input',
+        source: 'thread',
+        sourceRef: 'plain-1',
+        timestamp: expect.any(Number),
+      });
 
       const accepted = await host.acceptInput('look with options', { inputId: 'opt-1' });
       expect(accepted.status).toBe('accepted');
@@ -217,6 +231,8 @@ describe('WO-24 ThreadHost input metadata images', () => {
         role: 'user',
         content: 'look with options',
         images: IMAGES,
+        source: 'thread',
+        sourceRef: 'opt-1',
       });
 
       const ledger = await store.readCommittedPrefix(threadId);
@@ -224,8 +240,21 @@ describe('WO-24 ThreadHost input metadata images', () => {
         (message) => message.role === 'user',
       );
       expect(userMessages).toEqual([
-        { role: 'user', content: 'plain input', timestamp: expect.any(Number) },
-        { role: 'user', content: 'look with options', images: IMAGES, timestamp: expect.any(Number) },
+        {
+          role: 'user',
+          content: 'plain input',
+          source: 'thread',
+          sourceRef: 'plain-1',
+          timestamp: expect.any(Number),
+        },
+        {
+          role: 'user',
+          content: 'look with options',
+          images: IMAGES,
+          source: 'thread',
+          sourceRef: 'opt-1',
+          timestamp: expect.any(Number),
+        },
       ]);
     } finally {
       await host.dispose();
@@ -258,6 +287,8 @@ describe('WO-24 ThreadHost input metadata images', () => {
       expect(userMessage(llm.requests[0]!.messages, 'not array images')).toEqual({
         role: 'user',
         content: 'not array images',
+        source: 'thread',
+        sourceRef: 'bad-1',
       });
 
       const invalidEntries = await host.runCall('invalid entries', {
@@ -277,6 +308,8 @@ describe('WO-24 ThreadHost input metadata images', () => {
       expect(userMessage(llm.requests[1]!.messages, 'invalid entries')).toEqual({
         role: 'user',
         content: 'invalid entries',
+        source: 'thread',
+        sourceRef: 'bad-2',
       });
 
       const ledger = await store.readCommittedPrefix(threadId);
@@ -285,6 +318,8 @@ describe('WO-24 ThreadHost input metadata images', () => {
         expect(block?.message).toEqual({
           role: 'user',
           content: blockId === 'input:bad-1' ? 'not array images' : 'invalid entries',
+          source: 'thread',
+          sourceRef: blockId === 'input:bad-1' ? 'bad-1' : 'bad-2',
           timestamp: expect.any(Number),
         });
         expect('images' in (block?.message ?? {})).toBe(false);
@@ -365,6 +400,8 @@ describe('WO-24 ThreadHost input metadata images', () => {
         role: 'user',
         content: 'reverse consumed image body',
         images: expectedImages,
+        source: 'thread',
+        sourceRef: 'reverse-1',
         timestamp: expect.any(Number),
       });
       expect(
@@ -377,10 +414,14 @@ describe('WO-24 ThreadHost input metadata images', () => {
         role: 'user',
         content: 'reverse consumed image body',
         images: expectedImages,
+        source: 'thread',
+        sourceRef: 'reverse-1',
       });
       expect(userMessage(llm.requests[0]!.messages, 'next input')).toEqual({
         role: 'user',
         content: 'next input',
+        source: 'thread',
+        sourceRef: expect.any(String),
       });
     } finally {
       await host.dispose();

@@ -1127,7 +1127,13 @@ export async function runParityScenario<TFeature extends AgentFeature>(
   };
 }
 
-/** 归一化消息外形（忽略 turn / 时间戳等环境字段；tool 消息只保留 callId）。 */
+/**
+ * 归一化消息外形（忽略 turn / 时间戳等环境字段；tool 消息只保留 callId）。
+ *
+ * user 消息的 source/sourceRef 是 ThreadHost 输入块的命令身份戳契约（前端乐观
+ * 回显按命令 ID 收敛的依据）；BasicAgent 直连 Context 不持久化该身份戳，循环
+ * 协议对齐只看正文。system 的 source（reminder 来源）仍是两侧对齐的语义字段。
+ */
 export function messageOutline(messages: readonly Message[]): string[] {
   return messages.map((message) => {
     if (message.role === 'tool') {
@@ -1135,7 +1141,8 @@ export function messageOutline(messages: readonly Message[]): string[] {
     }
     const content =
       typeof message.content === 'string' ? message.content : JSON.stringify(message.content);
-    const source = (message as { readonly source?: unknown }).source;
+    const source =
+      message.role === 'user' ? undefined : (message as { readonly source?: unknown }).source;
     const toolCalls =
       Array.isArray(message.toolCalls) && message.toolCalls.length > 0
         ? ` toolCalls=[${message.toolCalls.map((call) => call.name).join(',')}]`

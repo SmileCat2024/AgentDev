@@ -119,7 +119,7 @@ async function assembleHost(
   threadId: string,
   feature: AgentFeature,
   llm: LLMClient,
-  options: { readonly maxSteps?: number } = {},
+  options: { readonly maxSteps?: number; readonly injectPendingInputs?: boolean } = {},
 ): Promise<ThreadHost> {
   return assembleThreadHost({
     store,
@@ -129,6 +129,9 @@ async function assembleHost(
     features: [feature],
     llm,
     ...(options.maxSteps !== undefined ? { maxSteps: options.maxSteps } : {}),
+    ...(options.injectPendingInputs !== undefined
+      ? { injectPendingInputs: options.injectPendingInputs }
+      : {}),
     config: { name: 'host-execution-loop' },
   });
 }
@@ -726,7 +729,10 @@ describe('ThreadHost execution loop parity', () => {
       },
     ]);
     const feature = new HookFeature('exec-pending-inputs');
-    const host = await assembleHost(store, threadId, feature, llm);
+    // 本条验证 runPendingInputs 逐条按顺序消费的旧串行契约：显式关闭步边界注入。
+    const host = await assembleHost(store, threadId, feature, llm, {
+      injectPendingInputs: false,
+    });
     try {
       expect((await host.acceptInput('first pending input', { inputId: 'in-1' })).status).toBe('accepted');
       expect((await host.acceptInput('second pending input', { inputId: 'in-2' })).status).toBe('accepted');

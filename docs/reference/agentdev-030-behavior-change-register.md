@@ -187,21 +187,21 @@
 - **验证证据**：`packages/core/test/thread-owned/wo28-host-resume-input.test.ts`（171 行，覆盖 resume 不落块与恢复不补块）；`implemented`，未做全量性质 / 故障验证。
 - **状态**：implemented
 
-### BC-015：ThreadHost opt-in 步边界注入 pending 输入
+### BC-015：ThreadHost 步边界注入 pending 输入（默认开启）
 
 - **影响层**：Core ThreadHost / 事件契约 / 输入消费
-- **影响对象**：宿主平台（Claw 开启）、Feature 作者、`input.consumed` 读取方与投影校验
+- **影响对象**：宿主平台（默认开启，可显式关闭）、Feature 作者、`input.consumed` 读取方与投影校验
 - **旧行为**：一次 `runInput` 只消费一条输入，其余 pending 留待后续 `runInput`；`outcome` 无注入消费字段。
-- **新行为**（`be18e81`）：
-  - `ThreadHostOptions.injectPendingInputs`（默认关闭）开启后，在工具步 / 继续步边界与成功收尾前消费其余 pending 输入并注入当前回合：user → user 消息、reminder → 带 source 的 system 消息、resume → 消费即弃；不产生独立 turn / outcome，使排队输入在下一次模型请求可见（对齐旧 `react-loop` drain 语义）。
+- **新行为**（`be18e81`；默认值于 2026-12-30 用户裁决改为默认开启）：
+  - `ThreadHostOptions.injectPendingInputs`（默认开启，显式传 `false` 关闭；与旧 `react-loop` 的 `consumeQueuedInputs` 同形）开启时，在工具步 / 继续步边界与成功收尾前消费其余 pending 输入并注入当前回合：user → user 消息、reminder → 带 source 的 system 消息、resume → 消费即弃；不产生独立 turn / outcome，使排队输入在下一次模型请求可见（对齐旧 `react-loop` drain 语义）。
   - `ThreadHostRunOptions.injectPendingInputs` 可对单次 `runInput` 覆盖宿主级开关（仅影响这一次）。
   - `ThreadHostOptions.shouldInjectPendingInput` 可选过滤候选（返回 false 保持 pending；缺省接受所有候选）。
   - `input.consumed` payload 新增可选 `consumedByInputId`：非空、不能等于自身、必须指向已接纳输入（投影校验纳入 `payloadSignature`）。
   - `ThreadHostCallOutcome` 新增 `consumedInputIds`（按注入顺序，含 resume）与 `consumedSourceRefs`（按注入顺序，resume 不进）。
-  - 默认关闭保持旧契约「一次 `runInput` 只消费一条输入」。
+  - 显式关闭（`injectPendingInputs: false`）保持旧契约「一次 `runInput` 只消费一条输入」。
 - **原因**：旧版忙时追加输入 / 后台 reminder 在下一模型请求即时可见；账本作为队列权威需记录消费归属。
 - **依据**：[ThreadHost 常驻 Session 契约](agentdev-030-host-resident-session-contract.md) §6.1、[事件与存储契约](agentdev-030-thread-owned-event-contract.md)「输入身份与消费归属」、W24 / W29 / FD-005a、Claw D-11（Claw BC-017）
-- **验证证据**：`packages/core/test/thread-owned/wo29-host-inject-pending.test.ts`（585 行，8 项；W37 复核在父提交 `8c6a436` 复跑 6 红 / 2 绿证明测试对缺失实现报错）；`implemented`，W37 登记 R-1 / R-3 / R-4 / R-5 等组合与边界缺口（见 Claw BC-017 与 W37 报告），未标 verified。
+- **验证证据**：`packages/core/test/thread-owned/wo29-host-inject-pending.test.ts`（847 行，14 项，覆盖默认开启、显式关闭、显式启用、user / reminder / resume 注入、取消不注入、过滤谓词、`consumedByInputId` / `consumedInputIds` / `consumedSourceRefs`；W37 复核在父提交 `8c6a436` 复跑 6 红 / 2 绿证明测试对缺失实现报错；2026-12-30 默认值改动修前红于 `wo29` 默认开启用例、修后 14/14 绿；既有依赖旧串行前提的用例显式传 `injectPendingInputs: false` 保持原测试目标：`host-execution-loop`（runPendingInputs 逐条）、`wo08-long-chain` V6-7、`wo08-long-chain-process` V6-3 + `fixtures/wo08-host-worker.ts`、`wo15-host-recovery` 两项、`wo19-host-hooks` 拒绝准入；全量 `npx vitest run test/thread-owned` 54 文件 / 275 项通过）；`implemented`，W37 登记 R-1 / R-3 / R-4 / R-5 等组合与边界缺口（见 Claw BC-017 与 W37 报告），未标 verified。
 - **状态**：implemented
 
 ## 维护记录
@@ -229,3 +229,4 @@
 | 2026-12-30 | W15（W14 方案 B 框架侧）：`BackgroundAccess.pendingWakeups()` 在当前 `getWorkScope()` 有定义时只申报同作用域工作，`CallOutcome.suspended` 不被其它作用域残留后台触发；补 core / shell-feature 跨作用域用例并重建 dist；新增 BC-013（未标 verified） | `packages/core/test/background-access.test.ts`、`packages/shell-feature/test/turn-suspension.test.ts`、`ledger/reports/ticket-W14-design-wakeup-scope.md` |
 | 2026-12-30 | `8c6a436` `turnKind:'resume'` 显式续作语义（不落 input 块、恢复不补空 user 块）；新增 BC-014，同步 `agentdev-030-session-arrangement.md` 消费块例外 | `packages/core/test/thread-owned/wo28-host-resume-input.test.ts`、W28 / FD-005b |
 | 2026-12-30 | `be18e81` ThreadHost opt-in 步边界注入 pending 输入（`injectPendingInputs` / `shouldInjectPendingInput`、`consumedByInputId`、`consumedInputIds` / `consumedSourceRefs`）；新增 BC-015，同步事件契约与常驻 Session 契约 §6.1 / §8 / §11 | `packages/core/test/thread-owned/wo29-host-inject-pending.test.ts`、W29 / W37 |
+| 2026-12-30 | 用户裁决：`injectPendingInputs` 改为默认开启、允许显式关闭（与旧 react-loop `consumeQueuedInputs` 同形）；更新 BC-015 与常驻 Session 契约 §6.1 / §8 / §10 / §11，wo29 测试默认断言改为默认开启并补显式关闭 / 显式启用覆盖 | `packages/core/test/thread-owned/wo29-host-inject-pending.test.ts`（14 项） |

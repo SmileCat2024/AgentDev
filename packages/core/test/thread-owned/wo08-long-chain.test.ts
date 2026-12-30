@@ -1319,6 +1319,8 @@ describe('WO-08 V6 long-chain acceptance', () => {
       features: [feature],
       llm,
       idFactory: (prefix) => `v67-${prefix}`,
+      // 本条验证离线期间排队输入保持 pending 的游标对账：显式关闭步边界注入。
+      injectPendingInputs: false,
       config: { name: 'wo08-v67', workspaceDir: root, projectRoot: root },
     });
     try {

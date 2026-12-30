@@ -184,6 +184,8 @@ async function run(): Promise<unknown> {
     generation: input.generation,
     features,
     llm,
+    // 故障窗口场景固定旧串行契约：显式关闭步边界注入，pending 输入留给恢复后代。
+    injectPendingInputs: false,
     idFactory: (prefix) => `${idPrefix}-${prefix}`,
     runtimeBarrier(context) {
       return handleBarrier(

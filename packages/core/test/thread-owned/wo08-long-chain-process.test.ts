@@ -714,6 +714,8 @@ describe('WO-08 V6 long-chain process scenarios', () => {
         features: [recoveryFeature],
         llm: recoveryLlm,
         idFactory: (prefix) => `v63-recover-${testCase.phase}-${prefix}`,
+        // 本条验证恢复换代后的下一次模型请求与 pending-recovery 保持未消费：显式关闭步边界注入。
+        injectPendingInputs: false,
         config: { name: 'wo08-v63', workspaceDir: witnessDir, projectRoot: witnessDir },
       });
       try {

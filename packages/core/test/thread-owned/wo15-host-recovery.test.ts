@@ -470,6 +470,8 @@ describe('WO-15 ThreadHost request and recovery closure', () => {
       generation: 1,
       features: [feature, hooks],
       llm,
+      // 本条验证 in-flight 输入不混入当前步骤请求前缀：显式关闭步边界注入。
+      injectPendingInputs: false,
       config: hostConfig(root),
     });
     try {
@@ -1250,6 +1252,8 @@ describe('WO-15 ThreadHost request and recovery closure', () => {
       generation: 1,
       features: [new StatefulProbeFeature()],
       llm,
+      // 本条验证未消费的已接纳输入不物化进本次请求：显式关闭步边界注入。
+      injectPendingInputs: false,
       config: hostConfig(root),
     });
     try {

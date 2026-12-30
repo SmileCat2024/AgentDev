@@ -8,7 +8,8 @@
  * - 注入项记 input.consumed(consumedByInputId) + block.committed(input:<id>)
  *   并随本回合 outcome 带 consumedInputIds / consumedSourceRefs；
  * - PreCallStart Deny 保持 pending 且不阻塞后续候选；取消/中断不注入；
- * - 默认关闭时行为不变（pending 输入等当前回合结束后由下一轮消费）。
+ * - 默认开启（不传 `injectPendingInputs`）；显式传 `false` 时保持旧契约
+ *   （pending 输入等当前回合结束后由下一轮消费）。
  */
 
 import { afterAll, describe, expect, it } from 'vitest';
@@ -327,10 +328,106 @@ describe('WO-29 ThreadHost step-boundary pending input injection', () => {
     }
   });
 
-  it('默认关闭：pending 输入不进入当前回合，保持 pending 由下一轮消费', async () => {
+  it('默认开启：不传 injectPendingInputs 时，忙时追加输入进入当前回合', async () => {
     const root = await freshRoot();
     const store = openJsonlThreadStore({ rootDir: root });
-    const threadId = 'wo29-default-off';
+    const threadId = 'wo29-default-on';
+    await createThread(store, { threadId, sessionId: 's0', generation: 1 });
+
+    let host!: ThreadHost;
+    const tools: Tool[] = [
+      createTool({
+        name: 'followup_tool',
+        description: 'accepts a user follow-up while running',
+        execute: async () => {
+          const accepted = await host.acceptInput('下一轮再说', {
+            inputId: 'u2',
+            metadata: { sourceRef: 'req-later' },
+          });
+          expect(accepted.status).toBe('accepted');
+          return 'tool done';
+        },
+      }),
+    ];
+    const llm = new RecordingLLM([
+      toolCallStep([{ id: 'tc-1', name: 'followup_tool', arguments: {} }]),
+      finalStep('first turn done'),
+    ]);
+    const feature = new InjectFeature('wo29-default-on', { tools });
+    host = await assembleHost(store, threadId, feature, llm);
+
+    try {
+      await host.acceptInput('开始任务', { inputId: 'u1' });
+      const outcome = await host.runInput('u1');
+
+      expect(outcome.status, JSON.stringify(outcome.error)).toBe('completed');
+      expect(outcome.response).toBe('first turn done');
+      expect(outcome.consumedInputIds).toEqual(['u2']);
+      expect(outcome.consumedSourceRefs).toEqual(['req-later']);
+      expect(llm.requests).toHaveLength(2);
+      expect(
+        llm.requests[1]!.messages.some(
+          (message) => message.role === 'user' && message.content === '下一轮再说',
+        ),
+      ).toBe(true);
+      const projection = await store.readProjection(threadId);
+      expect(projection.pendingInputIds).not.toContain('u2');
+    } finally {
+      await host.dispose();
+    }
+  });
+
+  it('显式启用（injectPendingInputs: true）：行为与默认开启一致', async () => {
+    const root = await freshRoot();
+    const store = openJsonlThreadStore({ rootDir: root });
+    const threadId = 'wo29-explicit-on';
+    await createThread(store, { threadId, sessionId: 's0', generation: 1 });
+
+    let host!: ThreadHost;
+    const tools: Tool[] = [
+      createTool({
+        name: 'followup_tool',
+        description: 'accepts a user follow-up while running',
+        execute: async () => {
+          const accepted = await host.acceptInput('显式开启追加', {
+            inputId: 'u2',
+            metadata: { sourceRef: 'req-explicit-on' },
+          });
+          expect(accepted.status).toBe('accepted');
+          return 'tool done';
+        },
+      }),
+    ];
+    const llm = new RecordingLLM([
+      toolCallStep([{ id: 'tc-1', name: 'followup_tool', arguments: {} }]),
+      finalStep('explicit on done'),
+    ]);
+    const feature = new InjectFeature('wo29-explicit-on', { tools });
+    host = await assembleHost(store, threadId, feature, llm, { injectPendingInputs: true });
+
+    try {
+      await host.acceptInput('开始任务', { inputId: 'u1' });
+      const outcome = await host.runInput('u1');
+
+      expect(outcome.status, JSON.stringify(outcome.error)).toBe('completed');
+      expect(outcome.response).toBe('explicit on done');
+      expect(outcome.consumedInputIds).toEqual(['u2']);
+      expect(outcome.consumedSourceRefs).toEqual(['req-explicit-on']);
+      expect(llm.requests).toHaveLength(2);
+      expect(
+        llm.requests[1]!.messages.some(
+          (message) => message.role === 'user' && message.content === '显式开启追加',
+        ),
+      ).toBe(true);
+    } finally {
+      await host.dispose();
+    }
+  });
+
+  it('显式关闭（injectPendingInputs: false）：pending 输入不进入当前回合，保持 pending 由下一轮消费', async () => {
+    const root = await freshRoot();
+    const store = openJsonlThreadStore({ rootDir: root });
+    const threadId = 'wo29-explicit-off';
     await createThread(store, { threadId, sessionId: 's0', generation: 1 });
 
     let host!: ThreadHost;
@@ -354,7 +451,7 @@ describe('WO-29 ThreadHost step-boundary pending input injection', () => {
       finalStep('second turn done'),
     ]);
     const feature = new InjectFeature('wo29-off', { tools });
-    host = await assembleHost(store, threadId, feature, llm);
+    host = await assembleHost(store, threadId, feature, llm, { injectPendingInputs: false });
 
     try {
       await host.acceptInput('开始任务', { inputId: 'u1' });

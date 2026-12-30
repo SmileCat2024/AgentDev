@@ -662,7 +662,7 @@ export interface ThreadHostRunOptions {
   readonly llmOptions?: Omit<LLMChatOptions, 'signal'>;
   /** 本轮临时附带的能力激活通知；与输入落账的激活列表合并去重。 */
   readonly activations?: readonly string[];
-  /** 覆盖宿主级 `injectPendingInputs`（默认关闭）；仅影响这一次 runInput。 */
+  /** 覆盖宿主级 `injectPendingInputs`（宿主级默认开启）；仅影响这一次 runInput。 */
   readonly injectPendingInputs?: boolean;
 }
 
@@ -901,11 +901,12 @@ export interface ThreadHostOptions {
   readonly systemContext?: PlaceholderContext;
   readonly maxSteps?: number;
   /**
-   * 步边界注入 Thread Inbox 的 pending 输入（默认关闭）。启用后，一次
-   * runInput 在工具步/继续步的边界与成功收尾前消费其余 pending 输入并注入
-   * 当前回合（user → user 消息、reminder → 带 source 的 system 消息、resume →
-   * 消费即弃），使其在下一次模型请求可见；outcome 带 consumedInputIds /
-   * consumedSourceRefs。关闭时保持「一次 runInput 只消费一条输入」的旧契约。
+   * 步边界注入 Thread Inbox 的 pending 输入（默认开启，显式传 false 关闭）。
+   * 启用时一次 runInput 在工具步/继续步的边界与成功收尾前消费其余 pending
+   * 输入并注入当前回合（user → user 消息、reminder → 带 source 的 system 消息、
+   * resume → 消费即弃），使其在下一次模型请求可见；outcome 带
+   * consumedInputIds / consumedSourceRefs。关闭时保持「一次 runInput 只消费
+   * 一条输入」的旧契约。
    */
   readonly injectPendingInputs?: boolean;
   /**
@@ -3927,8 +3928,8 @@ export class ThreadHost {
         ...(sourceRef !== undefined ? { sourceRef } : {}),
         ...(currentModel() !== undefined ? { model: currentModel() } : {}),
       });
-    // 步边界注入开关（宿主级默认关闭；runInput 选项可覆盖）。
-    const injectPendingInputs = options.injectPendingInputs ?? this.options.injectPendingInputs === true;
+    // 步边界注入开关（宿主级默认开启，显式 false 关闭；runInput 选项可覆盖）。
+    const injectPendingInputs = options.injectPendingInputs ?? this.options.injectPendingInputs !== false;
     // 本轮内 PreCallStart 拒绝或因故未能消费的候选：本回合内跳过，不再每步重评。
     const skippedInputIds = new Set<string>();
     /**

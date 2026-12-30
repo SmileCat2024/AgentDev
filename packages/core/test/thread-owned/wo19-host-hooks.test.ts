@@ -253,6 +253,7 @@ async function assembleHost(input: {
   readonly agentId?: string;
   readonly sessionId?: string;
   readonly generation?: number;
+  readonly injectPendingInputs?: boolean;
 }) {
   return await assembleThreadHost({
     store: input.store,
@@ -263,6 +264,9 @@ async function assembleHost(input: {
     llm: input.llm,
     ...(input.agentId !== undefined ? { agentId: input.agentId } : {}),
     ...(input.observer ? { observer: input.observer } : {}),
+    ...(input.injectPendingInputs !== undefined
+      ? { injectPendingInputs: input.injectPendingInputs }
+      : {}),
     config: { name: 'wo19-host' },
   });
 }
@@ -284,6 +288,8 @@ describe('WO-19 ThreadHost hooks (O3)', () => {
       llm,
       feature,
       observer: createObserver(observed),
+      // 本条验证被拒输入保持 pending 且不进入本次执行：显式关闭步边界注入。
+      injectPendingInputs: false,
     });
 
     try {

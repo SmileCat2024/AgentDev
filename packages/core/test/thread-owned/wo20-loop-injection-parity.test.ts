@@ -1,9 +1,9 @@
 /**
- * WO-20 双驱动差分：ReAct 循环收敛前的注入触发点 / 注入协议 / 终态映射（A 类）。
+ * WO-20 双驱动差分：BasicAgent 驱动 / ThreadHost 驱动的注入触发点、注入协议与终态映射对等（A 类）。
  *
  * 同一 `ScriptedLLM` 场景脚本分别驱动：
- * - 旧侧：`LegacyParityAgent`（排队输入经 Viewer HTTP fetch 替身投递）；
- * - 新侧：`assembleThreadHost`（排队输入经 `acceptInput` 投递）。
+ * - BasicAgent 驱动：`BasicAgentParityDriver`（排队输入经 Viewer HTTP fetch 替身投递）；
+ * - ThreadHost 驱动：`assembleThreadHost`（排队输入经 `acceptInput` 投递）。
  *
  * 场景与前置调查差异矩阵（coder/session-1798636571411-0e8390）行号对照：
  * - #17 hook end 后的队列检查；
@@ -19,10 +19,10 @@
  * - #40 预算耗尽 → limit_reached；
  * - #39 StepFinish 上下文 hasActiveSubAgents / hasPendingMessages（两侧均取自 subagent Feature 池）。
  *
- * 已知差异（既有 wo20-observation-parity.test.ts:7-29 登记，本文件按需只断言相关通道）：
- * 正常完成旧 outcome 不带 model、新带 providerStopReason；ThreadHost observer 额外有
- * llm.requesting；托管 segment 收尾多一条 processing 快照；错误消息是否落 assistant
- * 块（#25）；取消 response 文案与 steps 口径（wo20 #6）。
+ * 驱动固有差异（既有 wo20-observation-parity.test.ts:7-29 登记，本文件按需只断言相关通道）：
+ * 正常完成 BasicAgent 驱动 outcome 不带 model、ThreadHost 驱动带 providerStopReason；
+ * ThreadHost observer 额外有 llm.requesting；托管 segment 收尾多一条 processing 快照；
+ * 错误消息是否落 assistant 块（#25）；取消 response 文案与 steps 口径（wo20 #6）。
  */
 
 import { describe, expect, it } from 'vitest';
@@ -83,21 +83,21 @@ describe('WO-20 loop convergence parity (A: injection triggers & protocol)', () 
         ]),
     });
 
-    expect(result.legacy.error).toBeUndefined();
+    expect(result.basicAgent.error).toBeUndefined();
     expect(result.host.error).toBeUndefined();
-    expect((result.legacy.llm as ScriptedLLM).requests).toHaveLength(2);
+    expect((result.basicAgent.llm as ScriptedLLM).requests).toHaveLength(2);
     expect((result.host.llm as ScriptedLLM).requests).toHaveLength(2);
     // 注入发生在 continue 分支：下一步模型请求才可见。
-    expect(firstRequestIndexContaining(result.legacy.llm, 'queued-in-continue')).toBe(1);
+    expect(firstRequestIndexContaining(result.basicAgent.llm, 'queued-in-continue')).toBe(1);
     expect(firstRequestIndexContaining(result.host.llm, 'queued-in-continue')).toBe(1);
-    expect(requestOutlines(result.host.llm)).toEqual(requestOutlines(result.legacy.llm));
+    expect(requestOutlines(result.host.llm)).toEqual(requestOutlines(result.basicAgent.llm));
     expect(normalizedEvents(result.host.sessionEvents)).toEqual(
-      normalizedEvents(result.legacy.sessionEvents),
+      normalizedEvents(result.basicAgent.sessionEvents),
     );
     expect(comparableOutcomeFields(result.host.outcome)).toEqual(
-      comparableOutcomeFields(result.legacy.outcome),
+      comparableOutcomeFields(result.basicAgent.outcome),
     );
-    expect(result.legacy.outcome).toMatchObject({
+    expect(result.basicAgent.outcome).toMatchObject({
       status: 'completed',
       reason: 'completed',
       response: 'step-1-final',
@@ -129,20 +129,20 @@ describe('WO-20 loop convergence parity (A: injection triggers & protocol)', () 
         ]),
     });
 
-    expect(result.legacy.error).toBeUndefined();
+    expect(result.basicAgent.error).toBeUndefined();
     expect(result.host.error).toBeUndefined();
-    expect((result.legacy.llm as ScriptedLLM).requests).toHaveLength(2);
+    expect((result.basicAgent.llm as ScriptedLLM).requests).toHaveLength(2);
     expect((result.host.llm as ScriptedLLM).requests).toHaveLength(2);
-    expect(firstRequestIndexContaining(result.legacy.llm, 'queued-before-natural-finish')).toBe(1);
+    expect(firstRequestIndexContaining(result.basicAgent.llm, 'queued-before-natural-finish')).toBe(1);
     expect(firstRequestIndexContaining(result.host.llm, 'queued-before-natural-finish')).toBe(1);
-    expect(requestOutlines(result.host.llm)).toEqual(requestOutlines(result.legacy.llm));
+    expect(requestOutlines(result.host.llm)).toEqual(requestOutlines(result.basicAgent.llm));
     expect(normalizedEvents(result.host.sessionEvents)).toEqual(
-      normalizedEvents(result.legacy.sessionEvents),
+      normalizedEvents(result.basicAgent.sessionEvents),
     );
     expect(comparableOutcomeFields(result.host.outcome)).toEqual(
-      comparableOutcomeFields(result.legacy.outcome),
+      comparableOutcomeFields(result.basicAgent.outcome),
     );
-    expect(result.legacy.outcome).toMatchObject({
+    expect(result.basicAgent.outcome).toMatchObject({
       status: 'completed',
       reason: 'completed',
       response: 'second-answer',
@@ -184,20 +184,20 @@ describe('WO-20 loop convergence parity (A: injection triggers & protocol)', () 
         ]),
     });
 
-    expect(result.legacy.error).toBeUndefined();
+    expect(result.basicAgent.error).toBeUndefined();
     expect(result.host.error).toBeUndefined();
-    expect((result.legacy.llm as ScriptedLLM).requests).toHaveLength(2);
+    expect((result.basicAgent.llm as ScriptedLLM).requests).toHaveLength(2);
     expect((result.host.llm as ScriptedLLM).requests).toHaveLength(2);
-    expect(firstRequestIndexContaining(result.legacy.llm, 'queued-after-hook-end')).toBe(1);
+    expect(firstRequestIndexContaining(result.basicAgent.llm, 'queued-after-hook-end')).toBe(1);
     expect(firstRequestIndexContaining(result.host.llm, 'queued-after-hook-end')).toBe(1);
-    expect(requestOutlines(result.host.llm)).toEqual(requestOutlines(result.legacy.llm));
+    expect(requestOutlines(result.host.llm)).toEqual(requestOutlines(result.basicAgent.llm));
     expect(normalizedEvents(result.host.sessionEvents)).toEqual(
-      normalizedEvents(result.legacy.sessionEvents),
+      normalizedEvents(result.basicAgent.sessionEvents),
     );
     expect(comparableOutcomeFields(result.host.outcome)).toEqual(
-      comparableOutcomeFields(result.legacy.outcome),
+      comparableOutcomeFields(result.basicAgent.outcome),
     );
-    expect(result.legacy.outcome).toMatchObject({
+    expect(result.basicAgent.outcome).toMatchObject({
       status: 'completed',
       reason: 'completed',
       response: 'after-hook-end-final',
@@ -235,20 +235,20 @@ describe('WO-20 loop convergence parity (A: injection triggers & protocol)', () 
         ]),
     });
 
-    expect(result.legacy.error).toBeUndefined();
+    expect(result.basicAgent.error).toBeUndefined();
     expect(result.host.error).toBeUndefined();
-    expect((result.legacy.llm as ScriptedLLM).requests).toHaveLength(2);
+    expect((result.basicAgent.llm as ScriptedLLM).requests).toHaveLength(2);
     expect((result.host.llm as ScriptedLLM).requests).toHaveLength(2);
-    expect(firstRequestIndexContaining(result.legacy.llm, 'queued-after-tool')).toBe(1);
+    expect(firstRequestIndexContaining(result.basicAgent.llm, 'queued-after-tool')).toBe(1);
     expect(firstRequestIndexContaining(result.host.llm, 'queued-after-tool')).toBe(1);
-    expect(requestOutlines(result.host.llm)).toEqual(requestOutlines(result.legacy.llm));
+    expect(requestOutlines(result.host.llm)).toEqual(requestOutlines(result.basicAgent.llm));
     expect(normalizedEvents(result.host.sessionEvents)).toEqual(
-      normalizedEvents(result.legacy.sessionEvents),
+      normalizedEvents(result.basicAgent.sessionEvents),
     );
     expect(comparableOutcomeFields(result.host.outcome)).toEqual(
-      comparableOutcomeFields(result.legacy.outcome),
+      comparableOutcomeFields(result.basicAgent.outcome),
     );
-    expect(result.legacy.outcome).toMatchObject({
+    expect(result.basicAgent.outcome).toMatchObject({
       status: 'completed',
       reason: 'completed',
       response: 'after-tool-final',
@@ -280,16 +280,16 @@ describe('WO-20 loop convergence parity (A: injection triggers & protocol)', () 
         ]),
     });
 
-    expect(result.legacy.error).toBeUndefined();
+    expect(result.basicAgent.error).toBeUndefined();
     expect(result.host.error).toBeUndefined();
-    expect((result.legacy.llm as ScriptedLLM).requests).toHaveLength(2);
+    expect((result.basicAgent.llm as ScriptedLLM).requests).toHaveLength(2);
     expect((result.host.llm as ScriptedLLM).requests).toHaveLength(2);
-    expect(firstRequestIndexContaining(result.legacy.llm, 'queued-after-error')).toBe(1);
+    expect(firstRequestIndexContaining(result.basicAgent.llm, 'queued-after-error')).toBe(1);
     expect(firstRequestIndexContaining(result.host.llm, 'queued-after-error')).toBe(1);
     expect(comparableOutcomeFields(result.host.outcome)).toEqual(
-      comparableOutcomeFields(result.legacy.outcome),
+      comparableOutcomeFields(result.basicAgent.outcome),
     );
-    expect(result.legacy.outcome).toMatchObject({
+    expect(result.basicAgent.outcome).toMatchObject({
       status: 'completed',
       reason: 'completed',
       response: 'recovered-after-error',
@@ -304,11 +304,11 @@ describe('WO-20 loop convergence parity (A: injection triggers & protocol)', () 
       consumedSourceRefs: ['ref-error'],
     });
 
-    // #25 已知差异（固有）：旧侧把错误消息写入 assistant 块，新侧不伪造。
-    const legacySecondRequest = (result.legacy.llm as ScriptedLLM).requests[1]!;
+    // #25 已知差异（固有）：BasicAgent 驱动把错误消息写入 assistant 块，ThreadHost 驱动不伪造。
+    const basicAgentSecondRequest = (result.basicAgent.llm as ScriptedLLM).requests[1]!;
     const hostSecondRequest = (result.host.llm as ScriptedLLM).requests[1]!;
     expect(
-      legacySecondRequest.some(
+      basicAgentSecondRequest.some(
         (message) => message.role === 'assistant' && message.content === 'model boom',
       ),
     ).toBe(true);
@@ -353,14 +353,14 @@ describe('WO-20 loop convergence parity (A: injection triggers & protocol)', () 
         ]),
     });
 
-    expect(result.legacy.error).toBeUndefined();
+    expect(result.basicAgent.error).toBeUndefined();
     expect(result.host.error).toBeUndefined();
-    expect((result.legacy.llm as ScriptedLLM).requests).toHaveLength(1);
+    expect((result.basicAgent.llm as ScriptedLLM).requests).toHaveLength(1);
     expect((result.host.llm as ScriptedLLM).requests).toHaveLength(1);
     // 取消后没有第二次模型请求，注入项从未进入请求。
-    expect(firstRequestIndexContaining(result.legacy.llm, 'queued-on-cancel')).toBe(-1);
+    expect(firstRequestIndexContaining(result.basicAgent.llm, 'queued-on-cancel')).toBe(-1);
     expect(firstRequestIndexContaining(result.host.llm, 'queued-on-cancel')).toBe(-1);
-    expect(result.legacy.outcome).toMatchObject({
+    expect(result.basicAgent.outcome).toMatchObject({
       status: 'cancelled',
       reason: 'cancelled',
     });
@@ -368,10 +368,10 @@ describe('WO-20 loop convergence parity (A: injection triggers & protocol)', () 
       status: 'cancelled',
       reason: 'cancelled',
     });
-    expect(result.legacy.outcome?.consumedSourceRefs).toBeUndefined();
+    expect(result.basicAgent.outcome?.consumedSourceRefs).toBeUndefined();
     expect(result.host.outcome?.consumedSourceRefs).toBeUndefined();
-    // 旧侧队列未被 drain（邮件仍在）；新侧输入保持 pending。
-    expect(result.legacy.queue.pending).toBe(1);
+    // BasicAgent 驱动队列未被 drain（邮件仍在）；ThreadHost 驱动输入保持 pending。
+    expect(result.basicAgent.queue.pending).toBe(1);
     expect(result.host.pendingInputIds).toContain('q-cancel');
   });
 
@@ -409,13 +409,13 @@ describe('WO-20 loop convergence parity (A: injection triggers & protocol)', () 
         ]),
     });
 
-    expect(result.legacy.error).toBeUndefined();
+    expect(result.basicAgent.error).toBeUndefined();
     expect(result.host.error).toBeUndefined();
-    expect((result.legacy.llm as ScriptedLLM).requests).toHaveLength(2);
+    expect((result.basicAgent.llm as ScriptedLLM).requests).toHaveLength(2);
     expect((result.host.llm as ScriptedLLM).requests).toHaveLength(2);
-    expect(requestOutlines(result.host.llm)).toEqual(requestOutlines(result.legacy.llm));
+    expect(requestOutlines(result.host.llm)).toEqual(requestOutlines(result.basicAgent.llm));
 
-    for (const side of [result.legacy, result.host]) {
+    for (const side of [result.basicAgent, result.host]) {
       const second = (side.llm as ScriptedLLM).requests[1]!;
       const userFollowupIndex = second.findIndex(
         (message: Message) => message.role === 'user' && message.content === 'user follow-up',
@@ -436,11 +436,11 @@ describe('WO-20 loop convergence parity (A: injection triggers & protocol)', () 
       ).toBe(false);
     }
 
-    // sourceRef 累积按注入顺序；resume 不进 sourceRef，但新侧记 consumedInputIds。
+    // sourceRef 累积按注入顺序；resume 不进 sourceRef，但ThreadHost 驱动记 consumedInputIds。
     expect(comparableOutcomeFields(result.host.outcome)).toEqual(
-      comparableOutcomeFields(result.legacy.outcome),
+      comparableOutcomeFields(result.basicAgent.outcome),
     );
-    expect(result.legacy.outcome).toMatchObject({
+    expect(result.basicAgent.outcome).toMatchObject({
       status: 'completed',
       reason: 'completed',
       response: 'protocol-final',
@@ -456,7 +456,7 @@ describe('WO-20 loop convergence parity (A: injection triggers & protocol)', () 
       consumedInputIds: ['q-user-1', 'q-reminder', 'q-resume', 'q-user-2'],
     });
     expect(normalizedEvents(result.host.sessionEvents)).toEqual(
-      normalizedEvents(result.legacy.sessionEvents),
+      normalizedEvents(result.basicAgent.sessionEvents),
     );
   });
 
@@ -469,7 +469,7 @@ describe('WO-20 loop convergence parity (A: injection triggers & protocol)', () 
       makeFeature: () => new LoopParityFeature(),
       makeLlm: () =>
         new ScriptedLLM([() => ({ content: 'standby', stopReason: 'end_turn' })]),
-      setupLegacy: (session) => {
+      setupBasicAgent: (session) => {
         session.agent.registerPendingWorkProvider('shell', () => wakeups);
       },
       setupHost: (session) => {
@@ -477,13 +477,13 @@ describe('WO-20 loop convergence parity (A: injection triggers & protocol)', () 
       },
     });
 
-    expect(result.legacy.error).toBeUndefined();
+    expect(result.basicAgent.error).toBeUndefined();
     expect(result.host.error).toBeUndefined();
-    expect(requestOutlines(result.host.llm)).toEqual(requestOutlines(result.legacy.llm));
+    expect(requestOutlines(result.host.llm)).toEqual(requestOutlines(result.basicAgent.llm));
     expect(comparableOutcomeFields(result.host.outcome)).toEqual(
-      comparableOutcomeFields(result.legacy.outcome),
+      comparableOutcomeFields(result.basicAgent.outcome),
     );
-    expect(result.legacy.outcome).toMatchObject({
+    expect(result.basicAgent.outcome).toMatchObject({
       status: 'continued',
       reason: 'suspended',
       response: 'standby',
@@ -497,18 +497,18 @@ describe('WO-20 loop convergence parity (A: injection triggers & protocol)', () 
       steps: 1,
       pendingWakeups: wakeups,
     });
-    expect(result.legacy.outcome?.consumedSourceRefs).toBeUndefined();
+    expect(result.basicAgent.outcome?.consumedSourceRefs).toBeUndefined();
     expect(result.host.outcome?.consumedSourceRefs).toBeUndefined();
-    const legacyCompleted = result.legacy.sessionEvents.find(
+    const basicAgentCompleted = result.basicAgent.sessionEvents.find(
       (event) => event.type === 'turn.completed',
     );
     const hostCompleted = result.host.sessionEvents.find(
       (event) => event.type === 'turn.completed',
     );
-    expect(legacyCompleted).toMatchObject({ suspended: true, pendingWakeups: wakeups });
+    expect(basicAgentCompleted).toMatchObject({ suspended: true, pendingWakeups: wakeups });
     expect(hostCompleted).toMatchObject({ suspended: true, pendingWakeups: wakeups });
     expect((result.host.llm as ScriptedLLM).requests).toHaveLength(1);
-    expect((result.legacy.llm as ScriptedLLM).requests).toHaveLength(1);
+    expect((result.basicAgent.llm as ScriptedLLM).requests).toHaveLength(1);
   });
 
   it('matrix #40: 预算耗尽 → limit_reached（reason/steps/事件一致；返回 status 词表差异单独锁定）', async () => {
@@ -536,12 +536,12 @@ describe('WO-20 loop convergence parity (A: injection triggers & protocol)', () 
         ]),
     });
 
-    expect(result.legacy.error).toBeUndefined();
+    expect(result.basicAgent.error).toBeUndefined();
     expect(result.host.error).toBeUndefined();
-    expect((result.legacy.llm as ScriptedLLM).requests).toHaveLength(1);
+    expect((result.basicAgent.llm as ScriptedLLM).requests).toHaveLength(1);
     expect((result.host.llm as ScriptedLLM).requests).toHaveLength(1);
     // 共同终态口径：reason = limit_reached、steps 计 1。
-    expect(result.legacy.outcome).toMatchObject({
+    expect(result.basicAgent.outcome).toMatchObject({
       reason: 'limit_reached',
       steps: 1,
     });
@@ -550,9 +550,9 @@ describe('WO-20 loop convergence parity (A: injection triggers & protocol)', () 
       response: '',
       steps: 1,
     });
-    const legacyFailed = result.legacy.sessionEvents.find((event) => event.type === 'turn.failed');
+    const basicAgentFailed = result.basicAgent.sessionEvents.find((event) => event.type === 'turn.failed');
     const hostFailed = result.host.sessionEvents.find((event) => event.type === 'turn.failed');
-    expect(legacyFailed).toMatchObject({
+    expect(basicAgentFailed).toMatchObject({
       type: 'turn.failed',
       error: { reason: 'limit_reached' },
     });
@@ -560,15 +560,15 @@ describe('WO-20 loop convergence parity (A: injection triggers & protocol)', () 
       type: 'turn.failed',
       error: { message: '', reason: 'limit_reached' },
     });
-    // 矩阵 #40 的「钩子差异」：旧侧 post-loop 调 onInterrupt（BaseAgent 默认合成
-    // 文案覆写 response）；新侧无 onInterrupt，response 保持空。
-    expect(result.legacy.outcome?.response).toBe('[执行被中断: limit_reached]');
+    // 矩阵 #40 的「钩子差异」：BasicAgent 驱动 post-loop 调 onInterrupt（BaseAgent 默认合成
+    // 文案覆写 response）；ThreadHost 驱动无 onInterrupt，response 保持空。
+    expect(result.basicAgent.outcome?.response).toBe('[执行被中断: limit_reached]');
     expect(result.host.outcome?.response).toBe('');
-    expect(legacyFailed).toMatchObject({
+    expect(basicAgentFailed).toMatchObject({
       error: { message: '[执行被中断: limit_reached]' },
     });
-    // 返回 CallOutcome.status 的词表差异（旧无 limit_reached 枚举 → failed；新 → limit_reached）。
-    expect(result.legacy.outcome?.status).toBe('failed');
+    // 返回 CallOutcome.status 的词表差异（BasicAgent 驱动无 limit_reached 枚举 → failed；ThreadHost 驱动 → limit_reached）。
+    expect(result.basicAgent.outcome?.status).toBe('failed');
     expect(result.host.outcome?.status).toBe('limit_reached');
   });
 
@@ -591,9 +591,9 @@ describe('WO-20 loop convergence parity (A: injection triggers & protocol)', () 
       },
       makeLlm: () => new ScriptedLLM([() => ({ content: 'done', stopReason: 'end_turn' })]),
     });
-    const legacyFacts = (result.legacy.feature as LoopParityFeature).stepFinishContexts[0];
+    const basicAgentFacts = (result.basicAgent.feature as LoopParityFeature).stepFinishContexts[0];
     const hostFacts = (result.host.feature as LoopParityFeature).stepFinishContexts[0];
-    expect(hostFacts?.hasActiveSubAgents).toBe(legacyFacts?.hasActiveSubAgents);
-    expect(hostFacts?.hasPendingMessages).toBe(legacyFacts?.hasPendingMessages);
+    expect(hostFacts?.hasActiveSubAgents).toBe(basicAgentFacts?.hasActiveSubAgents);
+    expect(hostFacts?.hasPendingMessages).toBe(basicAgentFacts?.hasPendingMessages);
   });
 });

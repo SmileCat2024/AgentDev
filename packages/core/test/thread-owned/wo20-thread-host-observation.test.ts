@@ -1,9 +1,9 @@
 /**
- * WO-20：ThreadHost 观测面对等性验证（O4），新侧专用场景 8–9。
+ * WO-20：ThreadHost 观测面对等性验证（O4），ThreadHost 驱动专用场景 8–9。
  *
  * - 场景 8：observer 回调抛错隔离 —— 本轮结果、账本事实与用量不受影响；
  * - 场景 9：接续（succession）与 Runtime 换代（recovery）后 observer scope 带
- *   对应 sessionId / generation；旧 Session host 保持只读（authority 拒绝且无回调）。
+ *   对应 sessionId / generation；退位 Session host 保持只读（authority 拒绝且无回调）。
  */
 
 import { afterAll, describe, expect, it } from 'vitest';
@@ -49,7 +49,7 @@ function scopeSnapshot(recorded: HostRecorded): {
   };
 }
 
-describe('WO-20 new-side-only scenarios (8-9)', () => {
+describe('WO-20 ThreadHost-only scenarios (8-9)', () => {
   it('scenario 8: observer callback failures are isolated from result, ledger and usage', async () => {
     const env = await createHostEnv();
     envs.push(env);
@@ -231,7 +231,7 @@ describe('WO-20 new-side-only scenarios (8-9)', () => {
       agentId,
     });
     try {
-      // 新 host 需先恢复 Feature 状态视图才能记录模型决策（既有连续状态契约，非观测面行为）。
+      // 换代后的 host 需先恢复 Feature 状态视图才能记录模型决策（既有连续状态契约，非观测面行为）。
       await host2.host.restoreFeatureStates('wo20-s9-session-succession');
       const second = await host2.run('second from s1');
       expect(second.status, JSON.stringify(second.error ?? second.reason)).toBe('completed');

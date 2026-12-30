@@ -1,10 +1,10 @@
 /**
  * Thread-Owned Persistence 0.3.0 Core 最小事实契约（WO-01 / WO-03 / WO-04）。
  *
- * 本模块只定义独立于旧 AgentSession / WorkThread 的最小对象模型、
+ * 本模块只定义独立于 0.2.x AgentSession / WorkThread 持久化路径的最小对象模型、
  * 已提交事件包络、Session succession、Runtime generation 恢复与工具
  * 三态事件，以及 Framework Control Projection / Tool Outcome Projection
- * 读取面。持久化存储由 WO-02 承接，不改写旧运行路径。
+ * 读取面。持久化存储由 WO-02 承接，不接入 0.2.x 运行路径。
  */
 
 export type ThreadId = string;
@@ -424,7 +424,7 @@ export interface BlockCommittedPayload {
 
 /**
  * 当前 head Session 追加引用一个本 Thread 已提交的不可变块。
- * 不创建新块、不改变来源 Session，也不改写旧 Session 的有序引用。
+ * 不创建新块、不改变来源 Session，也不改写前一代 Session 的有序引用。
  */
 export interface BlockAppendedPayload {
   readonly blockId: string;

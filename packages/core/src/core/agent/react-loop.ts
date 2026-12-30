@@ -1,9 +1,9 @@
 /**
  * ReAct 循环执行器（BasicAgent 驱动）
  *
- * 循环编排（步循环、中断检查、空响应重试、截断判定、注入触发点、完成前
- * 检查、错误路径与预算收尾）由共享内核 `../loop/kernel.ts` 承担。本类实现
- * 内核的能力端口，把 BasicAgent 侧的语义接到内核上：
+ * 轮次循环的编排在共享内核 `../loop/kernel.ts`；本类是该内核对 BasicAgent 侧
+ * 的驱动实现（另一驱动是 `../thread-owned/host.ts` 的 ThreadHost）。本类不自行
+ * 编排步循环，只实现内核的能力端口，把 BasicAgent 侧的语义接到内核上：
  *
  * - Context 写入（assistant / tool / 错误消息）与 DebugHub 推送；
  * - 工具批执行（共享批次策略 + 工具调用改写应用）；
@@ -55,7 +55,8 @@ const DRAIN_TRIGGER_LABELS: Record<LoopDrainTrigger, string> = {
 };
 
 /**
- * ReAct 循环执行器类
+ * BasicAgent 驱动类：实现 `LoopPorts` 端口并调用 `runLoop`，把 BasicAgent 的
+ * 消息写入、工具批执行、队列注入、checkpoint 与正向钩子语义接到共享内核。
  */
 export class ReActLoopRunner {
   private hooksRegistry: HooksRegistry;

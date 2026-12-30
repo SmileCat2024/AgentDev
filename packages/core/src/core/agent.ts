@@ -7,7 +7,7 @@
  * - 生命周期钩子移至 agent/lifecycle-hooks.ts（使用 Mixin 模式）
  * - 模板解析器移至 agent/template-resolver.ts
  * - 工具执行器移至 agent/tool-executor.ts
- * - ReAct 循环移至 agent/react-loop.ts
+ * - 轮次循环编排在 core/loop/kernel.ts，本 Agent 经 agent/react-loop.ts 的驱动接入
  */
 
 import type { AgentConfig, Message, HookInspectorSnapshot, UsageInfo, ModelUsageKey, AgentOverviewSnapshot, ImageInput, LLMMeta, ModelPresetResolver, CallTurnOptions, TurnKind, InputReceiptIdentity, LLMRequestTiming } from './types.js';

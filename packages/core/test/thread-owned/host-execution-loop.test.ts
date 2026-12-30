@@ -1,5 +1,5 @@
 /**
- * ThreadHost 执行循环与原 Agent 的对照回归（真实 ThreadHost / store / 确定性脚本 LLM）。
+ * ThreadHost 驱动单侧锁定：真实 ThreadHost / store / 确定性脚本 LLM 下的执行循环回归。
  *
  * 覆盖：
  * - 多工具结果：exclusive 批次整批拒绝、parallelizable 并发且结果按原始顺序落块与交付；
@@ -729,7 +729,7 @@ describe('ThreadHost execution loop parity', () => {
       },
     ]);
     const feature = new HookFeature('exec-pending-inputs');
-    // 本条验证 runPendingInputs 逐条按顺序消费的旧串行契约：显式关闭步边界注入。
+    // 本条验证 runPendingInputs 逐条按顺序消费的串行契约：显式关闭步边界注入。
     const host = await assembleHost(store, threadId, feature, llm, {
       injectPendingInputs: false,
     });

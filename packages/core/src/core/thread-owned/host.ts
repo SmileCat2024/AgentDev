@@ -7,7 +7,8 @@
  * - 把装配内容写成 Core 的 `CompositionRevision` 四维身份；
  * - 由 Thread 事实账本驱动输入接纳/消费、模型决策回指、工具三态、影响行为的
  *   Hook 关联与 Feature 状态版本捕获/恢复；
- * - 全程不依赖旧 `AgentSession`、`FileSessionStore`、`WorkThread` 或旧快照格式。
+ * - 全程不依赖 0.2.x `AgentSession`、`FileSessionStore`、`WorkThread` 持久化路径
+ *   或 0.2.x 会话快照格式。
  *
  * 外部网络平台（模型 API、平台网关、远端 MCP）由调用方传入确定性替身；本模块
  * 只消费 `LLMClient`、真实 Feature 与 Core 公共契约。
@@ -496,8 +497,9 @@ function cloneMessage(message: Message): Message {
 
 /**
  * 模型请求/工作上下文消息的 wire 形状：块消息正文持久化了展示用时间锚
- * timestamp，但旧版时间锚只存在于 enriched 侧、wire Message 不带时间；进入
- * 模型请求与工作 Context 前剥离，保持与旧版 wire 形状一致（其余字段沿用块正文）。
+ * timestamp，但 0.2.x 会话快照格式只在 enriched 侧保存消息时间、wire Message
+ * 不带时间；进入模型请求与工作 Context 前剥离，保持与持久化 Message 的 wire
+ * 形状一致（其余字段沿用块正文）。
  */
 function toWireMessages(messages: readonly Message[]): Message[] {
   return messages.map((message) => {
@@ -512,9 +514,9 @@ function messageToBlockMessage(message: Message): BlockMessage {
 }
 
 /**
- * 块消息持久化的发生时刻（毫秒）：旧版会话快照把消息时间锚存在 enriched
- * 侧；Thread-Owned 账本事实包络本身不带时间字段，消息块正文是唯一可持久化
- * 承载点（BlockMessage 允许附加 JSON 字段；已带合法 timestamp 的调用方值原样保留）。
+ * 块消息持久化的发生时刻（毫秒）：0.2.x 会话快照格式把消息时间锚存在
+ * enriched 侧；Thread-Owned 账本事实包络本身不带时间字段，消息块正文是唯一
+ * 可持久化承载点（BlockMessage 允许附加 JSON 字段；已带合法 timestamp 的调用方值原样保留）。
  */
 function blockMessageWithTimestamp(message: BlockMessage, now: number): BlockMessage {
   const existing = (message as { timestamp?: unknown }).timestamp;
@@ -872,7 +874,7 @@ export interface ThreadHostTemplateEntry {
   readonly rel: string;
 }
 
-/** 工具模板加载所需窄查询：宿主资源根与模板条目（与旧 Viewer 注册载荷同形）。 */
+/** 工具模板加载所需窄查询：宿主资源根与模板条目（与 0.2.x Viewer 注册载荷同形）。 */
 export interface ThreadHostTemplateSnapshot {
   readonly resourceRoots: readonly string[];
   readonly entries: Readonly<Record<string, ThreadHostTemplateEntry>>;
@@ -898,7 +900,7 @@ export interface ThreadHostOptions {
    * 输入并注入当前回合（user → user 消息、reminder → 带 source 的 system 消息、
    * resume → 消费即弃），使其在下一次模型请求可见；outcome 带
    * consumedInputIds / consumedSourceRefs。关闭时保持「一次 runInput 只消费
-   * 一条输入」的旧契约。
+   * 一条输入」的既有契约。
    */
   readonly injectPendingInputs?: boolean;
   /**
@@ -1033,17 +1035,17 @@ export class ThreadHostAgentFacade {
     return this.host.getFeature<T>(name);
   }
 
-  /** 宿主当前上下文（同旧 `Agent.getContext()`）。 */
+  /** 宿主当前上下文（与 BasicAgent 的 `getContext()` 同名查询口）。 */
   getContext(): Context {
     return this.host.getContext();
   }
 
-  /** 宿主当前 LLMClient（同旧 `Agent.llm`，供 context-guard 包装 `llm.chat`）。 */
+  /** 宿主当前 LLMClient（与 BasicAgent 的 `llm` 同名查询口，供 context-guard 包装 `llm.chat`）。 */
   get llm(): LLMClient | undefined {
     return this.host.getLLM();
   }
 
-  /** 旧语义 call 序号：初始 -1，首个 call 为 0 并在该 call 内保持，结束后保留最近值。 */
+  /** 与 BasicAgent 同语义的 call 序号：初始 -1，首个 call 为 0 并在该 call 内保持，结束后保留最近值。 */
   get _callIndex(): number {
     return this.host.getCallIndex();
   }
@@ -1327,12 +1329,12 @@ export class ThreadHost {
     return this.configValue;
   }
 
-  /** 当前 LLMClient（与旧 `Agent.llm` 对齐的查询口）。 */
+  /** 当前 LLMClient（与 BasicAgent 的 `llm` 对齐的查询口）。 */
   getLLM(): LLMClient | undefined {
     return this.llm;
   }
 
-  /** 旧语义 call 序号：初始 -1，首个 call 为 0，结束后保留最近值。 */
+  /** 与 BasicAgent 同语义的 call 序号：初始 -1，首个 call 为 0，结束后保留最近值。 */
   getCallIndex(): number {
     return this.callCounter - 1;
   }
@@ -1401,7 +1403,7 @@ export class ThreadHost {
     return this.currentTurnId;
   }
 
-  /** 最新实时执行状态快照（与旧 Agent 同名查询口）。 */
+  /** 最新实时执行状态快照（与 BasicAgent 同名查询口）。 */
   readExecutionStatus(): ExecutionStatusSnapshot {
     return this.executionStatus.read(this.runtimeInstanceId);
   }
@@ -1416,12 +1418,12 @@ export class ThreadHost {
     return this.observationScope();
   }
 
-  /** 当前实例累计用量统计（与旧 Agent 同名查询口）。 */
+  /** 当前实例累计用量统计（与 BasicAgent 同名查询口）。 */
   getUsage(): UsageStats {
     return this.usageStats;
   }
 
-  /** 最近一次经 runInput 落定的 outcome（与旧 Agent 同名查询口）。 */
+  /** 最近一次经 runInput 落定的 outcome（与 BasicAgent 同名查询口）。 */
   getLastCallOutcome(): ThreadHostCallOutcome | null {
     return this.lastCallOutcome ? { ...this.lastCallOutcome } : null;
   }
@@ -1504,7 +1506,7 @@ export class ThreadHost {
    * 或并发过渡一律以 `host_busy` 拒绝。校验拒绝不改动任何宿主状态也不关闭消费。
    * 切换成功后 Context、runtime/composition 绑定、observer scope 与会话级计数
    * 一并切换，并调用 `onSessionBound` 生效点（含 from/to/mode）；对同一已生效
-   * 绑定重复调用返回 `unchanged` 且不重复通知。切换中的意外失败恢复旧内存状态、
+   * 绑定重复调用返回 `unchanged` 且不重复通知。切换中的意外失败恢复原内存状态、
    * 关闭后续消费（不回滚已提交 head），由 `consumption_closed` 显式拒绝。
    */
   async transitionSession(
@@ -1771,7 +1773,7 @@ export class ThreadHost {
     });
   }
 
-  /** Capability 清单快照（宿主命令/技能菜单消费；与旧 Agent 同签名）。 */
+  /** Capability 清单快照（宿主命令/技能菜单消费；与 BasicAgent 同签名）。 */
   async getCapabilitySnapshot(
     filter?: { readonly entryPoint?: CapabilityEntryPoint },
   ): Promise<CapabilitySnapshot[]> {
@@ -1779,7 +1781,7 @@ export class ThreadHost {
     return this.capabilities.list(filter);
   }
 
-  /** 调用已注册 capability 命令（与旧 Agent 同语义的 entryPoints 契约检查）。 */
+  /** 调用已注册 capability 命令（与 BasicAgent 同语义的 entryPoints 契约检查）。 */
   async invokeCapability(
     ref: string,
     args: Record<string, unknown>,
@@ -1843,7 +1845,7 @@ export class ThreadHost {
   }
 
   /**
-   * 运行中插话/步边界元数据派发入口（与旧 Agent 的 dispatchTurnMetadata 同形）。
+   * 运行中插话/步边界元数据派发入口（与 BasicAgent 的 dispatchTurnMetadata 同形）。
    *
    * 消费入口互斥：call 边界的 metadata 只经 CallStartContext.metadata 交 Feature
    * 自取（本方法不会在 runInput 的 call 边界自动调用），消费方不会重复收到。
@@ -1927,7 +1929,7 @@ export class ThreadHost {
 
   /**
    * 工具模板加载窄查询：Feature 包资源根与模板名 → 根内相对路径。
-   * 与旧 Viewer 注册的资源条目形状一致，供宿主把模板映射为可加载 URL。
+   * 与 0.2.x Viewer 注册的资源条目形状一致，供宿主把模板映射为可加载 URL。
    */
   getTemplateSnapshot(): ThreadHostTemplateSnapshot {
     const resourceRoots: string[] = [];
@@ -1987,7 +1989,7 @@ export class ThreadHost {
     return Object.freeze(this.hooksRegistry.getSnapshot());
   }
 
-  /** 观测窄查询：Feature / Hook / 工具面板快照（与旧 HookInspectorSnapshot 同形）。 */
+  /** 观测窄查询：Feature / Hook / 工具面板快照（与 `HookInspectorSnapshot` 同形）。 */
   getHookInspectorSnapshot(): HookInspectorSnapshot {
     const hookGroups = this.hooksRegistry.getSnapshot();
     const hookCountByFeature = new Map<string, number>();
@@ -2737,9 +2739,9 @@ export class ThreadHost {
       turnInterrupted: false,
     };
     const observe = (notification: Notification): void => {
-      // 执行状态消费未节流原始序列（与旧 beginSegment().observe 一致）
+      // 执行状态消费未节流原始序列（与 BasicAgent 的 beginSegment().observe 一致）
       observation.segment?.observe(notification);
-      // onNotification 按旧 DebugHub 口径节流后投递
+      // onNotification 按 DebugHub 口径节流后投递
       if (passNotificationThrottle(notification, observation.throttle)) {
         this.deliverObserverNotification(notification);
       }
@@ -2905,8 +2907,8 @@ export class ThreadHost {
       turnId = this.makeId('turn');
       this.currentTurnId = turnId;
       this.facade.setCurrentInput(pending.text);
-      // 随本条输入流动的能力激活先于 CallStart 反向钩子与用户消息落位（旧
-      // Agent 同序）；贡献进入 pendingContributions，随后与 CallStart 贡献一并落块。
+      // 随本条输入流动的能力激活先于 CallStart 反向钩子与用户消息落位
+      // （BasicAgent 同序）；贡献进入 pendingContributions，随后与 CallStart 贡献一并落块。
       if (activations !== undefined && activations.length > 0) {
         await this.dispatchFeatureActivations(activations, 'input-activation');
       }
@@ -3083,7 +3085,7 @@ export class ThreadHost {
    * 消息身份契约：重建是同一工作上下文内的副本同步，不是新会话。与当前
    * 内容相同的已存在消息必须保留其 enriched 身份（id / sequence / timestamp
    * 等），只有真正新增的消息才从单调分配器领取新序号。否则每轮多次
-   * syncWorkingContext 都会把旧消息重新丰富化，导致 user sequence 漂移、
+   * syncWorkingContext 都会把已有消息重新丰富化，导致 user sequence 漂移、
    * 依赖稳定消息身份的 Feature 把同一轮误判为新输入。
    */
   private restoreWorkingContext(messages: readonly Message[]): void {
@@ -3184,7 +3186,7 @@ export class ThreadHost {
             return { fact: null, message: existing.message };
           }
           // 稳定块身份已存在但被显式编排从当前 Session 省略：只追加引用，
-          // 不重复创建块，也不改写旧 Session 的只读有序引用。
+          // 不重复创建块，也不改写前一代 Session 的只读有序引用。
           const appendMeta = this.nextMeta('block.append');
           const appended = await this.store.commit({
             threadId: this.threadId,
@@ -3335,7 +3337,7 @@ export class ThreadHost {
   /**
    * 反向恢复窗口：consume 已成立但输入正文贡献块从未提交（或未被当前
    * Session 引用）。在非冻结的当前 head 上为每条已消费输入补齐稳定块引用，
-   * 使下一次请求恢复该输入且重启后不重复；旧 Session 保持只读，不越权补写。
+   * 使下一次请求恢复该输入且重启后不重复；前一代 Session 保持只读，不越权补写。
    */
   private async repairConsumedInputContributions(factSink: EventEnvelope[]): Promise<void> {
     const prefix = await this.store.readCommittedPrefix(this.threadId);
@@ -3680,7 +3682,7 @@ export class ThreadHost {
       });
     }
 
-    // 与旧 Agent 同源：初始化各 Feature 前收集自带 skills 并注入 SkillFeature。
+    // 与 BasicAgent 同源：初始化各 Feature 前收集自带 skills 并注入 SkillFeature。
     const skillFeature = this.features.get('skill') as unknown as
       | { addFeatureSkills?: (skills: SkillMetadata[]) => void }
       | undefined;
@@ -3806,7 +3808,7 @@ export class ThreadHost {
       },
       dataSourceRegistry: this.dataSourceRegistry as DataSourceRegistryType,
       modelControl: this.getModelControl(),
-      // ThreadHost 永不回落到 DebugHub/Viewer 旧链路：未注入时给出明确拒绝 handler。
+      // ThreadHost 永不回落到 DebugHub/Viewer 回退链路：未注入时给出明确拒绝 handler。
       requestUserInput:
         this.options.requestUserInput ??
         (async (_request: UserInputRequest, _timeout?: number): Promise<UserInputResponse> => {
@@ -4023,14 +4025,14 @@ export class ThreadHost {
         facts.push(consume.fact);
         consumedInputIds.push(candidate);
         // 随注入项流动的能力激活与 metadata（消费入口与 call 边界互斥：注入项
-        // 没有 CallStart，旧插话路径同源在此派发）。
+        // 没有 CallStart，BasicAgent 插话路径同源在此派发）。
         if (split.activations !== undefined && split.activations.length > 0) {
           await this.dispatchFeatureActivations(split.activations, 'input-activation');
         }
         if (Object.keys(metadata).length > 0) {
           await this.dispatchTurnMetadata(metadata);
         }
-        // 激活/元数据产生的贡献先落块，再落本条输入消息（旧插话路径同序）。
+        // 激活/元数据产生的贡献先落块，再落本条输入消息（BasicAgent 插话路径同序）。
         if (this.pendingContributions.length > 0) {
           await this.flushPendingContributions({ factSink: facts });
         }
@@ -5603,7 +5605,7 @@ export class ThreadHost {
             view.status === 'migration_failed' ||
             view.status === 'stateless')
         ) {
-          // 正常 Session 接续不重建 Feature 实例，业务内存连续，但旧 live 视图
+          // 正常 Session 接续不重建 Feature 实例，业务内存连续，但前一代 live 视图
           // 因 head 改变按契约派生为 unproven(context_changed)；此时允许下一次
           // 自动捕获在新 Session 下显式记录新的状态版本。其它 unproven/恢复
           // 失败仍不得把缺失的连续性伪装成 live，必须由宿主显式收敛。

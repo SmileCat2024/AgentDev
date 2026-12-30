@@ -3,7 +3,7 @@
  *
  * 仅暴露新内核需要的最小事件边界、Session succession、Runtime 恢复、
  * 工具三态、Feature 状态与装配历史、Binding、分支谱系与游标对账接口、
- * 校验与派生投影；不接入旧运行路径。
+ * 校验与派生投影；不接入 0.2.x AgentSession / WorkThread 持久化路径。
  */
 
 export {

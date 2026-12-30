@@ -15,7 +15,7 @@
  * - `ToolSideEffectAdapter`：外部副作用适配接口，提供稳定幂等键与核对证据；
  *   Core 自己从不读取或猜测外部副作用。
  *
- * 本模块不改写旧 AgentSession / WorkThread 运行路径。
+ * 本模块不改写 0.2.x AgentSession / WorkThread 持久化路径。
  */
 
 import {

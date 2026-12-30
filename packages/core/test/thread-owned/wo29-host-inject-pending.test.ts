@@ -1,14 +1,14 @@
 /**
  * WO-29 / D-11：ThreadHost 步边界注入 pending 输入（`injectPendingInputs`）。
  *
- * 对齐旧 react-loop 的 drainQueuedInputs/_drainAndInjectQueuedInputs：
+ * 与 BasicAgent 驱动同语义的 drainQueuedInputs/_drainAndInjectQueuedInputs：
  * - 多步工具循环期间到达的 user 输入 / reminder 在下一步模型请求可见；
- * - 成功收尾前的注入（旧「队列检查」）不结束回合、继续同一回合；
+ * - 成功收尾前的注入（驱动「队列检查」时机）不结束回合、继续同一回合；
  * - reminder 落带 source 的 system 消息，user 落 user 消息；resume 消费即弃；
  * - 注入项记 input.consumed(consumedByInputId) + block.committed(input:<id>)
  *   并随本回合 outcome 带 consumedInputIds / consumedSourceRefs；
  * - PreCallStart Deny 保持 pending 且不阻塞后续候选；取消/中断不注入；
- * - 默认开启（不传 `injectPendingInputs`）；显式传 `false` 时保持旧契约
+ * - 默认开启（不传 `injectPendingInputs`）；显式传 `false` 时保持延迟消费契约
  *   （pending 输入等当前回合结束后由下一轮消费）。
  */
 
@@ -680,7 +680,7 @@ describe('WO-29 ThreadHost step-boundary pending input injection', () => {
     }
   });
 
-  it('W37-R3 模型错误后按旧语义 drain 注入并继续同一 call', async () => {
+  it('W37-R3 模型错误后按与 BasicAgent 驱动同语义的 drain 注入并继续同一 call', async () => {
     const root = await freshRoot();
     const store = openJsonlThreadStore({ rootDir: root });
     const threadId = 'wo29-error-inject';
@@ -727,7 +727,7 @@ describe('WO-29 ThreadHost step-boundary pending input injection', () => {
     }
   });
 
-  it('W37-R3 无正文截断后按旧语义 drain 注入并继续同一 call', async () => {
+  it('W37-R3 无正文截断后按与 BasicAgent 驱动同语义的 drain 注入并继续同一 call', async () => {
     const root = await freshRoot();
     const store = openJsonlThreadStore({ rootDir: root });
     const threadId = 'wo29-truncated-empty-inject';
@@ -766,7 +766,7 @@ describe('WO-29 ThreadHost step-boundary pending input injection', () => {
     }
   });
 
-  it('W37-R3 长度截断未继续后按旧语义 drain 注入并继续同一 call', async () => {
+  it('W37-R3 长度截断未继续后按与 BasicAgent 驱动同语义的 drain 注入并继续同一 call', async () => {
     const root = await freshRoot();
     const store = openJsonlThreadStore({ rootDir: root });
     const threadId = 'wo29-truncated-body-inject';

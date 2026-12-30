@@ -9,7 +9,7 @@
  * - 状态：是否实现 captureState / restoreState；
  * - 错误边界：结构化错误码，不吞掉装配与初始化失败。
  *
- * 本模块不依赖旧 `AgentSession`、`FileSessionStore` 或 `WorkThread`。
+ * 本模块不依赖 0.2.x `AgentSession`、`FileSessionStore` 或 `WorkThread` 持久化路径。
  */
 
 import { createHash } from 'node:crypto';
@@ -93,7 +93,7 @@ export interface OfficialHookDeclaration {
   readonly role?: GuardRole;
 }
 
-/** 单个官方 Feature 的运行时声明快照（可逐项核销，不依赖旧 Agent）。 */
+/** 单个官方 Feature 的运行时声明快照（可逐项核销，不依赖 `Agent` 运行实例）。 */
 export interface OfficialFeatureDeclaration {
   readonly featureName: string;
   readonly packageName: string | null;

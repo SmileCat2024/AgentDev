@@ -11,8 +11,8 @@
  * - 模型决策回指当时的 CompositionRevision 与 Feature 状态版本；
  * - 影响行为的 Hook 结果关联具体决策或工具调用，纯观察 Hook 不落事实。
  *
- * 读取面全部从已提交事实前缀重建，不写入快照缓存；本模块不改写旧 AgentSession /
- * WorkThread 运行路径。
+ * 读取面全部从已提交事实前缀重建，不写入快照缓存；本模块不改写 0.2.x AgentSession /
+ * WorkThread 持久化路径。
  */
 
 import {

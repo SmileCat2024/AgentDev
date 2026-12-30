@@ -17,7 +17,7 @@
 
 - `packages/core/test/thread-owned/wo20-parity-harness.ts`：`ScriptedLLM`、`ParityFeature`（echo / fail_tool 工具 + `ToolResultTransform` + `TurnInterrupted` 观察 + StepFinish guard）、旧 Agent 侧采集器（`subscribeSessionEvents` + `DebugHub` spy + `ExecutionStatus` 发布 spy）、新 ThreadHost 侧 observer 采集器、归一化函数。
 - `packages/core/test/thread-owned/wo20-observation-parity.test.ts`：场景 1–7 的两侧对等性断言，`afterAll` 打印逐通道矩阵。
-- `packages/core/test/thread-owned/wo20-new-side-observation.test.ts`：场景 8（observer 抛错隔离）与场景 9（session succession / runtime recovery 的 scope、旧 Session 只读）。
+- `packages/core/test/thread-owned/wo20-thread-host-observation.test.ts`：场景 8（observer 抛错隔离）与场景 9（session succession / runtime recovery 的 scope、前一代 Session 只读）。
 
 ## 3. 场景对照矩阵（摘要）
 
@@ -51,7 +51,7 @@
 
 | 命令 | 结果 |
 |---|---|
-| `npx vitest run test/thread-owned/wo20-observation-parity.test.ts test/thread-owned/wo20-new-side-observation.test.ts --maxWorkers=1` | 2 文件 / 10 项通过 |
+| `npx vitest run test/thread-owned/wo20-observation-parity.test.ts test/thread-owned/wo20-thread-host-observation.test.ts --maxWorkers=1` | 2 文件 / 10 项通过 |
 | wo17–wo20 定向 5 文件 | 31 项通过 |
 | 旧相关 session-events / notification / notification-isolation / usage 4 文件 | 95 项通过 |
 | `THREAD_OWNED_MAX_WORKERS=4 npm run test:thread-owned:controlled` | 36 文件 / 190 项通过（首轮有一项无关随机分支未命中，单独及全量重跑通过） |

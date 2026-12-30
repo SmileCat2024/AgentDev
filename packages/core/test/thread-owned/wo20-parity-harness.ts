@@ -1,15 +1,17 @@
 /**
- * WO-20：旧 Agent / ThreadHost 观测面对等性 harness。
+ * WO-20：BasicAgent 驱动 / ThreadHost 驱动观测面对等性 harness。
  *
- * 同一份确定性脚本（`ScriptedLLM` + 同一套工具 Feature）分别驱动：
- * - 旧一侧：`LegacyParityAgent`（`Agent` 子类，仅用于把 `debugHub` 替换为
- *   只读采集替身），通过 `subscribeSessionEvents` 采集会话事件、通过
+ * 两个驱动接入同一循环内核（`core/loop/kernel.ts`），共享同一份确定性脚本
+ * （`ScriptedLLM` + 同一套工具 Feature），断言步序列与观测面语义字段一致；
+ * B 类用例（`wo20-convergence-differences.test.ts`）锁定驱动固有差异。两侧驱动：
+ * - BasicAgent 驱动：`BasicAgentParityDriver`（`Agent` 子类，仅用于把 `debugHub`
+ *   替换为只读采集替身），通过 `subscribeSessionEvents` 采集会话事件、通过
  *   `DebugHub.prototype.pushNotification` spy 采集节流后的通知、
  *   通过 `ExecutionStatus.publishExecutionStatus` 采集执行状态快照；
- * - 新一侧：`assembleThreadHost` + 实例 observer 采集通知 / 会话事件 / 执行状态。
+ * - ThreadHost 驱动：`assembleThreadHost` + 实例 observer 采集通知 / 会话事件 / 执行状态。
  *
  * 归一化只剥离环境相关字段（timestamp、id、耗时、runtimeInstanceId、agentId 等），
- * 保留事件 type 顺序与语义字段。已知差异在各场景测试注释与对照矩阵中显式记录。
+ * 保留事件 type 顺序与语义字段。驱动固有差异在各场景测试注释与对照矩阵中显式记录。
  */
 
 import { vi } from 'vitest';
@@ -127,7 +129,7 @@ export class ParityFeature implements AgentFeature {
     ];
   }
 
-  /** 场景 6：工具执行结束后的 StepFinish guard 触发取消（旧侧 interrupt / 新侧 AbortSignal）。 */
+  /** 场景 6：工具执行结束后的 StepFinish guard 触发取消（BasicAgent 驱动 interrupt / ThreadHost 驱动 AbortSignal）。 */
   guardStepFinish(context: { toolCallsCount?: number }): DecisionResult {
     if (
       this.options.cancelAfterTools === true
@@ -169,7 +171,7 @@ export class ParityFeature implements AgentFeature {
   }
 }
 
-export interface LegacyObservation {
+export interface BasicAgentObservation {
   notifications: Notification[];
   statuses: ExecutionStatusSnapshot[];
   sessionEvents: SessionEvent[];
@@ -178,14 +180,14 @@ export interface LegacyObservation {
   executionStatus?: ExecutionStatusSnapshot;
 }
 
-export interface LegacySession {
+export interface BasicAgentSession {
   readonly agent: Agent;
-  readonly recorded: LegacyObservation;
+  readonly recorded: BasicAgentObservation;
   call(input: string, options?: { source?: string; sourceRef?: string; kind?: string }): Promise<CallOutcome>;
   finish(): Promise<void>;
 }
 
-class LegacyParityAgent extends Agent {
+class BasicAgentParityDriver extends Agent {
   attachRecordingDebugHub(hub: {
     pushNotification(agentId: string, notification: Notification): void;
     publishExecutionStatus(agentId: string): void;
@@ -195,22 +197,22 @@ class LegacyParityAgent extends Agent {
 }
 
 /**
- * 创建旧 Agent 采集会话。
+ * 创建 BasicAgent 驱动采集会话。
  *
  * 注意：`emitNotification` 走 `DebugHub.getInstance().pushNotification`（非实例
  * `agent.debugHub`），因此通知 spy 装在 `DebugHub.prototype.pushNotification`；
  * `ExecutionStatus` 的持久化/完成回调走实例 `agent.debugHub`，由采集替身接收。
  */
-export async function createLegacySession(input: {
+export async function createBasicAgentSession(input: {
   readonly feature: AgentFeature;
   readonly llm: LLMClient;
   readonly maxTurns?: number;
-}): Promise<LegacySession> {
-  const recorded: LegacyObservation = { notifications: [], statuses: [], sessionEvents: [] };
-  const agent = new LegacyParityAgent({
+}): Promise<BasicAgentSession> {
+  const recorded: BasicAgentObservation = { notifications: [], statuses: [], sessionEvents: [] };
+  const agent = new BasicAgentParityDriver({
     llm: input.llm,
     maxTurns: input.maxTurns ?? 8,
-    name: 'wo20-legacy',
+    name: 'wo20-basic-agent',
   });
   agent.use(input.feature);
 
@@ -493,7 +495,7 @@ export function normalizeCallOutcomeLike(
   return options.transformOutcome ? options.transformOutcome(normalized) : normalized;
 }
 
-export function normalizeLegacyOutcome(
+export function normalizeBasicAgentOutcome(
   outcome: CallOutcome | null,
   options: NormalizeOutcomeOptions = {},
 ): unknown {
@@ -710,7 +712,7 @@ export function normalizeExecutionStatus(
   return options.transformStatusSnapshot ? options.transformStatusSnapshot(normalized) : normalized;
 }
 
-/** 通知对照前剥离新侧 observe 流独有、旧 DebugHub 通道不接收的请求生命周期通知。 */
+/** 通知对照前剥离 ThreadHost 驱动 observe 流独有、BasicAgent 驱动 DebugHub 通道不接收的请求生命周期通知。 */
 export function stripRequestLifecycleNotifications(sequence: readonly unknown[]): unknown[] {
   return sequence.filter((entry) => {
     const type = (entry as { type?: string }).type;
@@ -720,8 +722,8 @@ export function stripRequestLifecycleNotifications(sequence: readonly unknown[])
 
 /**
  * 剥离 ThreadHost 托管执行轮在 segment 收尾时发布的额外 `processing` 快照
- * （`segmentActive:false`，紧邻终态快照之前）。独立旧 Agent.onCall 未托管时
- * segment.finish 直接进终态，不发布这条收尾快照。
+ * （`segmentActive:false`，紧邻终态快照之前）。独立 BasicAgent 驱动（`Agent.onCall`）
+ * 未托管时 segment.finish 直接进终态，不发布这条收尾快照。
  */
 export function stripManagedSegmentCloseSnapshots(sequence: readonly unknown[]): {
   kept: unknown[];
@@ -751,7 +753,7 @@ export function stripManagedSegmentCloseSnapshots(sequence: readonly unknown[]):
 
 // ========== 步边界注入 / 收敛差分扩展 ==========
 
-export interface LegacyQueuedInputItem {
+export interface BasicAgentQueuedInputItem {
   readonly text: string;
   readonly kind?: 'user' | 'reminder' | 'resume';
   readonly source?: string;
@@ -759,19 +761,19 @@ export interface LegacyQueuedInputItem {
   readonly metadata?: Record<string, unknown>;
 }
 
-export interface LegacyQueueDriver {
-  enqueue(item: LegacyQueuedInputItem): void;
+export interface BasicAgentQueueDriver {
+  enqueue(item: BasicAgentQueuedInputItem): void;
   readonly pending: number;
   readonly requests: string[];
   restore(): void;
 }
 
 /**
- * 模拟旧侧 ViewerWorker 队列 HTTP 面：旧 react-loop 经由
+ * 模拟 BasicAgent 驱动侧的 ViewerWorker 队列 HTTP 面：BasicAgent 驱动经由
  * `fetch(.../dequeue-input)` 逐项拉取排队输入。空队列返回 `{ input: null }`。
  */
-export function installLegacyQueuedInputFetch(): LegacyQueueDriver {
-  const mailbox: LegacyQueuedInputItem[] = [];
+export function installBasicAgentQueuedInputFetch(): BasicAgentQueueDriver {
+  const mailbox: BasicAgentQueuedInputItem[] = [];
   const requests: string[] = [];
   vi.stubGlobal('fetch', async (url: unknown) => {
     const target = String(url);
@@ -907,7 +909,7 @@ export class LoopParityFeature implements AgentFeature {
   }
 }
 
-export type ParitySide = 'legacy' | 'host';
+export type ParitySide = 'basic-agent' | 'thread-host';
 
 export interface ParityInjectionItem {
   readonly text: string;
@@ -923,15 +925,15 @@ export interface ParitySideContext {
   inject(item: ParityInjectionItem): Promise<void>;
   cancel(): void;
   host?: HostSession;
-  legacySession?: LegacySession;
-  queue: LegacyQueueDriver;
+  basicAgentSession?: BasicAgentSession;
+  queue: BasicAgentQueueDriver;
 }
 
 export interface ParityScenarioSpec<TFeature extends AgentFeature = AgentFeature> {
   readonly name: string;
   readonly prompt: string;
   readonly maxSteps?: number;
-  readonly legacyCallOptions?: {
+  readonly basicAgentCallOptions?: {
     readonly source?: string;
     readonly sourceRef?: string;
     readonly kind?: string;
@@ -949,10 +951,10 @@ export interface ParityScenarioSpec<TFeature extends AgentFeature = AgentFeature
   readonly usesAbortSignal?: boolean;
   readonly makeFeature: (side: ParitySide, ctx: ParitySideContext) => TFeature;
   readonly makeLlm: (side: ParitySide, ctx: ParitySideContext) => LLMClient;
-  readonly setupLegacy?: (session: LegacySession, ctx: ParitySideContext) => void | Promise<void>;
+  readonly setupBasicAgent?: (session: BasicAgentSession, ctx: ParitySideContext) => void | Promise<void>;
   readonly setupHost?: (session: HostSession, ctx: ParitySideContext) => void | Promise<void>;
-  readonly inspectLegacy?: (
-    session: LegacySession,
+  readonly inspectBasicAgent?: (
+    session: BasicAgentSession,
     ctx: ParitySideContext,
     outcome: CallOutcome | undefined,
   ) => void;
@@ -971,25 +973,25 @@ export interface ParityScenarioSideResult<TOutcome, TFeature extends AgentFeatur
   readonly sessionEvents: SessionEvent[];
   readonly notifications: Notification[];
   readonly pendingInputIds?: string[];
-  readonly queue: LegacyQueueDriver;
+  readonly queue: BasicAgentQueueDriver;
 }
 
 export interface ParityScenarioResult<TFeature extends AgentFeature = AgentFeature> {
-  readonly legacy: ParityScenarioSideResult<CallOutcome, TFeature>;
+  readonly basicAgent: ParityScenarioSideResult<CallOutcome, TFeature>;
   readonly host: ParityScenarioSideResult<ThreadHostCallOutcome, TFeature>;
 }
 
 /**
- * 同一场景脚本分别驱动旧 Agent（`LegacyParityAgent`，队列经 fetch 替身）与
- * ThreadHost（`assembleThreadHost`，队列经 `acceptInput`），返回两侧原始观测。
+ * 同一场景脚本分别驱动 BasicAgent 驱动（`BasicAgentParityDriver`，队列经 fetch 替身）与
+ * ThreadHost 驱动（`assembleThreadHost`，队列经 `acceptInput`），返回两侧原始观测。
  */
 export async function runParityScenario<TFeature extends AgentFeature>(
   spec: ParityScenarioSpec<TFeature>,
 ): Promise<ParityScenarioResult<TFeature>> {
-  const queue = installLegacyQueuedInputFetch();
-  let legacySession: LegacySession | undefined;
-  const legacyCtx: ParitySideContext = {
-    side: 'legacy',
+  const queue = installBasicAgentQueuedInputFetch();
+  let basicAgentSession: BasicAgentSession | undefined;
+  const basicAgentCtx: ParitySideContext = {
+    side: 'basic-agent',
     queue,
     async inject(item) {
       queue.enqueue({
@@ -1001,41 +1003,41 @@ export async function runParityScenario<TFeature extends AgentFeature>(
       });
     },
     cancel() {
-      legacySession?.agent.interrupt();
+      basicAgentSession?.agent.interrupt();
     },
   };
-  const legacyFeature = spec.makeFeature('legacy', legacyCtx);
-  const legacyLlm = spec.makeLlm('legacy', legacyCtx);
-  legacySession = await createLegacySession({
-    feature: legacyFeature,
-    llm: legacyLlm,
+  const basicAgentFeature = spec.makeFeature('basic-agent', basicAgentCtx);
+  const basicAgentLlm = spec.makeLlm('basic-agent', basicAgentCtx);
+  basicAgentSession = await createBasicAgentSession({
+    feature: basicAgentFeature,
+    llm: basicAgentLlm,
     maxTurns: spec.maxSteps,
   });
-  legacyCtx.legacySession = legacySession;
-  let legacyOutcome: CallOutcome | undefined;
-  let legacyError: unknown;
+  basicAgentCtx.basicAgentSession = basicAgentSession;
+  let basicAgentOutcome: CallOutcome | undefined;
+  let basicAgentError: unknown;
   try {
-    await spec.setupLegacy?.(legacySession, legacyCtx);
-    legacyOutcome = await legacySession.call(spec.prompt, spec.legacyCallOptions);
-    spec.inspectLegacy?.(legacySession, legacyCtx, legacyOutcome);
+    await spec.setupBasicAgent?.(basicAgentSession, basicAgentCtx);
+    basicAgentOutcome = await basicAgentSession.call(spec.prompt, spec.basicAgentCallOptions);
+    spec.inspectBasicAgent?.(basicAgentSession, basicAgentCtx, basicAgentOutcome);
   } catch (error) {
-    legacyError = error;
+    basicAgentError = error;
   } finally {
     try {
-      await legacySession.finish();
+      await basicAgentSession.finish();
     } finally {
       queue.restore();
     }
   }
-  const legacyEvents = [...legacySession.recorded.sessionEvents];
-  const legacyNotifications = [...legacySession.recorded.notifications];
+  const basicAgentEvents = [...basicAgentSession.recorded.sessionEvents];
+  const basicAgentNotifications = [...basicAgentSession.recorded.notifications];
 
   const env = await createHostEnv();
   let hostSession: HostSession | undefined;
   const controller = spec.usesAbortSignal ? new AbortController() : undefined;
   let hostSeq = 0;
   const hostCtx: ParitySideContext = {
-    side: 'host',
+    side: 'thread-host',
     queue,
     async inject(item) {
       if (!hostSession) throw new Error('host session is not ready');
@@ -1056,8 +1058,8 @@ export async function runParityScenario<TFeature extends AgentFeature>(
       controller?.abort();
     },
   };
-  const hostFeature = spec.makeFeature('host', hostCtx);
-  const hostLlm = spec.makeLlm('host', hostCtx);
+  const hostFeature = spec.makeFeature('thread-host', hostCtx);
+  const hostLlm = spec.makeLlm('thread-host', hostCtx);
   let hostOutcome: ThreadHostCallOutcome | undefined;
   let hostError: unknown;
   let pendingInputIds: string[] = [];
@@ -1103,13 +1105,13 @@ export async function runParityScenario<TFeature extends AgentFeature>(
   }
 
   return {
-    legacy: {
-      outcome: legacyOutcome,
-      ...(legacyError !== undefined ? { error: legacyError } : {}),
-      feature: legacyFeature,
-      llm: legacyLlm,
-      sessionEvents: legacyEvents,
-      notifications: legacyNotifications,
+    basicAgent: {
+      outcome: basicAgentOutcome,
+      ...(basicAgentError !== undefined ? { error: basicAgentError } : {}),
+      feature: basicAgentFeature,
+      llm: basicAgentLlm,
+      sessionEvents: basicAgentEvents,
+      notifications: basicAgentNotifications,
       queue,
     },
     host: {

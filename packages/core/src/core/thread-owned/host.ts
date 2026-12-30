@@ -4023,6 +4023,17 @@ export class ThreadHost {
       }
       return { injected, stopped: false };
     };
+    /**
+     * 错误完成前的步边界注入（旧 react-loop 对「对象结果」的完成前队列检查，
+     * W37-R3）：API 错误、无正文截断、空响应耗尽、长度截断未继续都在旧版走
+     * `typeof stepResult === 'object'` → drain → 有注入则继续同一 call。
+     * 取消/中断（signal 已中止）与 loop 耗尽（limit_reached）不注入。
+     */
+    const drainBeforeErrorFinish = async (): Promise<boolean> => {
+      if (!injectPendingInputs || options.signal?.aborted) return false;
+      const drained = await drainPendingInputsIntoCall();
+      return drained.injected;
+    };
     const cancelNow = async (): Promise<ThreadHostCallOutcome> => {
       await this.dispatchTurnInterrupted({
         observation,
@@ -4054,7 +4065,7 @@ export class ThreadHost {
     };
 
     try {
-      for (let step = 0; step < maxSteps; step += 1) {
+      stepLoop: for (let step = 0; step < maxSteps; step += 1) {
         if (options.signal?.aborted) {
           return cancelNow();
         }
@@ -4138,6 +4149,9 @@ export class ThreadHost {
             const classified = classifyExecutionError(error, {
               fallbackCategory: 'model_request_failed',
             });
+            // 旧版错误对象结果也先 drain：有 pending 输入则注入并继续同一 call
+            // （重试由下一步模型请求自然发生），无注入才按错误收尾。
+            if (await drainBeforeErrorFinish()) continue stepLoop;
             return this.finishCall({
               status: 'error',
               reason: classified.category,
@@ -4189,6 +4203,7 @@ export class ThreadHost {
             response = { ...response, toolCalls: undefined };
             if (isTruncatedWithoutContent(response)) {
               const message = TRUNCATED_WITHOUT_CONTENT_MESSAGE;
+              if (await drainBeforeErrorFinish()) continue stepLoop;
               this.currentTurnId = null;
               return this.finishCall({
                 status: 'error',
@@ -4238,6 +4253,7 @@ export class ThreadHost {
               continue;
             }
             const message = emptyResponseExhaustedMessage(MAX_EMPTY_RESPONSE_RETRIES);
+            if (await drainBeforeErrorFinish()) continue stepLoop;
             this.currentTurnId = null;
             return this.finishCall({
               status: 'error',
@@ -4348,6 +4364,7 @@ export class ThreadHost {
             action: stepFinishResolution.action,
           })) {
             const message = TRUNCATION_NOT_CONTINUED_MESSAGE;
+            if (await drainBeforeErrorFinish()) continue stepLoop;
             this.currentTurnId = null;
             return this.finishCall({
               status: 'error',

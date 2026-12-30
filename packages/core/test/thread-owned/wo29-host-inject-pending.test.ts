@@ -582,4 +582,169 @@ describe('WO-29 ThreadHost step-boundary pending input injection', () => {
       await host.dispose();
     }
   });
+
+  it('W37-R3 模型错误后按旧语义 drain 注入并继续同一 call', async () => {
+    const root = await freshRoot();
+    const store = openJsonlThreadStore({ rootDir: root });
+    const threadId = 'wo29-error-inject';
+    await createThread(store, { threadId, sessionId: 's0', generation: 1 });
+
+    let host!: ThreadHost;
+    const llm = new RecordingLLM([
+      async () => {
+        const accepted = await host.acceptInput('模型报错后追加', {
+          inputId: 'u2',
+          metadata: { sourceRef: 'err-ref' },
+        });
+        expect(accepted.status).toBe('accepted');
+        throw new Error('upstream model failed');
+      },
+      finalStep('recovered after error'),
+    ]);
+    const feature = new InjectFeature('wo29-error-inject');
+    host = await assembleHost(store, threadId, feature, llm, { injectPendingInputs: true });
+
+    try {
+      await host.acceptInput('先跑任务', { inputId: 'u1' });
+      const outcome = await host.runInput('u1');
+
+      expect(outcome.status, JSON.stringify(outcome.error)).toBe('completed');
+      expect(outcome.response).toBe('recovered after error');
+      expect(outcome.consumedInputIds).toEqual(['u2']);
+      expect(outcome.consumedSourceRefs).toEqual(['err-ref']);
+      expect(llm.requests).toHaveLength(2);
+      const secondMessages = llm.requests[1]!.messages;
+      expect(
+        secondMessages.some(
+          (message) => message.role === 'user' && message.content === '模型报错后追加',
+        ),
+      ).toBe(true);
+      const prefix = await store.readCommittedPrefix(threadId);
+      expect(factsOf(prefix).consumed('u2')[0]!.payload).toMatchObject({
+        inputId: 'u2',
+        consumedByInputId: 'u1',
+      });
+      expect(factsOf(prefix).block('input:u2')).toBeDefined();
+    } finally {
+      await host.dispose();
+    }
+  });
+
+  it('W37-R3 无正文截断后按旧语义 drain 注入并继续同一 call', async () => {
+    const root = await freshRoot();
+    const store = openJsonlThreadStore({ rootDir: root });
+    const threadId = 'wo29-truncated-empty-inject';
+    await createThread(store, { threadId, sessionId: 's0', generation: 1 });
+
+    let host!: ThreadHost;
+    const llm = new RecordingLLM([
+      async () => {
+        await host.acceptInput('截断后追加', {
+          inputId: 'u2',
+          metadata: { sourceRef: 'trunc-ref' },
+        });
+        return { content: '', reasoning: 'thought only', stopReason: 'length' };
+      },
+      finalStep('recovered after truncation'),
+    ]);
+    const feature = new InjectFeature('wo29-truncated-empty-inject');
+    host = await assembleHost(store, threadId, feature, llm, { injectPendingInputs: true });
+
+    try {
+      await host.acceptInput('先跑任务', { inputId: 'u1' });
+      const outcome = await host.runInput('u1');
+
+      expect(outcome.status, JSON.stringify(outcome.error)).toBe('completed');
+      expect(outcome.response).toBe('recovered after truncation');
+      expect(outcome.consumedInputIds).toEqual(['u2']);
+      expect(outcome.consumedSourceRefs).toEqual(['trunc-ref']);
+      expect(llm.requests).toHaveLength(2);
+      expect(
+        llm.requests[1]!.messages.some(
+          (message) => message.role === 'user' && message.content === '截断后追加',
+        ),
+      ).toBe(true);
+    } finally {
+      await host.dispose();
+    }
+  });
+
+  it('W37-R3 长度截断未继续后按旧语义 drain 注入并继续同一 call', async () => {
+    const root = await freshRoot();
+    const store = openJsonlThreadStore({ rootDir: root });
+    const threadId = 'wo29-truncated-body-inject';
+    await createThread(store, { threadId, sessionId: 's0', generation: 1 });
+
+    let host!: ThreadHost;
+    const llm = new RecordingLLM([
+      async () => {
+        await host.acceptInput('正文截断后追加', {
+          inputId: 'u2',
+          metadata: { sourceRef: 'trunc-body-ref' },
+        });
+        return { content: 'partial body', stopReason: 'length' };
+      },
+      finalStep('recovered after truncated body'),
+    ]);
+    const feature = new InjectFeature('wo29-truncated-body-inject');
+    host = await assembleHost(store, threadId, feature, llm, { injectPendingInputs: true });
+
+    try {
+      await host.acceptInput('先写正文', { inputId: 'u1' });
+      const outcome = await host.runInput('u1');
+
+      expect(outcome.status, JSON.stringify(outcome.error)).toBe('completed');
+      expect(outcome.response).toBe('recovered after truncated body');
+      expect(outcome.consumedInputIds).toEqual(['u2']);
+      expect(outcome.consumedSourceRefs).toEqual(['trunc-body-ref']);
+      expect(llm.requests).toHaveLength(2);
+      const secondMessages = llm.requests[1]!.messages;
+      const assistantIndex = secondMessages.findIndex(
+        (message) => message.role === 'assistant' && message.content === 'partial body',
+      );
+      const injectedIndex = secondMessages.findIndex(
+        (message) => message.role === 'user' && message.content === '正文截断后追加',
+      );
+      expect(assistantIndex).toBeGreaterThanOrEqual(0);
+      expect(injectedIndex).toBeGreaterThan(assistantIndex);
+    } finally {
+      await host.dispose();
+    }
+  });
+
+  it('W37-R3 错误 + 取消/中断：不注入，未消费输入保持 pending', async () => {
+    const root = await freshRoot();
+    const store = openJsonlThreadStore({ rootDir: root });
+    const threadId = 'wo29-error-abort';
+    await createThread(store, { threadId, sessionId: 's0', generation: 1 });
+
+    const controller = new AbortController();
+    let host!: ThreadHost;
+    const llm = new RecordingLLM([
+      async () => {
+        await host.acceptInput('中断时追加', { inputId: 'u2' });
+        controller.abort();
+        throw new Error('model failed after abort');
+      },
+      finalStep('must not be called'),
+    ]);
+    const feature = new InjectFeature('wo29-error-abort');
+    host = await assembleHost(store, threadId, feature, llm, { injectPendingInputs: true });
+
+    try {
+      await host.acceptInput('会被中断的任务', { inputId: 'u1' });
+      const outcome = await host.runInput('u1', { signal: controller.signal });
+
+      expect(outcome.status).toBe('cancelled');
+      expect(outcome.consumedInputIds).toBeUndefined();
+      expect(llm.requests).toHaveLength(1);
+      const prefix = await store.readCommittedPrefix(threadId);
+      expect(factsOf(prefix).block('input:u2')).toBeUndefined();
+      expect(factsOf(prefix).consumed('u2')).toHaveLength(0);
+      const projection = await store.readProjection(threadId);
+      expect(projection.pendingInputIds).toContain('u2');
+    } finally {
+      await host.dispose();
+    }
+  });
 });

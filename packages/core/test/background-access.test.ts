@@ -606,6 +606,67 @@ describe('dispose 与忙时投递', () => {
   });
 });
 
+// ========== 工作作用域（workScope）与 pending 申报 ==========
+
+describe('工作作用域（workScope）与 pending 申报', () => {
+  it('getWorkScope 动态返回：当前作用域有定义时只申报同作用域工作；无定义保持全集', () => {
+    let scope: string | undefined = 'job-a';
+    const { deliver } = collectDeliveries();
+    const access = new BackgroundAccess({ source: 'shell', deliver, getWorkScope: () => scope });
+
+    access.registerWork({ id: 'w-a', summary: 'cmd-a' });
+    expect(access.pendingWakeups()).toEqual([
+      { source: 'shell', id: 'w-a', summary: 'cmd-a', workScope: 'job-a' },
+    ]);
+
+    // 切到另一作用域：他作用域工作不申报。
+    scope = 'job-b';
+    expect(access.pendingWakeups()).toEqual([]);
+    access.registerWork({ id: 'w-b', summary: 'cmd-b' });
+    expect(access.pendingWakeups()).toEqual([
+      { source: 'shell', id: 'w-b', summary: 'cmd-b', workScope: 'job-b' },
+    ]);
+
+    // 切回原作用域：只看得到本作用域工作。
+    scope = 'job-a';
+    expect(access.pendingWakeups()).toEqual([
+      { source: 'shell', id: 'w-a', summary: 'cmd-a', workScope: 'job-a' },
+    ]);
+
+    // 当前无作用域（普通轮/登记期外）：保持现状全集。
+    scope = undefined;
+    expect(access.pendingWakeups().map((w) => w.id)).toEqual(['w-a', 'w-b']);
+  });
+
+  it('未配置 getWorkScope（PH 等无 scopedWakeup 场景）申报不过滤，行为不变', () => {
+    const { deliver } = collectDeliveries();
+    const access = new BackgroundAccess({ source: 'shell', deliver });
+    access.registerWork({ id: 'w-1', summary: 'c1' });
+    expect(access.pendingWakeups()).toEqual([{ source: 'shell', id: 'w-1', summary: 'c1' }]);
+  });
+
+  it('真实 Agent：他作用域后台不使本回合挂起，切回原作用域恢复 suspended', async () => {
+    let scope: string | undefined = 'job-a';
+    const { deliver } = collectDeliveries();
+    const agent = new Agent({ llm: new ImmediateLLM(), maxTurns: 1 });
+    const access = new BackgroundAccess({ source: 'shell', deliver, getWorkScope: () => scope });
+    access.attachAgent(agent);
+    access.registerWork({ id: 'bg-a', summary: 'npm run build' });
+
+    scope = 'job-b';
+    const other = await agent.onCallDetailed('continue in job-b');
+    expect(other.reason).toBe('completed');
+    expect(other.pendingWakeups ?? []).toEqual([]);
+
+    scope = 'job-a';
+    const own = await agent.onCallDetailed('continue in job-a');
+    expect(own.reason).toBe('suspended');
+    expect(own.pendingWakeups).toEqual([
+      { source: 'shell', id: 'bg-a', summary: 'npm run build', workScope: 'job-a' },
+    ]);
+  });
+});
+
 // ========== 归属轮次（ADR-0066 决策 4）==========
 
 /** 带轮次控制的宿主桩：登记时提供当前轮，并按订阅者分发撤销。 */

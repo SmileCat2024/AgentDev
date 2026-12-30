@@ -349,6 +349,28 @@ describe('可选后台收尾门禁', () => {
     } finally { await env.close(); }
   });
 
+  it('跨作用域：他作用域的残留后台不使本作用域回合挂起，切回原作用域恢复挂起', async () => {
+    const env = await setup(() => ({ content: '别的作用域回合完成' }));
+    try {
+      env.addTask(); // 登记在 job-current
+      expect(env.access.pendingWakeups().map(work => work.workScope)).toEqual(['job-current']);
+
+      env.setScope('job-other');
+      expect(env.access.pendingWakeups()).toEqual([]);
+      const other = await env.agent.onCallDetailed('不等待任何后台');
+      expect(other.reason).toBe('completed');
+      expect(other.response).toBe('别的作用域回合完成');
+      expect(other.pendingWakeups ?? []).toEqual([]);
+
+      // 切回原作用域：挂起仍按原作用域生效。
+      env.setScope('job-current');
+      expect(env.access.pendingWakeups().map(work => work.workScope)).toEqual(['job-current']);
+      expect((await env.agent.onCallDetailed('运行测试')).reason).toBe('suspended');
+    } finally {
+      await env.close();
+    }
+  });
+
   it('只提醒同一实例同一执行范围的运行中任务；不把退出通知当成任务', async () => {
     const add = vi.fn();
     const ctx = { context: { add }, toolCallsCount: 0 } as unknown as StepFinishDecisionContext;

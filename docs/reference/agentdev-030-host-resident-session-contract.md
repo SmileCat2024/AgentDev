@@ -169,6 +169,7 @@ async previewBaseContext(options?): Promise<ThreadHostBaseContextPreview>
 - `ShellFeatureConfig.deliver?: WakeupDeliver`：宿主直接注入后台通知投递器；提供后不构造/不使用 Viewer HTTP 投递器，投递失败由 `BackgroundAccess` 保留未送达事实（`bg_status` 补取）；
 - `FeatureInitContext.deliverWakeup?: WakeupDeliver`：ThreadHost 装配时向每个 Feature 传入；`ThreadHostOptions.deliverWakeup?: WakeupDeliver` 为宿主注入值；未注入时传入**明确拒绝**的 handler（`Background wakeup delivery is not available in this ThreadHost`），Feature 不得回退 Viewer/DebugHub；
 - `ShellFeature` 解析优先级：`config.deliver` → `ctx.deliverWakeup` →（仅旧 Agent 无该字段时）`createViewerUserTurnDeliver(agentId)`；`scopedWakeup` 对带 `workScope` 事件优先不变；ThreadHost 路径（`deliverWakeup` 属性存在，包括默认拒绝 handler）禁止回退 Viewer；
+- `BackgroundAccess.pendingWakeups()` 作用域规则（BC-013）：登记时经 `scopedWakeup.getWorkScope()` 捕获 `workScope`；当前 `getWorkScope()` 有定义时只申报同作用域工作（`CallOutcome.suspended` 与 `pendingWakeups` 不被其它执行作用域的残留后台触发），未配置 `getWorkScope` 或当前作用域为 `undefined` 时保持全集；
 - 不存在 Viewer 成功/失败后的静默降级：宿主未注入时后台通知保留未送达并显式报错留痕。
 
 ## 7. 新增错误码（`ThreadHostErrorCode`）

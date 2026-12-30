@@ -165,6 +165,17 @@
 - **验证证据**：`thread-lifecycle-contract.test.ts` 固定回归覆盖归档门控、取消归档无执行权直到新代、旧代 fence、取消归档后软删、删除后拒绝一切与删除同键重放、失败接续重试与消费计数；`projection-properties.test.ts` / `store-properties.test.ts` 生成式序列加入取消归档/删除/新代恢复；`event-contract` / `runtime-contract` / `succession-contract` / `store-contract` 快照 v5、根代际 6 与摘要重算更新；TLA `EventProjection` 增补归档边界/删除终态与故障对照，`RuntimeRecovery` 增补归档/取消归档/软删与新代边界，`ThreadSuccession` 增补 `NoDoubleConsume`/`RetrySafe`；详细命令结果见[Thread-Owned 事件与存储契约](agentdev-030-thread-owned-event-contract.md)。
 - **状态**：implemented（Core 契约、存储、模型与定向测试已落地；Claw 路由/前端接入尚未实施）
 
+### BC-013：`BackgroundAccess.pendingWakeups()` 按当前工作作用域申报挂起
+
+- **影响层**：Core 后台接入 / ThreadHost 挂起判定 / ShellFeature 作用域挂起
+- **影响对象**：配置 `scopedWakeup.getWorkScope` 的 Feature / 宿主（如 Claw Coder 工单）；无 `getWorkScope` 的 Feature（PH 等）
+- **旧行为**：`BackgroundAccess.pendingWakeups()` 对所有未释放登记工作申报；登记于其它执行作用域的残留后台工作也会使当前回合被判 `continued/suspended` 并出现在 `CallOutcome.pendingWakeups`。
+- **新行为**：登记时经 `getWorkScope()` 捕获 `workScope` 不变；`pendingWakeups()` 在当前 `getWorkScope()` 有定义时只申报同作用域工作（`work.workScope === currentScope`），回合挂起判定与 `outcome.pendingWakeups` 按作用域自洽；未配置 `getWorkScope` 或当前作用域为 `undefined`（普通轮 / 登记期外）时保持现状全集。方法签名、`PendingWakeup` / `WakeupDeliveryEvent` 类型与持久化字段不变。
+- **原因**：ADR-0066 决策 4「归属内生效」；上一执行授权的残留后台不得挂起同线程下一工单（W9-3 / W11-1 / W14）。
+- **依据**：ADR-0019、ADR-0031、ADR-0066 决策 4；Claw ADR-0063 §40；W14 设计报告（`ledger/reports/ticket-W14-design-wakeup-scope.md`）。
+- **状态**：implemented
+- **验证证据**：`packages/core/test/background-access.test.ts` 新增「工作作用域（workScope）与 pending 申报」（动态 `getWorkScope` 切换 / 当前无作用域全集 / 无 `getWorkScope` 不过滤 / 真实 Agent 他作用域不 suspended 且切回恢复）；`packages/shell-feature/test/turn-suspension.test.ts` 新增跨作用域挂起用例（修前红、修后绿）；`@agentdevjs/core` typecheck 与 `npm run build` 全量构建通过；详见 W15 实施报告。
+
 ## 维护记录
 
 | 日期 | 事项 | 证据 |
@@ -187,3 +198,4 @@
 | 2026-12-28 | WO-21 宿主兼容补齐：ThreadHost 系统提示词模板渲染与 `systemContext`、facade `llm`/`getContext`/`_callIndex`/`interrupt`、`ThreadHost.interrupt(cause)` 与 outcome `interruptedBy`；供 Claw PH (M6.1) 装配 | [WO-21 验收报告](agentdev-030-wo21-acceptance-report.md) |
 | 2026-12-29 | ThreadHost 常驻 Session 过渡/受控上下文写入/只读新基座预览/能力面/metadata 互斥/窄查询与 Shell 后台投递注入；新增 BC-011 与契约文档 | [ThreadHost 常驻 Session 契约](agentdev-030-host-resident-session-contract.md) |
 | 2026-12-29 | 增补 Thread 归档后门控、`thread.unarchived` / `thread.deleted` 事实、取消归档无执行权直到新代、软删不可复活与失败接续重试不重复消费；投影快照 v5、根代际 6、TLA 模型与测试同步；新增 BC-012 | [Thread-Owned 事件与存储契约](agentdev-030-thread-owned-event-contract.md)、`thread-lifecycle-contract.test.ts` |
+| 2026-12-30 | W15（W14 方案 B 框架侧）：`BackgroundAccess.pendingWakeups()` 在当前 `getWorkScope()` 有定义时只申报同作用域工作，`CallOutcome.suspended` 不被其它作用域残留后台触发；补 core / shell-feature 跨作用域用例并重建 dist；新增 BC-013（未标 verified） | `packages/core/test/background-access.test.ts`、`packages/shell-feature/test/turn-suspension.test.ts`、`ledger/reports/ticket-W14-design-wakeup-scope.md` |

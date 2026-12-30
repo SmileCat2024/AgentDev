@@ -10,7 +10,9 @@
  *   幂等复用应持有既有句柄，不静默覆盖）。未释放的登记随 attachAgent 向
  *   所属 Agent 申报 pending-work（ADR-0019），回合自然结束时据此改判
  *   suspended。注册 key 为实例唯一，多个接入（shell + coder）互不覆盖，
- *   PendingWakeup.source 保持领域命名空间不变。
+ *   PendingWakeup.source 保持领域命名空间不变。登记时经 getWorkScope 捕获
+ *   不透明工作作用域；申报 pending-work 时当前作用域有定义则只申报同作用域
+ *   工作（归属内生效），无作用域配置/当前无作用域保持全集。
  * - 一次性待命：requestStandby 登记显式待命意图，读即消费；消费要求存在
  *   真实待唤醒或待投递的工作（hasPendingWork）——不能空待命。本模块独立于
  *   Hook——由消费者显式驱动：CallStart 时 consume 清残留，StepFinish 决策
@@ -277,11 +279,18 @@ export class BackgroundAccess {
   /**
    * 回合结束时刻仍待唤醒的工作快照（ADR-0019 事实层）。已释放的不申报；
    * 终态但事实尚未全部交付的仍然申报——不提前判真完成。
+   *
+   * 作用域归属（ADR-0066 决策 4「归属内生效」）：当前 `getWorkScope()` 有定义
+   * 时只申报同作用域工作，使回合挂起判定与 `pendingWakeups` 不被其它执行
+   * 作用域的残留后台触发。未配置 `getWorkScope`（无作用域能力的 Feature/宿主）
+   * 或当前作用域为 `undefined`（普通轮 / 登记期外）时保持现状全集。
    */
   pendingWakeups(): PendingWakeup[] {
+    const currentScope = this._getWorkScope?.();
     const wakeups: PendingWakeup[] = [];
     for (const work of this._works.values()) {
       if (work.released) continue;
+      if (typeof currentScope === 'string' && currentScope && work.workScope !== currentScope) continue;
       wakeups.push({ source: this._source, id: work.id, summary: work.summary,
         ...(work.workScope ? { workScope: work.workScope } : {}) });
     }

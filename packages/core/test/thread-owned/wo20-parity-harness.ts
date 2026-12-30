@@ -712,11 +712,17 @@ export function normalizeExecutionStatus(
   return options.transformStatusSnapshot ? options.transformStatusSnapshot(normalized) : normalized;
 }
 
-/** 通知对照前剥离 ThreadHost 驱动 observe 流独有、BasicAgent 驱动 DebugHub 通道不接收的请求生命周期通知。 */
+/**
+ * 通知对照前剥离 ThreadHost 驱动 observe 流独有、BasicAgent 驱动 DebugHub 通道
+ * 不接收的通知：请求生命周期（llm.requesting / llm.request-settled）与
+ * 账本状态捕获信号（feature.state.captured）。
+ */
 export function stripRequestLifecycleNotifications(sequence: readonly unknown[]): unknown[] {
   return sequence.filter((entry) => {
     const type = (entry as { type?: string }).type;
-    return type !== 'llm.requesting' && type !== 'llm.request-settled';
+    return type !== 'llm.requesting'
+      && type !== 'llm.request-settled'
+      && type !== 'feature.state.captured';
   });
 }
 

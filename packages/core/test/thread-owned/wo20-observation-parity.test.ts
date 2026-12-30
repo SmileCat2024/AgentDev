@@ -7,8 +7,9 @@
  * 驱动固有差异（设计事实，由端口类型表达；各场景独立断言原始值，并在归一化对照中按
  * 占位排除或显式映射）：
  * 1. 观察通道（`observation` 端口实现差异）：ThreadHost observer.onNotification 额外包含
- *    `llm.requesting`（以及节流窗口外的 `llm.request-settled`）；BasicAgent 驱动 DebugHub
- *    通知通道只接收 `emitNotification` 进入的通知，请求生命周期只进 ExecutionStatus 原始 observe。
+ *    `llm.requesting`（以及节流窗口外的 `llm.request-settled`）与 `feature.state.captured`；
+ *    BasicAgent 驱动 DebugHub 通知通道只接收 `emitNotification` 进入的通知，请求生命周期
+ *    只进 ExecutionStatus 原始 observe。
  * 2. 执行状态托管（`observation` 端口实现差异）：ThreadHost 驱动托管执行轮在 segment 收尾时
  *    多发布一条 `{stage:'processing', segmentActive:false}` 快照（ExecutionStatus.beginSegment()
  *    .finish 的托管路径）；独立 BasicAgent 驱动 `Agent.onCall` 未托管时直接进终态。状态阶段序列

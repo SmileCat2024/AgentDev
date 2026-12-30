@@ -65,10 +65,11 @@ class ScriptedLLM implements LLMClient {
 interface ObserveFeatureOptions {
   readonly toolGate?: Promise<void>;
   readonly onToolEnter?: () => void;
+  readonly name?: string;
 }
 
 class ObserveFeature implements AgentFeature {
-  readonly name = 'wo17-observe';
+  readonly name: string;
   readonly description = 'WO-17 observation test feature';
   static hooks: HookDeclarations = {};
   echoExecutions = 0;
@@ -77,6 +78,7 @@ class ObserveFeature implements AgentFeature {
   private readonly onToolEnter?: () => void;
 
   constructor(options: ObserveFeatureOptions = {}) {
+    this.name = options.name ?? 'wo17-observe';
     this.toolGate = options.toolGate;
     this.onToolEnter = options.onToolEnter;
   }
@@ -247,6 +249,7 @@ describe('WO-17 ThreadHost observation (O1)', () => {
         .filter((type) => type !== 'llm.request-settled');
       expect(types).toEqual([
         'call.start',
+        'feature.state.captured',
         'llm.requesting',
         'llm.char_count',
         'llm.char_count',
@@ -290,6 +293,42 @@ describe('WO-17 ThreadHost observation (O1)', () => {
           agentId: 'wo17-agent',
         });
       }
+    } finally {
+      await host.dispose();
+    }
+  });
+
+  it('emits a feature.state.captured notification after captureFeatureStates with captured featureIds in assembly order', async () => {
+    const root = await freshRoot();
+    const store = openJsonlThreadStore({ rootDir: root });
+    const threadId = 'thread-wo17-capture-notify';
+    await createThread(store, threadId);
+    const observed = emptyRecorded();
+    const llm = new ScriptedLLM([() => ({ content: 'ok', stopReason: 'stop' })]);
+    const host = await assembleThreadHost({
+      store,
+      threadId,
+      sessionId: 's0',
+      generation: 1,
+      features: [new ObserveFeature(), new ObserveFeature({ name: 'wo17-observe-b' })],
+      llm,
+      observer: createObserver(observed),
+      config: { name: 'wo17-host' },
+    });
+
+    try {
+      observed.notifications.length = 0;
+      await host.captureFeatureStates('wo17-check');
+
+      const capturedNotifications = observed.notifications.filter(
+        ({ notification }) => notification.type === 'feature.state.captured',
+      );
+      expect(capturedNotifications).toHaveLength(1);
+      expect(capturedNotifications[0].notification.data).toEqual({
+        featureIds: ['wo17-observe', 'wo17-observe-b'],
+        reason: 'wo17-check',
+      });
+      expect(capturedNotifications[0].notification.category).toBe('event');
     } finally {
       await host.dispose();
     }

@@ -5593,6 +5593,7 @@ export class ThreadHost {
       (feature) => typeof feature.captureState === 'function',
     );
     const facts: EventEnvelope[] = [];
+    const capturedFeatureIds: string[] = [];
     const automatic = reason.startsWith('before-decision');
     const before = automatic ? await this.composition.featureStates() : null;
     for (const feature of stateful) {
@@ -5649,6 +5650,7 @@ export class ThreadHost {
         );
       }
       facts.push(result.fact);
+      capturedFeatureIds.push(feature.name);
     }
     const projection = await this.composition.featureStates();
     const statefulNames = new Set(stateful.map((feature) => feature.name));
@@ -5668,6 +5670,14 @@ export class ThreadHost {
         version: view.version,
       });
     }
+    // 账本状态快照已落定：以通知信号告知观察面本次捕获了哪些 feature，
+    // 订阅方据此重读投影（一次捕获多个 feature 只发一条）。
+    this.deliverObserverNotification({
+      type: 'feature.state.captured',
+      category: 'event',
+      timestamp: Date.now(),
+      data: { featureIds: capturedFeatureIds, reason },
+    });
     return { facts, refs, statelessAssembly: stateful.length === 0 };
   }
 

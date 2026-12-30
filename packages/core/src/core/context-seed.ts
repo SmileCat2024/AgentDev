@@ -69,6 +69,50 @@ export interface ContextSeedPlacementResult {
   facts?: ContextSeedInjectionFacts;
 }
 
+/** 重要文件 / 技能重载块的输入来源（框架接续包与宿主扫描产物同一形状）。 */
+export interface ImportantContextSource {
+  files?: string[];
+  fileRanges?: Record<string, string>;
+  skills?: string[];
+}
+
+/** 重要文件 / 技能重载块（无 tag 为文件块或仅列名块，tag 为技能激活块）。 */
+export interface ImportantContextBlock {
+  content: string;
+  tag?: JsonValue;
+}
+
+export interface BuildImportantContextBlocksOptions {
+  projectRoot: string;
+  discoveredSkills?: ReadonlyArray<{ name?: string; path?: string }>;
+  retainedSkills?: ReadonlySet<string>;
+}
+
+/**
+ * 生成重要文件 / 技能重载块（先文件块、后技能块，文案/预算/截断的单一权威）。
+ *
+ * 框架 `placeContextSeed` 的 `injectImportantContext` 与宿主（Claw）接续计划
+ * 共用本函数，避免在两处各写一份读取与截断规则。`projectRoot` 由调用方给出，
+ * 不在共享层另造隐式默认。
+ */
+export function buildImportantContextBlocks(
+  source: ImportantContextSource,
+  options: BuildImportantContextBlocksOptions,
+): ImportantContextBlock[] {
+  const projectRoot = options.projectRoot;
+  const fileBlocks = buildFileBlocks(source, projectRoot);
+  const skillBlocks = buildSkillBlocks(
+    source,
+    projectRoot,
+    options.discoveredSkills ?? [],
+    options.retainedSkills ?? new Set<string>(),
+  );
+  return [
+    ...fileBlocks.map((content): ImportantContextBlock => ({ content })),
+    ...skillBlocks,
+  ];
+}
+
 function cleanValue(value: unknown): string {
   return typeof value === 'string' ? value.trim() : '';
 }
@@ -234,16 +278,20 @@ function injectImportantContext(
 
   let injectionTurn = baseTurn + 1;
 
-  const fileBlocks = buildFileBlocks(content, projectRoot);
-  for (const block of fileBlocks) {
-    context.addSystemMessage(block, injectionTurn, sourceName);
-    injectionTurn += 1;
-  }
-
   const skillFeature = options.getFeature?.('skill') as SkillFeature | undefined;
-  const retainedSkills = new Set(scanFilesAndSkills(content.seedMessages ?? []).skills);
-  const skillBlocks = buildSkillBlocks(content, projectRoot, skillFeature?.getSkills() ?? [], retainedSkills);
-  for (const block of skillBlocks) {
+  const blocks = buildImportantContextBlocks(
+    {
+      files: content.importantFiles ?? [],
+      fileRanges: content.fileRanges ?? {},
+      skills: content.importantSkills ?? [],
+    },
+    {
+      projectRoot,
+      discoveredSkills: skillFeature?.getSkills() ?? [],
+      retainedSkills: new Set(scanFilesAndSkills(content.seedMessages ?? []).skills),
+    },
+  );
+  for (const block of blocks) {
     context.addSystemMessage(block.content, injectionTurn, sourceName, block.tag);
     injectionTurn += 1;
   }
@@ -258,11 +306,11 @@ function resolveFilePath(filePath: string, projectRoot: string): string {
   return filePath;
 }
 
-function buildFileBlocks(content: ContinuityContent, projectRoot: string): string[] {
-  const files = content.importantFiles || [];
+function buildFileBlocks(source: ImportantContextSource, projectRoot: string): string[] {
+  const files = source.files || [];
   if (files.length === 0) return [];
 
-  const ranges = content.fileRanges || {};
+  const ranges = source.fileRanges || {};
   const blocks: string[] = [];
   const nameOnlyList: string[] = [];
   let totalChars = 0;
@@ -304,12 +352,12 @@ function buildFileBlocks(content: ContinuityContent, projectRoot: string): strin
 }
 
 function buildSkillBlocks(
-  content: ContinuityContent,
+  source: ImportantContextSource,
   projectRoot: string,
-  discoveredSkills: ReturnType<SkillFeature['getSkills']>,
-  retainedSkills: Set<string>,
-): Array<{ content: string; tag?: JsonValue }> {
-  const skills = [...new Set(content.importantSkills || [])].filter(skill => !retainedSkills.has(skill));
+  discoveredSkills: ReadonlyArray<{ name?: string; path?: string }>,
+  retainedSkills: ReadonlySet<string>,
+): ImportantContextBlock[] {
+  const skills = [...new Set(source.skills || [])].filter(skill => !retainedSkills.has(skill));
   if (skills.length === 0) return [];
 
   const blocks: Array<{ content: string; tag?: JsonValue }> = [];

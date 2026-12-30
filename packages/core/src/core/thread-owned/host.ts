@@ -502,8 +502,34 @@ function cloneMessage(message: Message): Message {
   return { ...message };
 }
 
+/**
+ * 模型请求/工作上下文消息的 wire 形状：块消息正文持久化了展示用时间锚
+ * timestamp，但旧版时间锚只存在于 enriched 侧、wire Message 不带时间；进入
+ * 模型请求与工作 Context 前剥离，保持与旧版 wire 形状一致（其余字段沿用块正文）。
+ */
+function toWireMessages(messages: readonly Message[]): Message[] {
+  return messages.map((message) => {
+    if (!Object.prototype.hasOwnProperty.call(message, 'timestamp')) return message;
+    const { timestamp: _timestamp, ...wire } = message as Message & { timestamp?: unknown };
+    return wire as Message;
+  });
+}
+
 function messageToBlockMessage(message: Message): BlockMessage {
   return { ...message } as unknown as BlockMessage;
+}
+
+/**
+ * 块消息持久化的发生时刻（毫秒）：旧版会话快照把消息时间锚存在 enriched
+ * 侧；Thread-Owned 账本事实包络本身不带时间字段，消息块正文是唯一可持久化
+ * 承载点（BlockMessage 允许附加 JSON 字段；已带合法 timestamp 的调用方值原样保留）。
+ */
+function blockMessageWithTimestamp(message: BlockMessage, now: number): BlockMessage {
+  const existing = (message as { timestamp?: unknown }).timestamp;
+  if (typeof existing === 'number' && Number.isFinite(existing) && existing > 0) {
+    return message;
+  }
+  return { ...message, timestamp: now } as BlockMessage;
 }
 
 function roleBlockKind(role: string): string {
@@ -3099,9 +3125,9 @@ export class ThreadHost {
     const prefix = prefixOverride ?? await this.store.readCommittedPrefix(this.threadId);
     let messages: Message[];
     try {
-      messages = compileSessionMessages(prefix, this.sessionId, prefix.length, {
+      messages = toWireMessages(compileSessionMessages(prefix, this.sessionId, prefix.length, {
         allowOpenToolTail: true,
-      });
+      }));
     } catch (error) {
       throw new ThreadHostError(
         'context_compile_failed',
@@ -3155,6 +3181,7 @@ export class ThreadHost {
   }): Promise<{ readonly fact: EventEnvelope | null; readonly message: BlockMessage }> {
     const blockId = input.blockId ?? this.makeId('block');
     const meta = this.nextMeta('block.commit');
+    const message = blockMessageWithTimestamp(input.message, this.now());
     for (let attempt = 0; attempt < 8; attempt += 1) {
       const prefix = await this.store.readCommittedPrefix(this.threadId);
       if (input.blockId !== undefined) {
@@ -3222,7 +3249,7 @@ export class ThreadHost {
           producer: input.producer,
           kind: input.kind,
           derivedFrom: [],
-          message: input.message,
+          message,
         },
       } as ThreadEventCommitRequest);
       if (result.status === 'committed' || result.status === 'duplicate') {
@@ -4098,7 +4125,9 @@ export class ThreadHost {
           const prefix = await this.store.readCommittedPrefix(this.threadId);
           requestLedgerPrefix = prefix;
           requestPrefix = prefix.length;
-          requestMessages = compileSessionMessages(prefix, this.sessionId, requestPrefix);
+          requestMessages = toWireMessages(
+            compileSessionMessages(prefix, this.sessionId, requestPrefix),
+          );
         } catch (error) {
           throw new ThreadHostError(
             'context_compile_failed',

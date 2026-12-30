@@ -95,7 +95,7 @@ export type {
   ContextConstructContinuityInfo,
   ImportContextContinuityStatesOptions,
 } from './core/context-construction.js';
-export { normalizeContextSeedConfig, placeContextSeed } from './core/context-seed.js';
+export { normalizeContextSeedConfig, placeContextSeed, buildImportantContextBlocks } from './core/context-seed.js';
 export type {
   ContextSeedMessage,
   ContextSeedAppendix,
@@ -103,6 +103,9 @@ export type {
   ContextSeedInjectionFacts,
   PlaceContextSeedOptions,
   ContextSeedPlacementResult,
+  ImportantContextSource,
+  ImportantContextBlock,
+  BuildImportantContextBlocksOptions,
 } from './core/context-seed.js';
 
 // 生命周期类型

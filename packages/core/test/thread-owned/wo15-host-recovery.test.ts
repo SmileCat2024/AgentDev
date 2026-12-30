@@ -103,7 +103,11 @@ function expectRequestReplaysDecision(
   expect(fact.kind).toBe('decision.recorded');
   expect(decision.contextPrefix).toBeGreaterThan(0);
   expect(decision.contextPrefix).toBeLessThan(fact.position);
-  const expected = independentSurface(ledger, decision.contextPrefix).map((block) => block.message);
+  // 时间锚只持久化在块正文（展示用），模型请求 wire 形状不含 timestamp（旧版 enriched 口径）。
+  const expected = independentSurface(ledger, decision.contextPrefix).map((block) => {
+    const { timestamp: _timestamp, ...wire } = block.message as Record<string, unknown>;
+    return wire;
+  });
   expect(requestMessages).toEqual(expected);
 }
 
@@ -1161,7 +1165,7 @@ describe('WO-15 ThreadHost request and recovery closure', () => {
     const afterAssembly = await store.readCommittedPrefix(threadId);
     expect(
       projectContextBlocks(afterAssembly).surface.map((entry) => entry.message),
-    ).toEqual([{ role: 'user', content: 'reverse consumed body' }]);
+    ).toEqual([{ role: 'user', content: 'reverse consumed body', timestamp: expect.any(Number) }]);
     try {
       const next = await host1.runCall('next input');
       expect(next.status, JSON.stringify(next.error)).toBe('completed');

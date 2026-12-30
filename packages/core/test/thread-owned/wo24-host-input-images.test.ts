@@ -149,6 +149,7 @@ describe('WO-24 ThreadHost input metadata images', () => {
         role: 'user',
         content: 'describe this image',
         images: expectedImages,
+        timestamp: expect.any(Number),
       });
       const surfaceMessage = projectSessionSurface(ledger, { sessionId: 's0' }).entries.find(
         (entry) => entry.message.role === 'user' && entry.message.content === 'describe this image',
@@ -156,7 +157,11 @@ describe('WO-24 ThreadHost input metadata images', () => {
       expect(surfaceMessage).toEqual(inputBlock?.message);
       expect(userMessage(compileSessionMessages(ledger, 's0', ledger.length), 'describe this image'))
         .toEqual(inputBlock?.message);
-      expect(userMessage(host.getMessages(), 'describe this image')).toEqual(inputBlock?.message);
+      expect(userMessage(host.getMessages(), 'describe this image')).toEqual({
+        role: 'user',
+        content: 'describe this image',
+        images: expectedImages,
+      });
     } finally {
       await host.dispose();
     }
@@ -190,7 +195,7 @@ describe('WO-24 ThreadHost input metadata images', () => {
       expect(
         projectContextBlocks(plainLedger).blocks.find((block) => block.blockId === 'input:plain-1')
           ?.message,
-      ).toEqual({ role: 'user', content: 'plain input' });
+      ).toEqual({ role: 'user', content: 'plain input', timestamp: expect.any(Number) });
 
       const accepted = await host.acceptInput('look with options', { inputId: 'opt-1' });
       expect(accepted.status).toBe('accepted');
@@ -219,8 +224,8 @@ describe('WO-24 ThreadHost input metadata images', () => {
         (message) => message.role === 'user',
       );
       expect(userMessages).toEqual([
-        { role: 'user', content: 'plain input' },
-        { role: 'user', content: 'look with options', images: IMAGES },
+        { role: 'user', content: 'plain input', timestamp: expect.any(Number) },
+        { role: 'user', content: 'look with options', images: IMAGES, timestamp: expect.any(Number) },
       ]);
     } finally {
       await host.dispose();
@@ -280,6 +285,7 @@ describe('WO-24 ThreadHost input metadata images', () => {
         expect(block?.message).toEqual({
           role: 'user',
           content: blockId === 'input:bad-1' ? 'not array images' : 'invalid entries',
+          timestamp: expect.any(Number),
         });
         expect('images' in (block?.message ?? {})).toBe(false);
       }
@@ -359,6 +365,7 @@ describe('WO-24 ThreadHost input metadata images', () => {
         role: 'user',
         content: 'reverse consumed image body',
         images: expectedImages,
+        timestamp: expect.any(Number),
       });
       expect(
         projectSessionSurface(afterAssembly, { sessionId: 's0' }).entries[0]?.message,

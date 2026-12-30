@@ -1280,10 +1280,24 @@ function normalizePayload(kind: unknown, payload: unknown): NormalizedPayloadRes
       if (!isNonEmptyString(payload.sessionId)) {
         return { ok: false, message: 'input.consumed.sessionId must be a non-empty string' };
       }
+      if (payload.consumedByInputId !== undefined) {
+        if (!isNonEmptyString(payload.consumedByInputId)) {
+          return { ok: false, message: 'input.consumed.consumedByInputId must be a non-empty string' };
+        }
+        if (payload.consumedByInputId === payload.inputId) {
+          return { ok: false, message: 'input.consumed.consumedByInputId must differ from inputId' };
+        }
+      }
       return {
         ok: true,
         kind,
-        payload: { inputId: payload.inputId, sessionId: payload.sessionId },
+        payload: {
+          inputId: payload.inputId,
+          sessionId: payload.sessionId,
+          ...(payload.consumedByInputId !== undefined
+            ? { consumedByInputId: payload.consumedByInputId }
+            : {}),
+        },
       };
     }
     case 'succession.requested': {
@@ -2092,7 +2106,7 @@ function payloadSignature(kind: ThreadEventKind, payload: unknown): string {
     }
     case 'input.consumed': {
       const value = normalized.payload as InputConsumedPayload;
-      return JSON.stringify([value.inputId, value.sessionId]);
+      return JSON.stringify([value.inputId, value.sessionId, value.consumedByInputId ?? null]);
     }
     case 'succession.requested': {
       const value = normalized.payload as SuccessionRequestedPayload;
@@ -4066,6 +4080,16 @@ function applyPayloadToState(
           ok: false,
           reason: 'input_not_pending',
           message: `${where} consumes input "${value.inputId}" which is not pending`,
+        };
+      }
+      if (
+        value.consumedByInputId !== undefined
+        && !state.acceptedInputIds.has(value.consumedByInputId)
+      ) {
+        return {
+          ok: false,
+          reason: 'input_conflict',
+          message: `${where} consumes input "${value.inputId}" by unknown input "${value.consumedByInputId}"`,
         };
       }
       state.pendingInputIds.delete(value.inputId);

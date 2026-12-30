@@ -295,10 +295,17 @@ export class ThreadRuntime {
   async consumeInput(
     inputId: string,
     meta: RuntimeFactMeta,
+    options: { readonly consumedByInputId?: string } = {},
   ): Promise<ThreadEventCommitResult> {
     return this.commitControl(
       'input.consumed',
-      { inputId, sessionId: this.sessionId },
+      {
+        inputId,
+        sessionId: this.sessionId,
+        ...(options.consumedByInputId !== undefined
+          ? { consumedByInputId: options.consumedByInputId }
+          : {}),
+      },
       meta,
     );
   }

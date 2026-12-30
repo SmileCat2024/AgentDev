@@ -617,6 +617,7 @@ const THREAD_CREATED_BRANCH_KEYS = ['initialSessionId', 'generation', 'branchOf'
 const INPUT_ACCEPTED_METADATA_KEYS = ['inputId', 'text', 'metadata'] as const;
 const INPUT_ACCEPTED_TURN_KIND_KEYS = ['inputId', 'text', 'turnKind'] as const;
 const INPUT_ACCEPTED_ALL_KEYS = ['inputId', 'text', 'metadata', 'turnKind'] as const;
+const INPUT_CONSUMED_BY_KEYS = ['inputId', 'sessionId', 'consumedByInputId'] as const;
 const SUCCESSOR_READY_PLAN_KEYS = ['successionId', 'candidateSessionId', 'plan'] as const;
 const HEAD_ADVANCED_BASE_KEYS = ['successionId', 'fromSessionId', 'toSessionId'] as const;
 const HEAD_ADVANCED_DIGEST_KEYS = [
@@ -679,6 +680,15 @@ function storedPayloadShapeError(kind: ThreadEventKind, payload: Record<string, 
       return null;
     }
     return 'stored payload for input.accepted has unexpected or missing fields';
+  }
+  if (kind === 'input.consumed') {
+    if (
+      hasExactKeys(payload, PAYLOAD_KEYS['input.consumed'])
+      || hasExactKeys(payload, INPUT_CONSUMED_BY_KEYS)
+    ) {
+      return null;
+    }
+    return 'stored payload for input.consumed has unexpected or missing fields';
   }
   if (kind === 'session.successor.ready') {
     if (

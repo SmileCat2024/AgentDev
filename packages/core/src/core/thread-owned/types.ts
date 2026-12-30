@@ -76,6 +76,11 @@ export interface InputAcceptedPayload {
 export interface InputConsumedPayload {
   readonly inputId: string;
   readonly sessionId: SessionId;
+  /**
+   * 仅 step 边界注入时填写：在哪个回合的输入（primary inputId）里被消费。
+   * 主输入消费不带该字段（与旧事实完全兼容）。
+   */
+  readonly consumedByInputId?: string;
 }
 
 export type ThreadArchivedPayload = Record<string, never>;

@@ -440,6 +440,8 @@ interface ThreadHostOutcomeExtras {
   readonly pendingWakeups?: PendingWakeup[];
   readonly source?: string;
   readonly sourceRef?: string;
+  readonly consumedSourceRefs?: string[];
+  readonly consumedInputIds?: string[];
   readonly interruptedBy?: string;
 }
 
@@ -449,6 +451,8 @@ function pickOutcomeExtras(input: {
   readonly pendingWakeups?: readonly PendingWakeup[];
   readonly source?: string;
   readonly sourceRef?: string;
+  readonly consumedSourceRefs?: readonly string[];
+  readonly consumedInputIds?: readonly string[];
   readonly interruptedBy?: string;
 }): ThreadHostOutcomeExtras {
   return {
@@ -458,6 +462,12 @@ function pickOutcomeExtras(input: {
       : {}),
     ...(input.source !== undefined ? { source: input.source } : {}),
     ...(input.sourceRef !== undefined ? { sourceRef: input.sourceRef } : {}),
+    ...(input.consumedSourceRefs && input.consumedSourceRefs.length > 0
+      ? { consumedSourceRefs: [...input.consumedSourceRefs] }
+      : {}),
+    ...(input.consumedInputIds && input.consumedInputIds.length > 0
+      ? { consumedInputIds: [...input.consumedInputIds] }
+      : {}),
     ...(input.interruptedBy !== undefined ? { interruptedBy: input.interruptedBy } : {}),
   };
 }
@@ -626,6 +636,8 @@ export interface ThreadHostRunOptions {
   readonly llmOptions?: Omit<LLMChatOptions, 'signal'>;
   /** 本轮临时附带的能力激活通知；与输入落账的激活列表合并去重。 */
   readonly activations?: readonly string[];
+  /** 覆盖宿主级 `injectPendingInputs`（默认关闭）；仅影响这一次 runInput。 */
+  readonly injectPendingInputs?: boolean;
 }
 
 export type ThreadHostAcceptInputResult =
@@ -686,8 +698,13 @@ export interface ThreadHostCallOutcome {
   readonly source?: string;
   /** 触发输入的来源侧标识（来自 input/options metadata 的 sourceRef 字符串；无则省略）。 */
   readonly sourceRef?: string;
-  /** 本回合内经 step 边界注入的排队输入身份；ThreadHost 无此注入语义，恒省略。 */
+  /**
+   * 本回合内经 step 边界注入消费的排队输入 sourceRef 列表（按注入顺序）。
+   * 仅 `injectPendingInputs` 启用且发生注入时出现；resume 项消费即弃，不进列表。
+   */
   readonly consumedSourceRefs?: string[];
+  /** 本回合内经 step 边界注入消费的输入 inputId 列表（按注入顺序；含 resume）。 */
+  readonly consumedInputIds?: string[];
   /** 外部打断申报原因；当前 ThreadHost 不产生，保留字段对齐 CallOutcome。 */
   readonly interruptedBy?: string;
   readonly startedAt: number;
@@ -857,6 +874,25 @@ export interface ThreadHostOptions {
   /** 系统提示词占位符上下文；按对象引用在渲染时读取当前值（不深拷贝）。 */
   readonly systemContext?: PlaceholderContext;
   readonly maxSteps?: number;
+  /**
+   * 步边界注入 Thread Inbox 的 pending 输入（默认关闭）。启用后，一次
+   * runInput 在工具步/继续步的边界与成功收尾前消费其余 pending 输入并注入
+   * 当前回合（user → user 消息、reminder → 带 source 的 system 消息、resume →
+   * 消费即弃），使其在下一次模型请求可见；outcome 带 consumedInputIds /
+   * consumedSourceRefs。关闭时保持「一次 runInput 只消费一条输入」的旧契约。
+   */
+  readonly injectPendingInputs?: boolean;
+  /**
+   * 步边界注入候选的可选过滤谓词（仅 `injectPendingInputs` 启用时生效）：返回
+   * false 的 pending 输入本轮不注入、保持 pending（例如宿主按执行作用域拒绝
+   * 上一任务残留的跨作用域唤醒串入当前任务轮）。缺省接受所有候选。
+   */
+  readonly shouldInjectPendingInput?: (input: {
+    readonly inputId: string;
+    readonly text: string;
+    readonly turnKind: TurnKind;
+    readonly metadata?: Record<string, unknown>;
+  }) => boolean;
   readonly runtimeBarrier?: RuntimeBarrier;
   readonly toolResultArchive?: ThreadHostToolResultArchive;
   /** 能力方核对证据；未提供时宿主仅用本实例效果日志与结果档案判断，绝不伪造 absent。 */
@@ -2798,6 +2834,9 @@ export class ThreadHost {
     const images = readMetadataImages(metadata);
     const turnKind: TurnKind = options.turnKind ?? pending.turnKind ?? 'user';
     let turnId = '';
+    // 步边界注入产生的消费身份（本回合 outcome 携带，见 executeCall）。
+    const consumedInputIds: string[] = [];
+    const consumedSourceRefs: string[] = [];
 
     try {
       // PreCallStart 准入 guard 在任何 Call 生命周期副作用之前（旧语义）：拒绝时
@@ -2931,6 +2970,8 @@ export class ThreadHost {
         callIndex,
         turnId,
         observation,
+        consumedInputIds,
+        consumedSourceRefs,
         ...(source !== undefined ? { source } : {}),
         ...(sourceRef !== undefined ? { sourceRef } : {}),
       });
@@ -2949,6 +2990,8 @@ export class ThreadHost {
           decisionIds,
           toolCallIds,
         }, pickOutcomeExtras({
+          consumedInputIds,
+          consumedSourceRefs,
           ...(source !== undefined ? { source } : {}),
           ...(sourceRef !== undefined ? { sourceRef } : {}),
           pendingWakeups: this.collectPendingWakeups(),
@@ -2973,6 +3016,8 @@ export class ThreadHost {
           facts,
           error: { code: error.code, message: error.message },
           ...pickOutcomeExtras({
+            consumedInputIds,
+            consumedSourceRefs,
             ...(source !== undefined ? { source } : {}),
             ...(sourceRef !== undefined ? { sourceRef } : {}),
             pendingWakeups: this.collectPendingWakeups(),
@@ -3818,6 +3863,8 @@ export class ThreadHost {
     readonly callIndex: number;
     readonly turnId: string;
     readonly observation: RunObservationState;
+    readonly consumedInputIds: string[];
+    readonly consumedSourceRefs: string[];
     readonly source?: string;
     readonly sourceRef?: string;
   }): Promise<ThreadHostCallOutcome> {
@@ -3832,6 +3879,8 @@ export class ThreadHost {
       callIndex,
       turnId,
       observation,
+      consumedInputIds,
+      consumedSourceRefs,
       source,
       sourceRef,
     } = input;
@@ -3845,10 +3894,135 @@ export class ThreadHost {
     const buildExtras = (pendingWakeups: readonly PendingWakeup[]): ThreadHostOutcomeExtras =>
       pickOutcomeExtras({
         pendingWakeups,
+        consumedInputIds,
+        consumedSourceRefs,
         ...(source !== undefined ? { source } : {}),
         ...(sourceRef !== undefined ? { sourceRef } : {}),
         ...(currentModel() !== undefined ? { model: currentModel() } : {}),
       });
+    // 步边界注入开关（宿主级默认关闭；runInput 选项可覆盖）。
+    const injectPendingInputs = options.injectPendingInputs ?? this.options.injectPendingInputs === true;
+    // 本轮内 PreCallStart 拒绝或因故未能消费的候选：本回合内跳过，不再每步重评。
+    const skippedInputIds = new Set<string>();
+    /**
+     * 步边界注入：消费 Thread Inbox 中其余 pending 输入并注入当前回合
+     * （对齐旧 react-loop 的 drainQueuedInputs/_drainAndInjectQueuedInputs）：
+     * - user → user 消息块（含 images）；reminder → 带 source 的 system 消息块；
+     * - resume → 消费即弃（只记 input.consumed，不落块、不进 consumedSourceRefs）；
+     * - 注入不产生新 turn/outcome，consumedInputIds/consumedSourceRefs 随本回合
+     *   终态 outcome 落定；被注入项的 blockId 仍为 `input:<inputId>`。
+     * 必须只在工具结果块全部提交之后调用（工具尾部闭合，块结构校验才通过）。
+     */
+    const drainPendingInputsIntoCall = async (): Promise<{
+      readonly injected: boolean;
+      readonly stopped: boolean;
+    }> => {
+      let injected = false;
+      while (true) {
+        const projection = await this.store.readProjection(this.threadId);
+        const candidate = projection.pendingInputIds.find(
+          (inputId) => inputId !== pending.inputId && !skippedInputIds.has(inputId),
+        );
+        if (candidate === undefined) break;
+        const prefix = await this.store.readCommittedPrefix(this.threadId);
+        const acceptedFact = this.findAcceptedInput(prefix, candidate);
+        const accepted = acceptedFact?.payload as InputAcceptedPayload | undefined;
+        if (!accepted || typeof accepted.text !== 'string') {
+          skippedInputIds.add(candidate);
+          continue;
+        }
+        const split = splitInputMetadata(accepted.metadata);
+        const metadata = split.metadata ?? {};
+        const turnKind: TurnKind = accepted.turnKind ?? 'user';
+        // 宿主可选过滤（如按执行作用域拒绝跨作用域残留唤醒串入当前任务轮）。
+        if (
+          this.options.shouldInjectPendingInput !== undefined
+          && this.options.shouldInjectPendingInput({
+            inputId: candidate,
+            text: accepted.text,
+            turnKind,
+            ...(accepted.metadata !== undefined ? { metadata: accepted.metadata } : {}),
+          }) === false
+        ) {
+          skippedInputIds.add(candidate);
+          continue;
+        }
+        const injectSource = readMetadataString(metadata, 'source');
+        const injectSourceRef = readMetadataString(metadata, 'sourceRef');
+        // 逐项 PreCallStart 准入（上下文与正常输入同形）；Deny 时输入保持 pending，
+        // 本回合跳过该项（不阻塞其它候选）。
+        const admission = await this.hooksRegistry.executeDecision(
+          CoreLifecycle.PreCallStart,
+          {
+            input: accepted.text,
+            options: {
+              kind: turnKind,
+              ...(injectSource !== undefined ? { source: injectSource } : {}),
+              ...(injectSourceRef !== undefined ? { sourceRef: injectSourceRef } : {}),
+            } satisfies CallTurnOptions,
+            ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
+            agent: this.facade as unknown as PreCallStartContext['agent'],
+          } satisfies PreCallStartContext,
+        );
+        if (normalizeDecision(admission) === Decision.Deny) {
+          skippedInputIds.add(candidate);
+          continue;
+        }
+        const consume = await this.runtime.consumeInput(
+          candidate,
+          this.nextMeta('input.consume.inject'),
+          { consumedByInputId: pending.inputId },
+        );
+        if (consume.status === 'rejected') {
+          if (consume.reason === 'input_not_pending') {
+            skippedInputIds.add(candidate);
+            continue;
+          }
+          // head 冻结 / 执行权失效等：停止本轮注入，剩余输入留给后继 head 或下一轮。
+          return { injected, stopped: true };
+        }
+        if (consume.status === 'duplicate') {
+          skippedInputIds.add(candidate);
+          continue;
+        }
+        facts.push(consume.fact);
+        consumedInputIds.push(candidate);
+        // 随注入项流动的能力激活与 metadata（消费入口与 call 边界互斥：注入项
+        // 没有 CallStart，旧插话路径同源在此派发）。
+        if (split.activations !== undefined && split.activations.length > 0) {
+          await this.dispatchFeatureActivations(split.activations, 'input-activation');
+        }
+        if (Object.keys(metadata).length > 0) {
+          await this.dispatchTurnMetadata(metadata);
+        }
+        // 激活/元数据产生的贡献先落块，再落本条输入消息（旧插话路径同序）。
+        if (this.pendingContributions.length > 0) {
+          await this.flushPendingContributions({ factSink: facts });
+        }
+        if (turnKind !== 'resume') {
+          try {
+            await this.commitInputContribution(
+              candidate,
+              accepted.text,
+              facts,
+              buildInputBlockMessage(accepted.text, metadata, turnKind),
+            );
+          } catch (error) {
+            if (error instanceof ThreadHostLedgerRejection) {
+              // 落块被拒（如接续冻结）：已消费事实成立，正文块由恢复路径补齐。
+              return { injected, stopped: true };
+            }
+            throw error;
+          }
+          if (injectSourceRef !== undefined) consumedSourceRefs.push(injectSourceRef);
+          injected = true;
+        }
+      }
+      if (injected) {
+        await this.syncWorkingContext();
+      }
+      return { injected, stopped: false };
+    };
     const cancelNow = async (): Promise<ThreadHostCallOutcome> => {
       await this.dispatchTurnInterrupted({
         observation,
@@ -3870,6 +4044,8 @@ export class ThreadHost {
         callIndex,
         turnId,
         observation,
+        consumedInputIds,
+        consumedSourceRefs,
         ...(source !== undefined ? { source } : {}),
         ...(sourceRef !== undefined ? { sourceRef } : {}),
         ...(currentModel() !== undefined ? { model: currentModel() } : {}),
@@ -3976,6 +4152,8 @@ export class ThreadHost {
               callIndex,
               turnId,
               observation,
+              consumedInputIds,
+              consumedSourceRefs,
               error: {
                 code: classified.category,
                 message: classified.message,
@@ -4026,6 +4204,8 @@ export class ThreadHost {
                 callIndex,
                 turnId,
                 observation,
+                consumedInputIds,
+                consumedSourceRefs,
                 error: { code: 'output_truncated', message },
                 ...(source !== undefined ? { source } : {}),
                 ...(sourceRef !== undefined ? { sourceRef } : {}),
@@ -4073,6 +4253,8 @@ export class ThreadHost {
               callIndex,
               turnId,
               observation,
+              consumedInputIds,
+              consumedSourceRefs,
               error: { code: 'empty_response', message },
               ...(source !== undefined ? { source } : {}),
               ...(sourceRef !== undefined ? { sourceRef } : {}),
@@ -4154,15 +4336,19 @@ export class ThreadHost {
             decision: stepFinishDecision.decision,
           });
           if (stepFinishResolution.action === 'continue') {
+            // 继续下一步前：步边界注入（旧 react-loop `continue` 分支的队列检查）。
+            if (injectPendingInputs && !options.signal?.aborted) {
+              await drainPendingInputsIntoCall();
+            }
             continue;
           }
-          this.currentTurnId = null;
           if (isStepFinishTruncationError({
             hasToolCalls: false,
             responseTruncated,
             action: stepFinishResolution.action,
           })) {
             const message = TRUNCATION_NOT_CONTINUED_MESSAGE;
+            this.currentTurnId = null;
             return this.finishCall({
               status: 'error',
               reason: 'output_truncated',
@@ -4177,12 +4363,21 @@ export class ThreadHost {
               callIndex,
               turnId,
               observation,
+              consumedInputIds,
+              consumedSourceRefs,
               error: { code: 'output_truncated', message },
               ...(source !== undefined ? { source } : {}),
               ...(sourceRef !== undefined ? { sourceRef } : {}),
               ...(currentModel() !== undefined ? { model: currentModel() } : {}),
             });
           }
+          // 成功收尾前：旧 react-loop 的自然完成队列检查——有待注入输入则继续
+          // 同一回合（不调用 finishCall），使下一次模型请求看到它们。
+          if (injectPendingInputs && !options.signal?.aborted) {
+            const drained = await drainPendingInputsIntoCall();
+            if (drained.injected) continue;
+          }
+          this.currentTurnId = null;
           return this.finishCall({
             status: 'completed',
             reason: stepFinishResolution.denied ? 'hook_denied' : 'completed',
@@ -4197,6 +4392,8 @@ export class ThreadHost {
             callIndex,
             turnId,
             observation,
+            consumedInputIds,
+            consumedSourceRefs,
             ...(source !== undefined ? { source } : {}),
             ...(sourceRef !== undefined ? { sourceRef } : {}),
             ...(currentModel() !== undefined ? { model: currentModel() } : {}),
@@ -4243,6 +4440,12 @@ export class ThreadHost {
           decision: stepFinishDecision.decision,
         });
         if (stepFinishResolution.action === 'end') {
+          // 旧 hook end 的收尾队列检查：有待注入输入则撤销完成并继续同一回合
+          // （避免带着 completed 误报完成，旧 ADR-0031 步骤一口径）。
+          if (injectPendingInputs && !options.signal?.aborted) {
+            const drained = await drainPendingInputsIntoCall();
+            if (drained.injected) continue;
+          }
           this.currentTurnId = null;
           return this.finishCall({
             status: 'completed',
@@ -4258,10 +4461,17 @@ export class ThreadHost {
             callIndex,
             turnId,
             observation,
+            consumedInputIds,
+            consumedSourceRefs,
             ...(source !== undefined ? { source } : {}),
             ...(sourceRef !== undefined ? { sourceRef } : {}),
             ...(currentModel() !== undefined ? { model: currentModel() } : {}),
           });
+        }
+        // 工具步结束（继续下一步前）：步边界注入，下一次模型请求即可见
+        // （工具结果块已全部提交，工具尾部闭合）。
+        if (injectPendingInputs && !options.signal?.aborted) {
+          await drainPendingInputsIntoCall();
         }
       }
     } catch (error) {
@@ -4355,6 +4565,8 @@ export class ThreadHost {
       callIndex,
       turnId,
       observation,
+      consumedInputIds,
+      consumedSourceRefs,
       ...(source !== undefined ? { source } : {}),
       ...(sourceRef !== undefined ? { sourceRef } : {}),
       ...(currentModel() !== undefined ? { model: currentModel() } : {}),
@@ -4381,6 +4593,8 @@ export class ThreadHost {
       readonly statusCode?: number;
       readonly retryable?: boolean;
     };
+    readonly consumedInputIds?: readonly string[];
+    readonly consumedSourceRefs?: readonly string[];
     readonly source?: string;
     readonly sourceRef?: string;
     readonly model?: ModelRequestOutcome;
@@ -4421,6 +4635,8 @@ export class ThreadHost {
       : undefined;
     const extras = pickOutcomeExtras({
       pendingWakeups,
+      ...(input.consumedInputIds !== undefined ? { consumedInputIds: input.consumedInputIds } : {}),
+      ...(input.consumedSourceRefs !== undefined ? { consumedSourceRefs: input.consumedSourceRefs } : {}),
       ...(input.source !== undefined ? { source: input.source } : {}),
       ...(input.sourceRef !== undefined ? { sourceRef: input.sourceRef } : {}),
       ...(input.model !== undefined ? { model: input.model } : {}),

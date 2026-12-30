@@ -307,6 +307,12 @@ export interface CallOutcome {
    */
   consumedSourceRefs?: string[];
   /**
+   * 本回合内经 step 边界注入消费的输入 inputId 列表，按注入顺序排列。
+   * 宿主机按这些身份结算等待该输入的调用方/工单；缺省表示本回合没有额外
+   * 消费的 pending 输入。
+   */
+  consumedInputIds?: string[];
+  /**
    * 本次 call 因外部 interrupt() 终止时，打断方申报的原因标识（宿主自有
    * 词汇，如 'context_rotation'）。框架只运输不解释；缺省表示打断未申报
    * 原因（用户手动打断 / 宿主 quiesce）。仅 status === 'cancelled' 时出现。

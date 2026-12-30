@@ -176,6 +176,15 @@ const PAYLOAD_KEYS: Record<ThreadEventKind, readonly string[]> = {
   'thread.unarchived': [],
   'thread.deleted': [],
 };
+/**
+ * 除必需键（PAYLOAD_KEYS）外允许出现的存储 payload 可选键。
+ *
+ * `input.consumed.consumedByInputId` 由 be18e81 的步边界注入写入；只允许它可选出现，
+ * 旧账本（2 键）与新账本（3 键）都通过同一套键集合校验，回滚 be18e81 后新账本仍可读。
+ */
+const PAYLOAD_OPTIONAL_KEYS: Partial<Record<ThreadEventKind, readonly string[]>> = {
+  'input.consumed': ['consumedByInputId'],
+};
 const SNAPSHOT_KEYS = ['formatVersion', 'threadId', 'through', 'prefixDigest', 'state', 'digest'] as const;
 const SNAPSHOT_STATE_KEYS = [
   'headSessionId',
@@ -255,6 +264,18 @@ function hasExactKeys(value: Record<string, unknown>, expected: readonly string[
   return (
     actual.length === expected.length
     && expected.every((key) => Object.prototype.hasOwnProperty.call(value, key))
+  );
+}
+
+function hasPayloadKeys(
+  value: Record<string, unknown>,
+  required: readonly string[],
+  optional: readonly string[],
+): boolean {
+  const allowed = new Set([...required, ...optional]);
+  return (
+    required.every((key) => Object.prototype.hasOwnProperty.call(value, key))
+    && Object.keys(value).every((key) => allowed.has(key))
   );
 }
 
@@ -617,7 +638,6 @@ const THREAD_CREATED_BRANCH_KEYS = ['initialSessionId', 'generation', 'branchOf'
 const INPUT_ACCEPTED_METADATA_KEYS = ['inputId', 'text', 'metadata'] as const;
 const INPUT_ACCEPTED_TURN_KIND_KEYS = ['inputId', 'text', 'turnKind'] as const;
 const INPUT_ACCEPTED_ALL_KEYS = ['inputId', 'text', 'metadata', 'turnKind'] as const;
-const INPUT_CONSUMED_BY_KEYS = ['inputId', 'sessionId', 'consumedByInputId'] as const;
 const SUCCESSOR_READY_PLAN_KEYS = ['successionId', 'candidateSessionId', 'plan'] as const;
 const HEAD_ADVANCED_BASE_KEYS = ['successionId', 'fromSessionId', 'toSessionId'] as const;
 const HEAD_ADVANCED_DIGEST_KEYS = [
@@ -681,15 +701,6 @@ function storedPayloadShapeError(kind: ThreadEventKind, payload: Record<string, 
     }
     return 'stored payload for input.accepted has unexpected or missing fields';
   }
-  if (kind === 'input.consumed') {
-    if (
-      hasExactKeys(payload, PAYLOAD_KEYS['input.consumed'])
-      || hasExactKeys(payload, INPUT_CONSUMED_BY_KEYS)
-    ) {
-      return null;
-    }
-    return 'stored payload for input.consumed has unexpected or missing fields';
-  }
   if (kind === 'session.successor.ready') {
     if (
       hasExactKeys(payload, PAYLOAD_KEYS['session.successor.ready'])
@@ -728,7 +739,7 @@ function storedPayloadShapeError(kind: ThreadEventKind, payload: Record<string, 
     }
     return 'stored payload for decision.recorded has unexpected or missing fields';
   }
-  if (!hasExactKeys(payload, PAYLOAD_KEYS[kind])) {
+  if (!hasPayloadKeys(payload, PAYLOAD_KEYS[kind], PAYLOAD_OPTIONAL_KEYS[kind] ?? [])) {
     return `stored payload for ${kind} has unexpected or missing fields`;
   }
   return null;

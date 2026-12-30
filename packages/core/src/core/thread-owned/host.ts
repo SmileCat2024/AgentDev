@@ -129,14 +129,8 @@ import { classifyExecutionError } from '../agent/execution-error.js';
 import {
   MAX_EMPTY_RESPONSE_RETRIES,
   TRUNCATED_WITHOUT_CONTENT_MESSAGE,
-  TRUNCATION_NOT_CONTINUED_MESSAGE,
   emptyResponseExhaustedMessage,
-  isEmptyModelResponse,
-  isLegitimateEmptyResponse,
-  isOutputTruncated,
-  isTruncatedWithoutContent,
   requestModelWithAuthRecovery,
-  withEmptyRetries,
 } from '../agent/model-request.js';
 import {
   buildErrorExecResult,
@@ -144,12 +138,10 @@ import {
   executeToolWithTermination,
   toToolExecResult,
 } from '../agent/tool-execution.js';
-import {
-  isStepFinishTruncationError,
-  resolveStepFinishAction,
-  runToolBatch,
-} from '../agent/step-policy.js';
-import { getRetryDelay, sleep } from '../retry.js';
+import { runToolBatch } from '../agent/step-policy.js';
+import { runLoop } from '../loop/kernel.js';
+import type { LoopPorts } from '../loop/ports.js';
+import type { LoopResult } from '../loop/types.js';
 import type { DataSourceRegistry as DataSourceRegistryType } from '../../template/data-source.js';
 
 import type { ThreadEventStore } from './store.js';
@@ -2866,7 +2858,7 @@ export class ThreadHost {
     const consumedSourceRefs: string[] = [];
 
     try {
-      // PreCallStart 准入 guard 在任何 Call 生命周期副作用之前（旧语义）：拒绝时
+      // PreCallStart 准入 guard 先于任何 Call 生命周期副作用：拒绝时
       // 不消费输入、不写账本事实、不发 call.start / turn.started，输入保持 pending。
       const admission = await this.hooksRegistry.executeDecision(
         CoreLifecycle.PreCallStart,
@@ -2967,9 +2959,8 @@ export class ThreadHost {
         );
       }
       facts.push(consume.fact);
-      // turnKind:'resume' 语义（对齐旧 Agent.onCall 对 kind:'resume' 不追加消息）：
-      // 续作输入只记 input.consumed，不提交 input:<id> 消息块；否则空文本会变成
-      // 模型可见的合成空 user 消息。
+      // turnKind:'resume'：续作输入只记 input.consumed，不提交 input:<id> 消息块
+      // （对 kind:'resume' 不追加消息）；否则空文本会变成模型可见的合成空 user 消息。
       if (turnKind !== 'resume') {
         const contribution = await this.commitInputContribution(inputId, effectiveInput, facts, buildInputBlockMessage(effectiveInput, metadata, turnKind));
         effectiveInput = contribution.content;
@@ -3386,7 +3377,7 @@ export class ThreadHost {
   /**
    * 按当前 Feature 数据源注册表与 `systemContext` 渲染系统提示词。
    *
-   * 语义对齐旧 `TemplateResolver.resolve()`：字符串与 `{ file }` 走
+   * 与 `TemplateResolver.resolve()` 同语义：字符串与 `{ file }` 走
    * `PlaceholderResolver.resolve`，`TemplateComposer` 直接 `render`；
    * 裸数据源 / 条件模板交给等价 composer 渲染。`systemContext` 按对象引用在
    * 每次渲染时读取当前值，不在装配阶段快照。
@@ -3880,6 +3871,22 @@ export class ThreadHost {
 
   // ========== 内部：call 循环 ==========
 
+  /** 子代理 Feature 池的活跃代理事实（StepFinish 决策上下文）。 */
+  private hasActiveSubAgents(): boolean {
+    const subAgentFeature = this.features.get('subagent') as unknown as {
+      readonly agentPool?: { hasActiveAgents?: () => boolean };
+    } | undefined;
+    return subAgentFeature?.agentPool?.hasActiveAgents?.() ?? false;
+  }
+
+  /** 子代理 Feature 池的待处理消息事实（StepFinish 决策上下文）。 */
+  private hasPendingMessages(): boolean {
+    const subAgentFeature = this.features.get('subagent') as unknown as {
+      readonly agentPool?: { hasPendingMessages?: () => boolean };
+    } | undefined;
+    return subAgentFeature?.agentPool?.hasPendingMessages?.() ?? false;
+  }
+
   private async executeCall(input: {
     readonly pending: ThreadHostPendingInput;
     readonly effectiveInput: string;
@@ -3934,7 +3941,7 @@ export class ThreadHost {
     const skippedInputIds = new Set<string>();
     /**
      * 步边界注入：消费 Thread Inbox 中其余 pending 输入并注入当前回合
-     * （对齐旧 react-loop 的 drainQueuedInputs/_drainAndInjectQueuedInputs）：
+     * （循环内核 `drainPendingInputs` 端口在 ThreadHost 侧的语义实现）：
      * - user → user 消息块（含 images）；reminder → 带 source 的 system 消息块；
      * - resume → 消费即弃（只记 input.consumed，不落块、不进 consumedSourceRefs）；
      * - 注入不产生新 turn/outcome，consumedInputIds/consumedSourceRefs 随本回合
@@ -4051,18 +4058,21 @@ export class ThreadHost {
       }
       return { injected, stopped: false };
     };
-    /**
-     * 错误完成前的步边界注入（旧 react-loop 对「对象结果」的完成前队列检查，
-     * W37-R3）：API 错误、无正文截断、空响应耗尽、长度截断未继续都在旧版走
-     * `typeof stepResult === 'object'` → drain → 有注入则继续同一 call。
-     * 取消/中断（signal 已中止）与 loop 耗尽（limit_reached）不注入。
-     */
-    const drainBeforeErrorFinish = async (): Promise<boolean> => {
-      if (!injectPendingInputs || options.signal?.aborted) return false;
-      const drained = await drainPendingInputsIntoCall();
-      return drained.injected;
+    // 共享编排内核的 ThreadHost 驱动：核心控制流（步循环、中断检查、空响应重试、
+    // 截断判定、用量归因、注入触发点、StepFinish 决策与预算收尾）由内核承担；
+    // 下列端口实现 ThreadHost 独有的账本提交、工具三态、钩子派发与准入语义。
+    let haveFatal = false;
+    let fatalError: unknown;
+    const captureFatal = (error: unknown): unknown => {
+      if (!haveFatal) {
+        haveFatal = true;
+        fatalError = error;
+      }
+      return error;
     };
-    const cancelNow = async (): Promise<ThreadHostCallOutcome> => {
+
+    let cancelledOutcome: ThreadHostCallOutcome | null = null;
+    const finishAsCancelled = async (): Promise<ThreadHostCallOutcome> => {
       await this.dispatchTurnInterrupted({
         observation,
         turnId,
@@ -4092,435 +4102,407 @@ export class ThreadHost {
       });
     };
 
-    try {
-      stepLoop: for (let step = 0; step < maxSteps; step += 1) {
-        if (options.signal?.aborted) {
-          return cancelNow();
-        }
-        await this.syncWorkingContext();
-        await this.dispatchObserveHooks(CoreLifecycle.StepStart, {
-          step,
-          callIndex,
-          context: this.context,
-          input: effectiveInput,
-          agent: this.facade,
-        });
-        await this.flushPendingContributions({ factSink: facts });
+    let preparedStep: number | undefined;
+    let preparedFeatureStateRefs: readonly FeatureStateVersionRef[] = [];
+    let preparedRequestPrefix = 0;
+    let preparedRequestLedgerPrefix: readonly EventEnvelope[] = [];
+    let preparedRequestMessages: Message[] = [];
+    let decisionState:
+      | { readonly step: number; readonly decisionId: string; readonly target: HookEffectTarget }
+      | undefined;
+    let deliveriesConfirmedForStep: number | undefined;
+    let modelFailure: ExecutionError | undefined;
+    let stepFinishDenied = false;
 
-        const captured = await this.captureFeatureStatesInternal(
-          `before-decision:${callIndex}:${step}`,
+    /**
+     * 每步首次模型请求前的准备：捕获 Feature 状态快照并编译请求历史。
+     * 同一 step 的多次空响应重试复用同一份快照与请求消息。
+     */
+    const ensurePrepared = async (step: number): Promise<void> => {
+      if (preparedStep === step) return;
+      const captured = await this.captureFeatureStatesInternal(
+        `before-decision:${callIndex}:${step}`,
+      );
+      facts.push(...captured.facts);
+      if (captured.refs.length === 0 && !captured.statelessAssembly) {
+        throw new ThreadHostError(
+          'decision_state_unavailable',
+          'cannot record a model decision without a continuous feature state view; assemble at least one Feature that implements captureState',
+          { stage: 'decision' },
         );
-        facts.push(...captured.facts);
-        if (captured.refs.length === 0 && !captured.statelessAssembly) {
-          throw new ThreadHostError(
-            'decision_state_unavailable',
-            'cannot record a model decision without a continuous feature state view; assemble at least one Feature that implements captureState',
-            { stage: 'decision' },
-          );
-        }
+      }
+      let requestPrefix: number;
+      let requestLedgerPrefix: readonly EventEnvelope[];
+      let requestMessages: Message[];
+      try {
+        const prefix = await this.store.readCommittedPrefix(this.threadId);
+        requestLedgerPrefix = prefix;
+        requestPrefix = prefix.length;
+        requestMessages = toWireMessages(
+          compileSessionMessages(prefix, this.sessionId, requestPrefix),
+        );
+      } catch (error) {
+        throw new ThreadHostError(
+          'context_compile_failed',
+          `model request context could not be compiled: ${errorMessage(error)}`,
+          {
+            stage: 'request',
+            ...(error instanceof ThreadOwnedValidationError ? { reason: error.reason } : {}),
+          },
+        );
+      }
+      preparedStep = step;
+      preparedFeatureStateRefs = captured.refs;
+      preparedRequestPrefix = requestPrefix;
+      preparedRequestLedgerPrefix = requestLedgerPrefix;
+      preparedRequestMessages = requestMessages;
+    };
 
-        let requestPrefix: number;
-        let requestLedgerPrefix: readonly EventEnvelope[] = [];
-        let requestMessages: Message[];
+    /**
+     * 响应成功取得后确认工具结果交付：只有实际发给模型的请求包含目标工具结果，
+     * 才确认 `tool.result.delivered`。
+     */
+    const ensureDeliveries = async (step: number): Promise<void> => {
+      if (preparedStep !== step) await ensurePrepared(step);
+      if (deliveriesConfirmedForStep === step) return;
+      this.enqueueStoredToolDeliveries(preparedRequestLedgerPrefix, preparedRequestMessages);
+      await this.confirmPendingToolDeliveries(preparedRequestMessages, facts);
+      deliveriesConfirmedForStep = step;
+    };
+
+    /** 记录本步模型决策（StepFinish 决策目标与工具调用账本 id 的前缀）。 */
+    const ensureDecision = async (
+      step: number,
+    ): Promise<{ readonly decisionId: string; readonly target: HookEffectTarget }> => {
+      if (preparedStep !== step) await ensurePrepared(step);
+      if (decisionState !== undefined && decisionState.step === step) {
+        return { decisionId: decisionState.decisionId, target: decisionState.target };
+      }
+      const decisionId = this.makeId('decision');
+      const recorded = await this.composition.recordDecision(
+        {
+          decisionId,
+          featureStateRefs: preparedFeatureStateRefs,
+          contextPrefix: preparedRequestPrefix,
+        },
+        this.nextMeta('decision.record'),
+      );
+      if (recorded.status === 'rejected') {
+        throw new ThreadHostError(
+          'decision_state_unavailable',
+          `decision "${decisionId}" rejected: ${recorded.message}`,
+          { reason: recorded.reason, decisionId },
+        );
+      }
+      facts.push(recorded.fact);
+      decisionIds.push(decisionId);
+      const target: HookEffectTarget = { kind: 'decision', id: decisionId };
+      decisionState = { step, decisionId, target };
+      return { decisionId, target };
+    };
+
+    const hostPorts: LoopPorts = {
+      commitAssistant: async ({ response, callIndex: turn, step }) => {
         try {
-          const prefix = await this.store.readCommittedPrefix(this.threadId);
-          requestLedgerPrefix = prefix;
-          requestPrefix = prefix.length;
-          requestMessages = toWireMessages(
-            compileSessionMessages(prefix, this.sessionId, requestPrefix),
-          );
+          await ensureDeliveries(step);
+          lastResponse = response.content ?? '';
+          await this.commitBlockMessage({
+            producer: 'model-output',
+            kind: 'assistant',
+            message: buildAssistantBlockMessage(response),
+            factSink: facts,
+          });
+          emitAssistantResponseEvents(response, turn, this.sessionEventSink);
+          await this.syncWorkingContext();
         } catch (error) {
-          throw new ThreadHostError(
-            'context_compile_failed',
-            `model request context could not be compiled: ${errorMessage(error)}`,
-            {
-              stage: 'request',
-              ...(error instanceof ThreadOwnedValidationError ? { reason: error.reason } : {}),
-            },
-          );
+          throw captureFatal(error);
         }
-
-        let response!: LLMResponse;
-        let responseTruncated = false;
-        let legitimateEmpty = false;
-        // 每次物理请求现取当前 LLM、signal/llmOptions，并按请求单独观测。
-        const requestModel = (): Promise<LLMResponse> =>
-          runWithLogScope(
-            { namespace: 'thread.host.llm', tags: ['llm'] },
-            () =>
-              withObservedModelRequest(() => {
-                const llm = this.getLLM();
-                if (!llm) {
-                  throw new ThreadHostError(
-                    'model_request_failed',
-                    'ThreadHost.runInput requires an LLMClient (options.llm or options.config.llm)',
-                    { stage: 'request' },
-                  );
-                }
-                const chatOptions: LLMChatOptions | undefined = options.signal
-                  ? { ...(options.llmOptions ?? {}), signal: options.signal }
-                  : options.llmOptions;
-                return llm.chat(requestMessages, this.tools.getAll(), chatOptions);
-              }),
-          );
-        for (let emptyAttempt = 0; emptyAttempt <= MAX_EMPTY_RESPONSE_RETRIES; emptyAttempt += 1) {
-          // 模型归因以请求发出时刻的 meta 为准（与旧 react-loop 一致）。
-          const modelAtRequest = this.getModelControl().getLLMMeta();
+      },
+      commitToolResults: async ({ call, result }) => {
+        try {
+          await this.commitToolResultBlock(call, result, undefined, facts);
+        } catch (error) {
+          throw captureFatal(error);
+        }
+      },
+      runToolBatch: async ({ toolCalls, step, callIndex: turn }) => {
+        try {
+          const decision = await ensureDecision(step);
+          const toolBatch = await this.executeToolBatch({
+            toolCalls,
+            decisionId: decision.decisionId,
+            step,
+            callIndex: turn,
+            input: effectiveInput,
+            ...(options.signal ? { signal: options.signal } : {}),
+            facts,
+            toolCallIds,
+          });
+          await this.flushPendingContributions({ factSink: facts });
+          return { interrupted: toolBatch.interrupted, waitCalled: toolBatch.waitCalled };
+        } catch (error) {
+          throw captureFatal(error);
+        }
+      },
+      emitError: () => {
+        // ThreadHost 不向账本伪造 assistant 错误消息块；错误事实经内核终态回流到 outcome。
+      },
+      drainPendingInputs: async () => {
+        if (!injectPendingInputs || options.signal?.aborted || haveFatal) {
+          return { injected: false, sourceRefs: [] };
+        }
+        const before = consumedSourceRefs.length;
+        const drained = await drainPendingInputsIntoCall();
+        return {
+          injected: drained.injected,
+          sourceRefs: drained.injected ? consumedSourceRefs.slice(before) : [],
+        };
+      },
+      stepPersistence: { kind: 'none' },
+      turnControl: {
+        kind: 'abort',
+        interrupt: async () => {
           try {
-            response = await requestModelWithAuthRecovery(requestModel, {
+            const outcome = await finishAsCancelled();
+            cancelledOutcome = outcome;
+            return {
+              finalResponse: outcome.response,
+              completed: false,
+              turns: outcome.steps,
+              finishReason: 'cancelled',
+            };
+          } catch (error) {
+            throw captureFatal(error);
+          }
+        },
+      },
+      hookSurface: {
+        kind: 'reverse-only',
+        runReverseStepStart: async ({ step, callIndex: turn }) => {
+          try {
+            await this.dispatchObserveHooks(CoreLifecycle.StepStart, {
+              step,
+              callIndex: turn,
+              context: this.context,
+              input: effectiveInput,
+              agent: this.facade,
+            });
+            await this.flushPendingContributions({ factSink: facts });
+          } catch (error) {
+            throw captureFatal(error);
+          }
+        },
+        runReverseStepFinish: async ({
+          step,
+          callIndex: turn,
+          llmResponse,
+          toolCallsCount,
+          waitCalled,
+        }) => {
+          try {
+            await ensureDeliveries(step);
+            lastResponse = llmResponse.content ?? '';
+            const decision = await ensureDecision(step);
+            const stepFinishDecision = await this.dispatchGuardHooks(
+              CoreLifecycle.StepFinish,
+              {
+                step,
+                callIndex: turn,
+                context: this.context,
+                input: effectiveInput,
+                agent: this.facade,
+                llmResponse,
+                toolCallsCount,
+                hasActiveSubAgents: this.hasActiveSubAgents(),
+                hasPendingMessages: this.hasPendingMessages(),
+                hasPendingWakeups: this.collectPendingWakeups().length > 0,
+                waitCalled,
+              } satisfies StepFinishDecisionContext,
+              decision.target,
+              facts,
+            );
+            steps = step + 1;
+            stepFinishDenied = stepFinishDecision.decision === Decision.Deny;
+            await this.flushPendingContributions({ factSink: facts });
+            return stepFinishDecision.decision;
+          } catch (error) {
+            throw captureFatal(error);
+          }
+        },
+      },
+      continuation: { kind: 'none' },
+      modelControl: {
+        kind: 'readonly',
+        getLLMMeta: () => this.getModelControl().getLLMMeta(),
+        hasModelResolver: () => this.getModelControl().hasModelResolver(),
+        setModel: (presetName, opts) => this.getModelControl().setModel(presetName, opts),
+        requestModel: async ({ step }) => {
+          try {
+            if (preparedStep !== step) await ensurePrepared(step);
+          } catch (error) {
+            throw captureFatal(error);
+          }
+          modelFailure = undefined;
+          const requestMessages = preparedRequestMessages;
+          const requestModelOnce = (): Promise<LLMResponse> =>
+            runWithLogScope(
+              { namespace: 'thread.host.llm', tags: ['llm'] },
+              () =>
+                withObservedModelRequest(() => {
+                  const llm = this.getLLM();
+                  if (!llm) {
+                    throw new ThreadHostError(
+                      'model_request_failed',
+                      'ThreadHost.runInput requires an LLMClient (options.llm or options.config.llm)',
+                      { stage: 'request' },
+                    );
+                  }
+                  const chatOptions: LLMChatOptions | undefined = options.signal
+                    ? { ...(options.llmOptions ?? {}), signal: options.signal }
+                    : options.llmOptions;
+                  return llm.chat(requestMessages, this.tools.getAll(), chatOptions);
+                }),
+            );
+          try {
+            const response = await requestModelWithAuthRecovery(requestModelOnce, {
               getLLMMeta: () => this.getModelControl().getLLMMeta(),
               hasModelResolver: () => this.getModelControl().hasModelResolver(),
               setModel: (presetName, opts) => this.getModelControl().setModel(presetName, opts),
             });
+            providerStopReason = response.stopReason;
+            return response;
           } catch (error) {
-            if (options.signal?.aborted) {
-              return cancelNow();
-            }
-            const classified = classifyExecutionError(error, {
-              fallbackCategory: 'model_request_failed',
-            });
-            // 旧版错误对象结果也先 drain：有 pending 输入则注入并继续同一 call
-            // （重试由下一步模型请求自然发生），无注入才按错误收尾。
-            if (await drainBeforeErrorFinish()) continue stepLoop;
-            return this.finishCall({
-              status: 'error',
-              reason: classified.category,
-              inputId: pending.inputId,
-              response: lastResponse,
-              steps,
-              facts,
-              decisionIds,
-              toolCallIds,
-              startedAt,
-              input: effectiveInput,
-              callIndex,
-              turnId,
-              observation,
-              consumedInputIds,
-              consumedSourceRefs,
-              error: {
-                code: classified.category,
-                message: classified.message,
-                ...(typeof classified.statusCode === 'number'
-                  ? { statusCode: classified.statusCode }
-                  : {}),
-                ...(typeof classified.retryable === 'boolean'
-                  ? { retryable: classified.retryable }
-                  : {}),
-              },
-              ...(source !== undefined ? { source } : {}),
-              ...(sourceRef !== undefined ? { sourceRef } : {}),
-              ...(currentModel() !== undefined ? { model: currentModel() } : {}),
-            });
-          }
-
-          providerStopReason = response.stopReason;
-          if (response.usage) {
-            this.usageStats.record(
-              callIndex,
-              step,
-              response.usage,
-              {
-                ...(modelAtRequest.modelName ? { modelName: modelAtRequest.modelName } : {}),
-                ...(modelAtRequest.presetName ? { presetName: modelAtRequest.presetName } : {}),
-              },
-              response.timing,
-            );
-          }
-
-          const truncated = isOutputTruncated(response);
-          if (truncated) {
-            response = { ...response, toolCalls: undefined };
-            if (isTruncatedWithoutContent(response)) {
-              const message = TRUNCATED_WITHOUT_CONTENT_MESSAGE;
-              if (await drainBeforeErrorFinish()) continue stepLoop;
-              this.currentTurnId = null;
-              return this.finishCall({
-                status: 'error',
-                reason: 'output_truncated',
-                inputId: pending.inputId,
-                response: '',
-                steps,
-                facts,
-                decisionIds,
-                toolCallIds,
-                startedAt,
-                input: effectiveInput,
-                callIndex,
-                turnId,
-                observation,
-                consumedInputIds,
-                consumedSourceRefs,
-                error: { code: 'output_truncated', message },
-                ...(source !== undefined ? { source } : {}),
-                ...(sourceRef !== undefined ? { sourceRef } : {}),
-                ...(currentModel() !== undefined ? { model: currentModel() } : {}),
+            if (
+              !options.signal?.aborted
+              && !(error instanceof Error && error.name === 'AbortError')
+            ) {
+              modelFailure = classifyExecutionError(error, {
+                fallbackCategory: 'model_request_failed',
               });
             }
-            responseTruncated = true;
-            if (response.timing && emptyAttempt > 0) {
-              response = { ...response, timing: withEmptyRetries(response.timing, emptyAttempt) };
-            }
-            break;
+            throw error;
           }
-
-          if (isEmptyModelResponse(response)) {
-            const isLegitimateEmpty = isLegitimateEmptyResponse(response);
-            if (isLegitimateEmpty) {
-              legitimateEmpty = true;
-              if (response.timing && emptyAttempt > 0) {
-                response = { ...response, timing: withEmptyRetries(response.timing, emptyAttempt) };
-              }
-              break;
-            }
-            if (emptyAttempt < MAX_EMPTY_RESPONSE_RETRIES) {
-              if (options.signal?.aborted) return cancelNow();
-              try {
-                await sleep(getRetryDelay(emptyAttempt + 1), options.signal);
-              } catch {
-                if (options.signal?.aborted) return cancelNow();
-              }
-              continue;
-            }
-            const message = emptyResponseExhaustedMessage(MAX_EMPTY_RESPONSE_RETRIES);
-            if (await drainBeforeErrorFinish()) continue stepLoop;
-            this.currentTurnId = null;
-            return this.finishCall({
-              status: 'error',
-              reason: 'empty_response',
-              inputId: pending.inputId,
-              response: '',
-              steps,
-              facts,
-              decisionIds,
-              toolCallIds,
-              startedAt,
-              input: effectiveInput,
-              callIndex,
-              turnId,
-              observation,
-              consumedInputIds,
-              consumedSourceRefs,
-              error: { code: 'empty_response', message },
-              ...(source !== undefined ? { source } : {}),
-              ...(sourceRef !== undefined ? { sourceRef } : {}),
-              ...(currentModel() !== undefined ? { model: currentModel() } : {}),
-            });
+        },
+      },
+      observation: {
+        enterStep: () => {
+          preparedStep = undefined;
+          preparedFeatureStateRefs = [];
+          preparedRequestPrefix = 0;
+          preparedRequestLedgerPrefix = [];
+          preparedRequestMessages = [];
+          decisionState = undefined;
+          deliveriesConfirmedForStep = undefined;
+          modelFailure = undefined;
+          stepFinishDenied = false;
+        },
+        recordUsage: ({ callIndex: turn, step, usage, model, timing }) => {
+          this.usageStats.record(turn, step, usage, model, timing);
+        },
+        endCallUsage: (turn) => {
+          this.usageStats.endCall(turn);
+        },
+        publishContext: async () => {
+          try {
+            await this.syncWorkingContext();
+          } catch (error) {
+            throw captureFatal(error);
           }
-          if (response.timing && emptyAttempt > 0) {
-            response = { ...response, timing: withEmptyRetries(response.timing, emptyAttempt) };
-          }
-          break;
-        }
+        },
+        recordLegitimateEmpty: () => {
+          // 合法空响应不落消息、不发事件。
+        },
+      },
+      budget: {
+        maxSteps,
+        pendingWakeupCount: () => this.collectPendingWakeups().length,
+      },
+      transcript: {
+        lastAssistantContent: () => (lastResponse.length > 0 ? lastResponse : undefined),
+        lastMessageContent: () => lastResponse,
+      },
+    };
 
-        // 只有包含目标工具结果的实际模型请求成功取得响应，才确认
-        // `tool.result.delivered`；Hook 改写历史或注入内容导致
-        // 请求与账本不一致、没有下一次请求都不得把已存结果伪造为已交付。
-        // 重启后待交付结果由已提交块与运行时 stored 状态共同重建。
-        this.enqueueStoredToolDeliveries(requestLedgerPrefix, requestMessages);
-        await this.confirmPendingToolDeliveries(requestMessages, facts);
-
-        const normalizedResponse: LLMResponse = response;
-        lastResponse = normalizedResponse.content ?? '';
-        if (!legitimateEmpty) {
-          await this.commitBlockMessage({
-            producer: 'model-output',
-            kind: 'assistant',
-            message: buildAssistantBlockMessage(normalizedResponse),
-            factSink: facts,
-          });
-          emitAssistantResponseEvents(normalizedResponse, callIndex, this.sessionEventSink);
-          await this.syncWorkingContext();
-        }
-
-        const decisionId = this.makeId('decision');
-        const recorded = await this.composition.recordDecision(
-          {
-            decisionId,
-            featureStateRefs: captured.refs,
-            contextPrefix: requestPrefix,
-          },
-          this.nextMeta('decision.record'),
-        );
-        if (recorded.status === 'rejected') {
-          throw new ThreadHostError(
-            'decision_state_unavailable',
-            `decision "${decisionId}" rejected: ${recorded.message}`,
-            { reason: recorded.reason, decisionId },
-          );
-        }
-        facts.push(recorded.fact);
-        decisionIds.push(decisionId);
-        const decisionTarget: HookEffectTarget = { kind: 'decision', id: decisionId };
-
-        const toolCalls = (normalizedResponse.toolCalls ?? []).filter(
-          (call): call is ToolCall => isRecord(call) && typeof call.name === 'string',
-        );
-        if (toolCalls.length === 0) {
-          const stepFinishDecision = await this.dispatchGuardHooks(
-            CoreLifecycle.StepFinish,
-            {
-              step,
-              callIndex,
-              context: this.context,
-              input: effectiveInput,
-              agent: this.facade,
-              llmResponse: normalizedResponse,
-              toolCallsCount: 0,
-              hasActiveSubAgents: false,
-              hasPendingMessages: false,
-              hasPendingWakeups: this.collectPendingWakeups().length > 0,
-              waitCalled: false,
-            } satisfies StepFinishDecisionContext,
-            decisionTarget,
-            facts,
-          );
-          steps = step + 1;
-          await this.flushPendingContributions({ factSink: facts });
-          const stepFinishResolution = resolveStepFinishAction({
-            hasToolCalls: false,
-            decision: stepFinishDecision.decision,
-          });
-          if (stepFinishResolution.action === 'continue') {
-            // 继续下一步前：步边界注入（旧 react-loop `continue` 分支的队列检查）。
-            if (injectPendingInputs && !options.signal?.aborted) {
-              await drainPendingInputsIntoCall();
-            }
-            continue;
-          }
-          if (isStepFinishTruncationError({
-            hasToolCalls: false,
-            responseTruncated,
-            action: stepFinishResolution.action,
-          })) {
-            const message = TRUNCATION_NOT_CONTINUED_MESSAGE;
-            if (await drainBeforeErrorFinish()) continue stepLoop;
-            this.currentTurnId = null;
-            return this.finishCall({
-              status: 'error',
-              reason: 'output_truncated',
-              inputId: pending.inputId,
-              response: lastResponse,
-              steps,
-              facts,
-              decisionIds,
-              toolCallIds,
-              startedAt,
-              input: effectiveInput,
-              callIndex,
-              turnId,
-              observation,
-              consumedInputIds,
-              consumedSourceRefs,
-              error: { code: 'output_truncated', message },
-              ...(source !== undefined ? { source } : {}),
-              ...(sourceRef !== undefined ? { sourceRef } : {}),
-              ...(currentModel() !== undefined ? { model: currentModel() } : {}),
-            });
-          }
-          // 成功收尾前：旧 react-loop 的自然完成队列检查——有待注入输入则继续
-          // 同一回合（不调用 finishCall），使下一次模型请求看到它们。
-          if (injectPendingInputs && !options.signal?.aborted) {
-            const drained = await drainPendingInputsIntoCall();
-            if (drained.injected) continue;
-          }
-          this.currentTurnId = null;
-          return this.finishCall({
-            status: 'completed',
-            reason: stepFinishResolution.denied ? 'hook_denied' : 'completed',
-            inputId: pending.inputId,
-            response: lastResponse,
-            steps,
-            facts,
-            decisionIds,
-            toolCallIds,
-            startedAt,
-            input: effectiveInput,
-            callIndex,
-            turnId,
-            observation,
-            consumedInputIds,
-            consumedSourceRefs,
-            ...(source !== undefined ? { source } : {}),
-            ...(sourceRef !== undefined ? { sourceRef } : {}),
-            ...(currentModel() !== undefined ? { model: currentModel() } : {}),
-          });
-        }
-
-        const toolBatch = await this.executeToolBatch({
-          toolCalls,
-          decisionId,
-          step,
-          callIndex,
-          input: effectiveInput,
-          ...(options.signal ? { signal: options.signal } : {}),
-          facts,
-          toolCallIds,
-        });
-        await this.flushPendingContributions({ factSink: facts });
-        if (toolBatch.interrupted) {
-          return cancelNow();
-        }
-
-        const stepFinishDecision = await this.dispatchGuardHooks(
-          CoreLifecycle.StepFinish,
-          {
-            step,
-            callIndex,
-            context: this.context,
-            input: effectiveInput,
-            agent: this.facade,
-            llmResponse: normalizedResponse,
-            toolCallsCount: toolCalls.length,
-            hasActiveSubAgents: false,
-            hasPendingMessages: false,
-            hasPendingWakeups: this.collectPendingWakeups().length > 0,
-            waitCalled: toolBatch.waitCalled,
-          } satisfies StepFinishDecisionContext,
-          decisionTarget,
-          facts,
-        );
-        steps = step + 1;
-        await this.flushPendingContributions({ factSink: facts });
-        const stepFinishResolution = resolveStepFinishAction({
-          hasToolCalls: true,
-          decision: stepFinishDecision.decision,
-        });
-        if (stepFinishResolution.action === 'end') {
-          // 旧 hook end 的收尾队列检查：有待注入输入则撤销完成并继续同一回合
-          // （避免带着 completed 误报完成，旧 ADR-0031 步骤一口径）。
-          if (injectPendingInputs && !options.signal?.aborted) {
-            const drained = await drainPendingInputsIntoCall();
-            if (drained.injected) continue;
-          }
-          this.currentTurnId = null;
-          return this.finishCall({
-            status: 'completed',
-            reason: stepFinishResolution.denied ? 'hook_denied' : 'completed',
-            inputId: pending.inputId,
-            response: lastResponse,
-            steps,
-            facts,
-            decisionIds,
-            toolCallIds,
-            startedAt,
-            input: effectiveInput,
-            callIndex,
-            turnId,
-            observation,
-            consumedInputIds,
-            consumedSourceRefs,
-            ...(source !== undefined ? { source } : {}),
-            ...(sourceRef !== undefined ? { sourceRef } : {}),
-            ...(currentModel() !== undefined ? { model: currentModel() } : {}),
-          });
-        }
-        // 工具步结束（继续下一步前）：步边界注入，下一次模型请求即可见
-        // （工具结果块已全部提交，工具尾部闭合）。
-        if (injectPendingInputs && !options.signal?.aborted) {
-          await drainPendingInputsIntoCall();
-        }
+    const finishFromLoopResult = async (result: LoopResult): Promise<ThreadHostCallOutcome> => {
+      const common = {
+        inputId: pending.inputId,
+        facts,
+        decisionIds,
+        toolCallIds,
+        startedAt,
+        input: effectiveInput,
+        callIndex,
+        turnId,
+        observation,
+        consumedInputIds,
+        consumedSourceRefs,
+        ...(source !== undefined ? { source } : {}),
+        ...(sourceRef !== undefined ? { sourceRef } : {}),
+      };
+      if (result.finishReason === 'cancelled') {
+        return await finishAsCancelled();
       }
+      this.currentTurnId = null;
+      if (result.finishReason === 'error') {
+        const failure = modelFailure ?? result.error;
+        const emptyExhausted =
+          failure?.category === 'runtime_error'
+          && failure.message === emptyResponseExhaustedMessage(MAX_EMPTY_RESPONSE_RETRIES);
+        const reason = emptyExhausted ? 'empty_response' : (failure?.category ?? 'error');
+        const message = failure?.message ?? 'unknown error';
+        const error = {
+          code: reason,
+          message,
+          ...(failure === modelFailure && typeof failure?.statusCode === 'number'
+            ? { statusCode: failure.statusCode }
+            : {}),
+          ...(failure === modelFailure && typeof failure?.retryable === 'boolean'
+            ? { retryable: failure.retryable }
+            : {}),
+        };
+        const truncatedWithoutContent =
+          failure?.category === 'output_truncated'
+          && failure.message === TRUNCATED_WITHOUT_CONTENT_MESSAGE;
+        const response = emptyExhausted || truncatedWithoutContent ? '' : lastResponse;
+        return await this.finishCall({
+          ...common,
+          status: 'error',
+          reason,
+          response,
+          steps,
+          error,
+          ...(currentModel() !== undefined ? { model: currentModel() } : {}),
+        });
+      }
+      if (result.finishReason === 'limit_reached') {
+        return await this.finishCall({
+          ...common,
+          status: 'limit_reached',
+          reason: 'limit_reached',
+          response: lastResponse,
+          steps,
+          ...(currentModel() !== undefined ? { model: currentModel() } : {}),
+        });
+      }
+      // 完成态（含内核改判的 suspended）：suspended 由 finishCall 结合待唤醒工作统一裁定。
+      return await this.finishCall({
+        ...common,
+        status: 'completed',
+        reason: stepFinishDenied ? 'hook_denied' : 'completed',
+        response: lastResponse,
+        steps,
+        ...(currentModel() !== undefined ? { model: currentModel() } : {}),
+      });
+    };
+
+    try {
+      const result = await runLoop(hostPorts, {
+        callIndex,
+        signal: options.signal,
+      });
+      if (haveFatal) throw fatalError;
+      if (cancelledOutcome !== null) return cancelledOutcome;
+      return await finishFromLoopResult(result);
     } catch (error) {
       this.currentTurnId = null;
       if (error instanceof ThreadHostLedgerRejection) {
@@ -4596,28 +4578,6 @@ export class ThreadHost {
       this.emitTurnSessionEvent({ turn: callIndex, outcome: observationOutcome });
       throw error;
     }
-
-    this.currentTurnId = null;
-    return this.finishCall({
-      status: 'limit_reached',
-      reason: 'limit_reached',
-      inputId: pending.inputId,
-      response: lastResponse,
-      steps,
-      facts,
-      decisionIds,
-      toolCallIds,
-      startedAt,
-      input: effectiveInput,
-      callIndex,
-      turnId,
-      observation,
-      consumedInputIds,
-      consumedSourceRefs,
-      ...(source !== undefined ? { source } : {}),
-      ...(sourceRef !== undefined ? { sourceRef } : {}),
-      ...(currentModel() !== undefined ? { model: currentModel() } : {}),
-    });
   }
 
   private async finishCall(input: {
@@ -5320,7 +5280,7 @@ export class ThreadHost {
 
   /**
    * 回合因 AbortSignal / interrupt() 进入取消终态时派发 TurnInterrupted（每轮至多一次）。
-   * 上下文对齐旧 `TurnInterruptedContext`；ThreadHost 没有 TurnAuthority 撤销模型，
+   * 上下文形状与 `TurnInterruptedContext` 一致；ThreadHost 没有 TurnAuthority 撤销模型，
    * 因此 `callActive` 按触发时仍在执行填 true，`cause` 取打断方申报值（缺省 null）。
    */
   private async dispatchTurnInterrupted(input: {

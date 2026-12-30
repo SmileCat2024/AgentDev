@@ -17,7 +17,7 @@
  * - #34 注入项 sourceRef 累积；
  * - #38 pendingWakeups → suspended 映射；
  * - #40 预算耗尽 → limit_reached；
- * - #39 StepFinish 上下文 hasActiveSubAgents / hasPendingMessages（当前差异，显式 skip）。
+ * - #39 StepFinish 上下文 hasActiveSubAgents / hasPendingMessages（两侧均取自 subagent Feature 池）。
  *
  * 已知差异（既有 wo20-observation-parity.test.ts:7-29 登记，本文件按需只断言相关通道）：
  * 正常完成旧 outcome 不带 model、新带 providerStopReason；ThreadHost observer 额外有
@@ -573,9 +573,8 @@ describe('WO-20 loop convergence parity (A: injection triggers & protocol)', () 
   });
 
   // 矩阵 #39：StepFinish 上下文 hasActiveSubAgents / hasPendingMessages。
-  // 收敛后应一致（旧侧从 subagent Feature.agentPool 取值；当前 host.ts:4370-4371 /
-  // 4475-4476 硬编码 false），故显式 skip，避免把当前未对齐行为锁成绿色基线。
-  it.skip('matrix #39: StepFinish 上下文 hasActiveSubAgents/hasPendingMessages 两侧一致（收敛后应一致；当前 host.ts:4370-4371 硬编码 false）', async () => {
+  // 两侧均从 subagent Feature.agentPool 取值（ThreadHost 驱动组装决策上下文时查询）。
+  it('matrix #39: StepFinish 上下文 hasActiveSubAgents/hasPendingMessages 两侧一致', async () => {
     const result = await runParityScenario({
       name: 'wo20-a39-stepfinish-facts',
       prompt: 'stepfinish facts',

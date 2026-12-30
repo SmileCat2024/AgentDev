@@ -412,7 +412,10 @@ function readMetadataImages(
   return images.length > 0 ? images : undefined;
 }
 
-/** 构造用户输入正文块：仅在有合法 images 时写入 images 字段。 */
+/**
+ * 构造用户输入正文块：仅在有合法 images 时写入 images 字段。
+ * `turnKind:'resume'` 输入不落消息块（见 runInputScoped），不会走到这里。
+ */
 function buildInputBlockMessage(
   content: string,
   metadata: Record<string, unknown>,
@@ -2898,9 +2901,14 @@ export class ThreadHost {
         );
       }
       facts.push(consume.fact);
-      const contribution = await this.commitInputContribution(inputId, effectiveInput, facts, buildInputBlockMessage(effectiveInput, metadata, turnKind));
-      effectiveInput = contribution.content;
-      this.facade.setCurrentInput(effectiveInput);
+      // turnKind:'resume' 语义（对齐旧 Agent.onCall 对 kind:'resume' 不追加消息）：
+      // 续作输入只记 input.consumed，不提交 input:<id> 消息块；否则空文本会变成
+      // 模型可见的合成空 user 消息。
+      if (turnKind !== 'resume') {
+        const contribution = await this.commitInputContribution(inputId, effectiveInput, facts, buildInputBlockMessage(effectiveInput, metadata, turnKind));
+        effectiveInput = contribution.content;
+        this.facade.setCurrentInput(effectiveInput);
+      }
       await this.syncWorkingContext();
       this.executionStatus.beginTurn(turnId);
       observation.segment = this.executionStatus.beginSegment();
@@ -3291,6 +3299,8 @@ export class ThreadHost {
         });
         continue;
       }
+      // resume 输入按设计没有消息块（只记消费事实），恢复时不得补出空 user 块。
+      if (accepted.turnKind === 'resume') continue;
       const existing = this.findBlockInPrefix(prefix, blockId);
       await this.commitInputContribution(inputId, accepted.text, factSink,
         existing?.message ?? buildInputBlockMessage(accepted.text, accepted.metadata ?? {}, accepted.turnKind));

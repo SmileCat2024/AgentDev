@@ -1,54 +1,58 @@
 /**
- * ReAct 循环执行器
+ * ReAct 循环执行器（BasicAgent 驱动）
  *
- * 封装完整的 ReAct 循环逻辑
+ * 循环编排（步循环、中断检查、空响应重试、截断判定、注入触发点、完成前
+ * 检查、错误路径与预算收尾）由共享内核 `../loop/kernel.ts` 承担。本类实现
+ * 内核的能力端口，把 BasicAgent 侧的语义接到内核上：
  *
- * 概念：
- * - Call（调用）: 用户一次完整的输入-输出交互
- * - Step（步骤）: ReAct 循环中的单次迭代（一次 LLM 调用 + 工具执行）
+ * - Context 写入（assistant / tool / 错误消息）与 DebugHub 推送；
+ * - 工具批执行（共享批次策略 + 工具调用改写应用）；
+ * - Viewer 队列拉取与注入（`_drainAndInjectQueuedInputs`）；
+ * - 步级 checkpoint / 回滚 / 每步自动落盘；
+ * - TurnAuthority 继续权撤销与正向钩子面；
+ * - 模型热替换与带鉴权恢复的物理请求。
+ *
+ * 对外签名（构造函数、`swapLLM`、`run(input, context, options)` 与
+ * `ReActResult` 形状）保持稳定，Agent 侧驱动方式不变。
  */
 
 import type { Context } from '../context.js';
 import type { ToolExecResult } from '../context.js';
 import type { ToolRegistry } from '../tool.js';
 import type { ToolCall, LLMResponse, Message, UsageInfo, ImageInput, LLMMeta, TurnKind, InputReceiptIdentity, LLMRequestTiming } from '../types.js';
-import type { HookResult, StepFinishDecisionContext, PendingWakeup, ExecutionError } from '../lifecycle.js';
-import type { CallFinishReason, CallOutcome } from '../lifecycle.js';
+import type { HookResult, StepFinishDecisionContext, PendingWakeup } from '../lifecycle.js';
+import type { Decision } from '../lifecycle.js';
 import type { ReActResult, DebugPusher } from './types.js';
 import type { AgentFeature } from '../feature.js';
 import type { HooksRegistry } from '../hooks-registry.js';
 import type { CallContinuationRequest } from '../continuation.js';
 import type { ModelUsageKey } from '../usage.js';
 import type { StagedInputReceipt } from '../session-store.js';
+import type { StepCheckpoint } from '../checkpoint.js';
 import { CoreLifecycle, normalizeDecision } from '../lifecycle.js';
 import { createStepCheckpoint, rollbackToStepCheckpoint } from '../checkpoint.js';
 import { createLogger, runWithLogScope } from '../logging.js';
-import { getRetryDelay, sleep } from '../retry.js';
 import { withObservedModelRequest } from '../notification.js';
-import { classifyExecutionError } from './execution-error.js';
+import { requestModelWithAuthRecovery } from './model-request.js';
+import { runToolBatch } from './step-policy.js';
 import { buildErrorExecResult, buildInterruptedToolResult } from './tool-execution.js';
-import {
-  MAX_EMPTY_RESPONSE_RETRIES,
-  TRUNCATED_WITHOUT_CONTENT_MESSAGE,
-  TRUNCATION_NOT_CONTINUED_MESSAGE,
-  emptyResponseExhaustedMessage,
-  isEmptyModelResponse,
-  isLegitimateEmptyResponse,
-  isOutputTruncated,
-  isTruncatedWithoutContent,
-  requestModelWithAuthRecovery,
-  withEmptyRetries,
-} from './model-request.js';
-import {
-  isStepFinishTruncationError,
-  resolveStepFinishAction,
-  runToolBatch,
-} from './step-policy.js';
+import { runLoop } from '../loop/kernel.js';
+import type { LoopPorts } from '../loop/ports.js';
+import type { LoopDrainTrigger, LoopDrainResult, LoopToolResultCommit } from '../loop/types.js';
 
 const logger = createLogger('agent.react');
 // ADR-0023 改写事件日志：与 tool-executor 同 namespace（agent.tool），
 // 便于按命名空间聚合审计改写对照记录。
 const toolLogger = createLogger('agent.tool');
+
+/** 注入触发点 → 队列日志标签（内核枚举时机，驱动决定日志文案）。 */
+const DRAIN_TRIGGER_LABELS: Record<LoopDrainTrigger, string> = {
+  'continue': 'Step 继续前队列检查',
+  'natural-completion': 'Call 完成后队列检查',
+  'hook-end': 'Hook 结束后队列检查',
+  'error-completion': 'Call 完成后队列检查',
+  'tool-step': 'Step 级别队列',
+};
 
 /**
  * ReAct 循环执行器类
@@ -114,7 +118,7 @@ export class ReActLoopRunner {
   /**
    * 热替换内部持有的 LLM 引用
    *
-   * 由 Agent.setLLM() 调用，确保 ReAct 循环在下一次 step 中使用新 LLM。
+   * 由 Agent.setLLM() 调用，确保 ReAct 循环在下一次 step 中使用替换后的 LLM。
    */
   swapLLM(llm: any): void {
     this.agent.llm = llm;
@@ -134,577 +138,317 @@ export class ReActLoopRunner {
     signal?: AbortSignal;
     consumeQueuedInputs?: boolean;
   }): Promise<ReActResult> {
-    const { callIndex, signal } = options;
-    const drainQueuedInputs = (label: string) => options.consumeQueuedInputs === false
-      ? { injected: false, sourceRefs: [] }
-      : this._drainAndInjectQueuedInputs(context, callIndex, label);
-    logger.debug('ReAct loop started', { callIndex, hasSignal: !!signal, signalAborted: signal?.aborted });
+    const driver = this.createDriver(input, context, options);
+    return await runLoop(driver, {
+      callIndex: options.callIndex,
+      signal: options.signal,
+    });
+  }
 
-    // ========== ReAct 循环 ==========
-    let completed = false;
-    let finalResponse = '';
-    let finishReason: CallFinishReason = 'limit_reached';
-    let error: CallOutcome['error'];
-    let providerStopReason: string | null | undefined;
-    // 本回合内经 step 边界注入的排队输入身份（按注入顺序累积；ADR-0031 步骤一）
-    const consumedSourceRefs: string[] = [];
+  /**
+   * 构造本回合的 BasicAgent 驱动：实现内核的全部能力端口。
+   * 端口实现在此处捕获本回合的 input / context / callIndex / signal 与运行选项。
+   */
+  private createDriver(
+    input: string,
+    context: Context,
+    options: {
+      isFirstCall: boolean;
+      callIndex: number;
+      signal?: AbortSignal;
+      consumeQueuedInputs?: boolean;
+    },
+  ): LoopPorts {
+    const { callIndex } = options;
+    const signal = options.signal;
+    const drainEnabled = options.consumeQueuedInputs !== false;
+    const agent = this.agent;
 
-    outerLoop:
-    for (let step = 0; step < this.agent.maxTurns; step++) {
-      const stepResult = await runWithLogScope({
-        step,
-        namespace: 'agent.step',
-        tags: ['react-step', `step:${step}`],
-      }, async () => {
-        const checkpoint = createStepCheckpoint(context, this.agent.features);
-        this.agent._currentStep = step;
-        logger.debug('Step started', { step, callIndex });
+    const pushContext = (): void => {
+      this.pushToDebug(context.getAll(), false, context.getTimestamps());
+    };
 
-        try {
-          // 检查中断信号
-          if (signal?.aborted) {
-            logger.info('Step skipped due to interrupt', { step });
-            return 'interrupted' as const;
+    const commitToolResults = ({ call, result, callIndex: turn }: LoopToolResultCommit): void => {
+      context.addToolMessage(call, result, turn);
+    };
+
+    return {
+      commitAssistant: ({ response, callIndex: turn }) => {
+        context.addAssistantMessage(response, turn);
+        pushContext();
+      },
+      commitToolResults,
+      emitError: ({ error, callIndex: turn, usage, timing }) => {
+        // 错误消息进入 context，保持 context / viewer 一致性；execution 元数据
+        // 盖戳到消息上，展示端据此渲染终态样式并随会话快照持久化。
+        context.addAssistantMessage({
+          content: error.message,
+          ...(usage !== undefined ? { usage } : {}),
+          ...(timing !== undefined ? { timing } : {}),
+          execution: { status: 'failed', reason: 'error', error },
+        }, turn);
+        pushContext();
+      },
+      drainPendingInputs: async (request): Promise<LoopDrainResult> => {
+        if (!drainEnabled) return { injected: false, sourceRefs: [] };
+        return await this._drainAndInjectQueuedInputs(
+          context,
+          callIndex,
+          DRAIN_TRIGGER_LABELS[request.trigger],
+        );
+      },
+      runToolBatch: async ({ toolCalls, step }) => {
+        // 执行工具（批次独占拒绝 / 并发串行调度 / 结果提交顺序由共享策略实现）
+        const batch = await runToolBatch<never, undefined, ToolExecResult>({
+          toolCalls,
+          ...(signal ? { signal } : {}),
+          callbacks: {
+            isExclusive: (name) => agent.tools.isExclusive(name),
+            isParallelizable: (name) => agent.tools.isParallelizable(name),
+            prepare: () => Promise.resolve({ kind: 'execute' as const, value: undefined }),
+            execute: (call) => this.executeToolFn(call, input, context, step, callIndex),
+            recoverParallelFailure: (_call, _index, reason) => ({
+              success: false,
+              result: {
+                error: reason instanceof Error ? reason.message : String(reason),
+              },
+            }),
+            commitExclusiveRejected: (calls, violation) => {
+              for (const call of calls) {
+                commitToolResults({
+                  call,
+                  result: buildErrorExecResult(violation.message),
+                  callIndex,
+                });
+              }
+              pushContext();
+              logger.info('Exclusive batch violation, all tools rejected', {
+                step,
+                exclusiveNames: violation.exclusiveNames,
+                batchSize: calls.length,
+              });
+            },
+            commitPadded: (call, index) => {
+              commitToolResults({ call, result: buildInterruptedToolResult(), callIndex });
+              logger.info('Tool result padded for interrupt', {
+                toolName: call.name,
+                toolIndex: index,
+              });
+            },
+            commitExecuted: (call, _index, _prepared, result) => {
+              // ========== 工具调用改写应用（ADR-0023）==========
+              // 校验已在 tool-executor 完成（失败的 effectiveCall 已剥离）。
+              // 此处仅应用：改写 assistant 历史 → display 附加原始调用快照 →
+              // 审计日志 → 按原始 call 写入 tool 消息（会话事件流因此发射的
+              // 是原始调用——事实先于改写）。
+              if (result.effectiveCall) {
+                const applied = context.rewriteToolCall(result.effectiveCall);
+                if (applied) {
+                  result.display = {
+                    ...(typeof result.display === 'object' && result.display !== null ? result.display : {}),
+                    rewrittenCall: { name: call.name, arguments: call.arguments },
+                  };
+                  toolLogger.info(`tool ${call.name} rewritten to ${result.effectiveCall.name}`, {
+                    event: 'tool.rewrite',
+                    original: { name: call.name, arguments: call.arguments },
+                    effective: { name: result.effectiveCall.name, arguments: result.effectiveCall.arguments },
+                  });
+                } else {
+                  toolLogger.error('Tool call rewrite missed: call id not found in assistant history', {
+                    event: 'tool.rewrite.missed',
+                    toolName: call.name,
+                    callId: call.id,
+                  });
+                }
+              }
+              commitToolResults({ call, result, callIndex });
+              // timeout 终止不退出循环（ADR-0005）：模型看到元数据后自行决策
+              // （重试 / 调大 timeout / 换路线）；user 终止才结束当前 call。
+              return result.interrupted?.reason === 'user';
+            },
+          },
+        });
+        return { interrupted: batch.interrupted, waitCalled: batch.waitCalled };
+      },
+      stepPersistence: {
+        kind: 'checkpoint',
+        create: () => createStepCheckpoint(context, agent.features),
+        rollback: async (checkpoint) => {
+          await rollbackToStepCheckpoint(checkpoint as StepCheckpoint, context, agent.features);
+        },
+        saveAfterStep: async ({ step }) => {
+          if (!agent.stepSaveFn) return;
+          try {
+            await agent.stepSaveFn();
+          } catch (saveError) {
+            logger.warn('Step auto-save failed', {
+              step,
+              error: saveError instanceof Error ? saveError.message : String(saveError),
+            });
           }
-
-          // 推送消息到 DebugHub
-          this.pushToDebug(context.getAll(), false, context.getTimestamps());
-
-          // ========== Step Start ==========
+        },
+      },
+      turnControl: {
+        kind: 'authority',
+        revoke: (turnId, cause) => {
+          return agent.revokeExecutionTurn ? agent.revokeExecutionTurn(turnId, cause) : null;
+        },
+        // 撤销事实与中止信号同源：TurnAuthority 撤销时升起本轮中止信号，
+        // 因此信号状态是继续权撤销的等价观测；优先按轮号查询撤销记忆。
+        isRevoked: () => {
+          const turnId = agent.getExecutionTurnId ? agent.getExecutionTurnId() : null;
+          if (
+            turnId !== null
+            && agent.isExecutionTurnRevoked
+            && agent.isExecutionTurnRevoked(turnId)
+          ) {
+            return true;
+          }
+          return signal !== undefined && signal.aborted;
+        },
+      },
+      hookSurface: {
+        kind: 'forward',
+        onStepStart: async ({ step }) => {
           await this.executeHookFn(
             'onStepStart',
-            () => this.onStepStartFn({ step, callIndex, context, input, agent: this.agent }),
-            { input, step }
+            () => this.onStepStartFn({ step, callIndex, context, input, agent }),
+            { input, step },
           );
-
-          // 执行反向钩子 @StepStart（void 返回，仅做处理）
-          await this.hooksRegistry.executeVoid(CoreLifecycle.StepStart, { step, callIndex, context, input, agent: this.agent });
-
-          // 执行 LLM 调用（空响应时 step 内重试）
-          const MAX_EMPTY_RETRIES = MAX_EMPTY_RESPONSE_RETRIES;
-          let response!: LLMResponse;
-          let hasToolCalls = false;
-          for (let emptyAttempt = 0; emptyAttempt <= MAX_EMPTY_RETRIES; emptyAttempt++) {
-            const llmStartTime = Date.now();
-            // 模型归因以请求发出时刻的 meta 为准：mid-turn swap 会即时替换 llm
-            // 引用，而用量在响应返回后才记录，必须用发出时的快照归因。
-            const modelAtRequest = this.agent.getLLMMeta();
-            response = await runWithLogScope({
-              lifecycle: 'LLM',
-              namespace: 'agent.llm',
-              tags: ['llm'],
-            }, async () => {
-              const requestMessages = context.getAll();
-              const requestTools = this.agent.tools.getAll();
-              return await requestModelWithAuthRecovery(
-                () => withObservedModelRequest(() =>
-                  this.agent.llm.chat(
-                    requestMessages,
-                    requestTools,
-                    signal ? { signal } : undefined,
-                  ) as Promise<LLMResponse>),
-                {
-                  getLLMMeta: () => this.agent.getLLMMeta(),
-                  hasModelResolver: () => this.agent.hasModelResolver(),
-                  setModel: (presetName, opts) => this.agent.setModel(presetName, opts),
-                },
-              );
-            });
-            const llmDuration = Date.now() - llmStartTime;
-
-            logger.debug('LLM response received', {
-              step,
-              durationMs: llmDuration,
-              toolCallsCount: response.toolCalls?.length ?? 0,
-              hasContent: !!response.content,
-              stopReason: response.stopReason,
-            });
-            providerStopReason = response.stopReason;
-
-            // 收集用量数据（计时按每次请求记：空响应重试会多次发请求，按 step 记会把首字算大）
-            if (response.usage) {
-              this.agent.recordUsage(callIndex, step, response.usage, {
-                ...(modelAtRequest.modelName ? { modelName: modelAtRequest.modelName } : {}),
-                ...(modelAtRequest.presetName ? { presetName: modelAtRequest.presetName } : {}),
-              }, response.timing);
-            }
-
-            // A truncated response cannot authorize tools: even valid-looking
-            // arguments may be only part of the intended batch. Keep text and
-            // thinking only, before writing history or consulting policy hooks.
-            const outputTruncated = isOutputTruncated(response);
-            if (outputTruncated) {
-              response = { ...response, toolCalls: undefined };
-              if (isTruncatedWithoutContent(response)) {
-                const message = TRUNCATED_WITHOUT_CONTENT_MESSAGE;
-                const truncationError: ExecutionError = { category: 'output_truncated', message, retryable: false };
-                context.addAssistantMessage({
-                  content: message,
-                  usage: response.usage,
-                  ...(response.timing ? { timing: withEmptyRetries(response.timing, emptyAttempt) } : {}),
-                  execution: { status: 'failed', reason: 'error', error: truncationError },
-                }, callIndex);
-                this.pushToDebug(context.getAll(), false, context.getTimestamps());
-                return {
-                  completed: false, finalResponse: message, turns: step + 1,
-                  finishReason: 'error' as const, error: truncationError,
-                  model: { providerStopReason },
-                };
-              }
-            }
-            hasToolCalls = !!(response.toolCalls && response.toolCalls.length > 0);
-
-            // 空响应重试逻辑：无 content 且无 toolCalls
-            if (isEmptyModelResponse(response)) {
-              const stopReason = response.stopReason;
-              const isLegitimateEmpty = isLegitimateEmptyResponse(response);
-
-              if (isLegitimateEmpty) {
-                // 合法空响应（模型主动结束但无内容），不重试
-                this.pushToDebug([
-                  ...context.getAll(),
-                  { role: 'assistant', content: '[Info: LLM returned empty response with end_turn]', turn: callIndex },
-                ], true, [...context.getTimestamps(), Date.now()]);
-                break; // 跳出重试循环，进入正常完成流程
-              }
-
-              // 异常空响应，尝试重试
-              if (emptyAttempt < MAX_EMPTY_RETRIES) {
-                const delayMs = getRetryDelay(emptyAttempt + 1);
-                logger.info('LLM returned empty response, retrying in step', {
-                  step,
-                  callIndex,
-                  attempt: emptyAttempt + 1,
-                  delayMs,
-                  stopReason,
-                });
-                // 重试过程不进消息流：退避总等待仅数秒，保持对话区干净
-                // 检查中断信号
-                if (signal?.aborted) {
-                  logger.info('Empty response retry skipped due to interrupt', { step });
-                  break;
-                }
-                await sleep(delayMs, signal);
-                continue; // 重试 LLM 调用
-              }
-
-              // 重试耗尽：按失败终态落正式消息（execution 盖戳随会话快照持久化），
-              // 渲染与 API 错误同构。此前是 viewer-only 幽灵消息，runtime 重启后消失。
-              logger.warn('LLM returned empty response after retries', {
-                step,
-                callIndex,
-                attempts: MAX_EMPTY_RETRIES + 1,
-                stopReason,
-              });
-              const errorMsg = emptyResponseExhaustedMessage(MAX_EMPTY_RETRIES);
-              const emptyError: ExecutionError = {
-                category: 'runtime_error',
-                message: errorMsg,
-                retryable: true,
-              };
-              context.addAssistantMessage({
-                content: errorMsg,
-                execution: { status: 'failed', reason: 'error', error: emptyError },
-              }, callIndex);
-              this.pushToDebug(context.getAll(), false, context.getTimestamps());
-              return {
-                completed: false,
-                finalResponse: errorMsg,
-                turns: step + 1,
-                finishReason: 'error' as const,
-                error: emptyError,
-                ...(providerStopReason !== undefined ? { model: { providerStopReason } } : {}),
-              };
-            } else {
-              // 正常响应（有 content 或有 toolCalls），添加到 context。
-              // 消息上的计时取成功那次请求，并盖戳 step 内的空响应重试次数。
-              if (response.timing) {
-                response = { ...response, timing: withEmptyRetries(response.timing, emptyAttempt) };
-              }
-              context.addAssistantMessage(response, callIndex);
-              this.pushToDebug(context.getAll(), false, context.getTimestamps());
-            }
-            break; // 正常响应或重试结束，跳出重试循环
-          }
-
-          if (!hasToolCalls) {
-          // 无工具调用：执行 StepFinish 钩子
-            const stepFinishResult = await this.executeHookFn(
-              'onStepFinished',
-              () => this.onStepFinishedFn({
-                step,
-                callIndex,
-                context,
-                input,
-                agent: this.agent,
-                llmResponse: response,
-                toolCallsCount: 0,
-              }),
-              { input, step }
-            );
-
-          // 执行反向钩子 @StepFinish（有流程控制）
-            const stepFinishDecisionCtx: StepFinishDecisionContext = {
-              step,
-              callIndex,
-              context,
-              input,
-              agent: this.agent,
-              llmResponse: response,
-              toolCallsCount: 0,
-              hasActiveSubAgents: this.checkActiveSubAgents(),
-              hasPendingMessages: this.checkPendingMessages(),
-              hasPendingWakeups: this.checkPendingWakeups(),
-              waitCalled: false,
-            };
-            const decisionResult = await this.hooksRegistry.executeDecision(CoreLifecycle.StepFinish, stepFinishDecisionCtx);
-            const stepFinishDecision = normalizeDecision(decisionResult);
-
-          // 处理钩子返回的控制流指令（共享步骤继续/结束规则）
-            const stepFinishResolution = resolveStepFinishAction({
-              hasToolCalls: false,
-              ...(stepFinishResult?.action !== undefined ? { forwardAction: String(stepFinishResult.action) } : {}),
-              decision: stepFinishDecision,
-            });
-
-            if (stepFinishResolution.action === 'end') {
-              completed = true;
-              finalResponse = response.content;
-              finishReason = 'completed';
-              logger.info(
-                stepFinishResolution.denied
-                  ? 'Step ended call via reverse hook deny'
-                  : 'Step ended call via forward hook',
-                { step },
-              );
-              return 'break';
-            }
-
-          // 如果反向钩子要求继续（Approve），不结束循环
-            if (stepFinishResolution.action === 'continue') {
-              logger.debug('Step requested continuation without tools', { step });
-              return 'continue';
-            }
-
-            // No policy accepted the partial output (disabled or budget spent).
-            // Preserve the body, but never report a truncated response as success.
-            if (isStepFinishTruncationError({
-              hasToolCalls: false,
-              responseTruncated: isOutputTruncated(response),
-              action: stepFinishResolution.action,
-            })) {
-              const message = TRUNCATION_NOT_CONTINUED_MESSAGE;
-              const truncationError: ExecutionError = { category: 'output_truncated', message, retryable: false };
-              context.addAssistantMessage({
-                content: message,
-                execution: { status: 'failed', reason: 'error', error: truncationError },
-              }, callIndex);
-              this.pushToDebug(context.getAll(), false, context.getTimestamps());
-              return {
-                completed: false, finalResponse: message, turns: step + 1,
-                finishReason: 'error' as const, error: truncationError,
-                model: { providerStopReason },
-              };
-            }
-
-          // 真正结束
-            logger.info('Step completed call naturally', { step });
-             return { completed: true, finalResponse: response.content, turns: step + 1, finishReason: 'completed' as const };
-          }
-
-          // hasToolCalls 已确认，提取非空引用
-          const toolCalls = response.toolCalls!;
-
-        // 执行工具（批次独占拒绝 / 并发串行调度 / 结果提交顺序由共享策略实现）
-          const toolBatch = await runToolBatch<never, undefined, ToolExecResult>({
-            toolCalls,
-            ...(signal ? { signal } : {}),
-            callbacks: {
-              isExclusive: (name) => this.agent.tools.isExclusive(name),
-              isParallelizable: (name) => this.agent.tools.isParallelizable(name),
-              prepare: () => Promise.resolve({ kind: 'execute' as const, value: undefined }),
-              execute: (call) => this.executeToolFn(call, input, context, step, callIndex),
-              recoverParallelFailure: (_call, _index, reason) => ({
-                success: false,
-                result: {
-                  error: reason instanceof Error ? reason.message : String(reason),
-                },
-              }),
-              commitExclusiveRejected: (calls, violation) => {
-                for (const call of calls) {
-                  const failResult: ToolExecResult = buildErrorExecResult(violation.message);
-                  context.addToolMessage(call, failResult, callIndex);
-                }
-                this.pushToDebug(context.getAll(), false, context.getTimestamps());
-                logger.info('Exclusive batch violation, all tools rejected', {
-                  step,
-                  exclusiveNames: violation.exclusiveNames,
-                  batchSize: calls.length,
-                });
-              },
-              commitPadded: (call, index) => {
-                context.addToolMessage(call, buildInterruptedToolResult(), callIndex);
-                logger.info('Tool result padded for interrupt', {
-                  toolName: call.name,
-                  toolIndex: index,
-                });
-              },
-              commitExecuted: (call, _index, _prepared, result) => {
-                // ========== 工具调用改写应用（ADR-0023）==========
-                // 校验已在 tool-executor 完成（失败的 effectiveCall 已剥离）。
-                // 此处仅应用：改写 assistant 历史 → display 附加原始调用快照 →
-                // 审计日志 → 按原始 call 写入 tool 消息（会话事件流因此发射的
-                // 是原始调用——事实先于改写）。
-                if (result.effectiveCall) {
-                  const applied = context.rewriteToolCall(result.effectiveCall);
-                  if (applied) {
-                    result.display = {
-                      ...(typeof result.display === 'object' && result.display !== null ? result.display : {}),
-                      rewrittenCall: { name: call.name, arguments: call.arguments },
-                    };
-                    toolLogger.info(`tool ${call.name} rewritten to ${result.effectiveCall.name}`, {
-                      event: 'tool.rewrite',
-                      original: { name: call.name, arguments: call.arguments },
-                      effective: { name: result.effectiveCall.name, arguments: result.effectiveCall.arguments },
-                    });
-                  } else {
-                    toolLogger.error('Tool call rewrite missed: call id not found in assistant history', {
-                      event: 'tool.rewrite.missed',
-                      toolName: call.name,
-                      callId: call.id,
-                    });
-                  }
-                }
-                context.addToolMessage(call, result, callIndex);
-                // timeout 终止不退出循环（ADR-0005）：模型看到元数据后自行决策
-                // （重试 / 调大 timeout / 换路线）；user 终止才结束当前 call。
-                return result.interrupted?.reason === 'user';
-              },
-            },
-          });
-          const waitCalled = toolBatch.waitCalled;
-
-        // 如果在 tool 执行中被用户中断，结束当前 call。
-        // 共享批次结果已合并：工具 user 终止、批内补齐、外部 signal aborted。
-        //
-        // timeout 终止（interrupted.reason === 'timeout'）不在此列：结果已带元数据
-        // 写入 context，循环继续，由模型决定下一步。
-        if (toolBatch.interrupted) {
-            this.pushToDebug(context.getAll(), false, context.getTimestamps());
-            const lastContent = context.getAll().filter(m => m.role === 'assistant' && m.content).pop();
-            finalResponse = lastContent?.content ?? response.content ?? '';
-            completed = false;
-            finishReason = 'cancelled';
-            logger.info('Call interrupted during tool execution', { step });
-            return 'interrupted' as const;
-          }
-
-          // ========== Continuation request check ==========
-          // 控制工具（checkpoint/rollback）在执行期间可能登记了 continuation request。
-          // 此时 tool result 已写入 Context，协议完整，可以安全结束当前 onCall segment。
-          // 宿主将在 onCall 返回后通过 consumeContinuationRequest() 获取请求。
-          const continuationRequest = this.agent.peekContinuationRequest?.();
-          if (continuationRequest) {
-            this.pushToDebug(context.getAll(), false, context.getTimestamps());
-            const lastContent = context.getAll().filter(m => m.role === 'assistant' && m.content).pop();
-            finalResponse = lastContent?.content ?? response.content ?? '';
-            completed = false;
-            logger.info('Call ending for continuation request', { step, kind: continuationRequest.kind });
-            return { completed: false, finalResponse, turns: step + 1, continuationRequest, finishReason: 'continued' as const };
-          }
-
-          // 推送消息到 DebugHub
-          this.pushToDebug(context.getAll(), false, context.getTimestamps());
-
-        // ========== Step Finished（有工具调用）==========
-          const stepFinishResult = await this.executeHookFn(
+        },
+        onStepFinished: async ({ step, llmResponse, toolCallsCount }) => {
+          const result = await this.executeHookFn(
             'onStepFinished',
             () => this.onStepFinishedFn({
               step,
               callIndex,
               context,
               input,
-              agent: this.agent,
-              llmResponse: response,
-              toolCallsCount: response.toolCalls?.length ?? 0,
+              agent,
+              llmResponse,
+              toolCallsCount,
             }),
-            { input, step }
+            { input, step },
           );
-
-        // 执行反向钩子 @StepFinish（有流程控制）
+          if (result === undefined || result === null) return undefined;
+          const action = (result as { action?: unknown }).action;
+          return action === undefined ? undefined : String(action);
+        },
+        onInterrupt: async ({ reason, step }) => {
+          const result = await this.executeHookFn(
+            'onInterrupt',
+            () => this.onInterruptFn({ reason, step, context }),
+            { input, step },
+          );
+          return result as string | undefined;
+        },
+        runReverseStepStart: async ({ step }) => {
+          // 执行反向钩子 @StepStart（void 返回，仅做处理）
+          await this.hooksRegistry.executeVoid(CoreLifecycle.StepStart, {
+            step,
+            callIndex,
+            context,
+            input,
+            agent,
+          });
+        },
+        runReverseStepFinish: async ({ step, llmResponse, toolCallsCount, waitCalled }) => {
+          // 执行反向钩子 @StepFinish（有流程控制）
           const stepFinishDecisionCtx: StepFinishDecisionContext = {
             step,
             callIndex,
             context,
             input,
-            agent: this.agent,
-            llmResponse: response,
-            toolCallsCount: response.toolCalls?.length ?? 0,
+            agent,
+            llmResponse,
+            toolCallsCount,
             hasActiveSubAgents: this.checkActiveSubAgents(),
             hasPendingMessages: this.checkPendingMessages(),
             hasPendingWakeups: this.checkPendingWakeups(),
             waitCalled,
           };
-          const stepFinishDecisionResult = await this.hooksRegistry.executeDecision(CoreLifecycle.StepFinish, stepFinishDecisionCtx);
-          const stepFinishDecision = normalizeDecision(stepFinishDecisionResult);
-
-        // 处理钩子返回的控制流指令（共享步骤继续/结束规则）
-          const stepFinishResolution = resolveStepFinishAction({
-            hasToolCalls: true,
-            ...(stepFinishResult?.action !== undefined ? { forwardAction: String(stepFinishResult.action) } : {}),
-            decision: stepFinishDecision,
-          });
-
-          if (stepFinishResolution.action === 'end') {
-            completed = true;
-            finalResponse = response.content;
-            finishReason = 'completed';
-            logger.info(
-              stepFinishResolution.denied
-                ? 'Step ended call after tools via reverse hook deny'
-                : 'Step ended call after tools via forward hook',
-              { step },
-            );
-            return 'break';
-          }
-
-          if (stepFinishResolution.action === 'continue') {
-            logger.debug('Step requested continuation after tools', { step });
-            return 'continue';
-          }
-
-          logger.debug('Step finished with tool calls, continuing loop by default', { step });
-          return 'next';
-        } catch (caughtError) {
-          // 如果是中断导致的错误，不回滚，直接传播
-          if (signal?.aborted || (caughtError instanceof Error && caughtError.name === 'AbortError')) {
-            finishReason = 'cancelled';
-            logger.info('Step aborted by interrupt signal', { step });
-            return 'interrupted' as const;
-          }
-
-          await rollbackToStepCheckpoint(checkpoint, context, this.agent.features);
-
-          // 将展示文案与机器语义拆开：错误类型、状态码和可重试性进入 outcome，
-          // 对话消息只保留用户可读内容，消费端不再解析人为前缀。
-          error = classifyExecutionError(caughtError);
-          const errorMsg = error.message;
-
-          // 错误消息进入 context，保持 context/viewer 一致性。
-          // execution 元数据盖戳到消息上：展示端据此渲染终态样式，
-          // 不再依赖文本前缀，且随会话快照持久化、重渲染后稳定。
-          context.addAssistantMessage({
-            content: errorMsg,
-            execution: { status: 'failed', reason: 'error', error },
-          }, callIndex);
-          this.pushToDebug(context.getAll(), false, context.getTimestamps());
-          logger.warn('Step rolled back after failure', { step, errorType: error.category, error: errorMsg });
-
-          // 返回错误消息而非抛出，确保前端能在对话中看到错误说明。
-          return {
-            completed: false,
-            finalResponse: errorMsg,
-            turns: step + 1,
-            finishReason: 'error' as const,
-            error,
-            ...(providerStopReason !== undefined ? { model: { providerStopReason } } : {}),
-          };
-        }
-      });
-
-      // Step 完成后自动保存 session（如果启用了 stepSave）
-      if (this.agent.stepSaveFn && stepResult !== 'interrupted') {
-        try {
-          await this.agent.stepSaveFn();
-        } catch (saveError) {
-          logger.warn('Step auto-save failed', { step, error: saveError instanceof Error ? saveError.message : String(saveError) });
-        }
-      }
-
-      if (stepResult === 'break') {
-        // Hook 触发的完成：检查是否有排队消息，如果有则注入并继续循环
-        const drained = await drainQueuedInputs('Hook 结束后队列检查');
-        if (drained.injected) {
-          consumedSourceRefs.push(...drained.sourceRefs);
-          // hook end 置位的 completed 必须撤销：新输入只是注入，尚未被模型
-          // 处理——若本次 continue 后预算耗尽，终态必须落 limit_reached，
-          // 不得带着 completed=true 误报完成（ADR-0031 步骤一）。
-          completed = false;
-          continue outerLoop;
-        }
-        break;
-      }
-      if (stepResult === 'continue') {
-        const drained = await drainQueuedInputs('Step 继续前队列检查');
-        if (drained.injected) {
-          consumedSourceRefs.push(...drained.sourceRefs);
-        }
-        continue outerLoop;
-      }
-
-      if (stepResult === 'interrupted') {
-        // 用户中断：不触发 onInterrupt 钩子（已在上面补齐 tool result）
-        break;
-      }
-      if (typeof stepResult === 'object') {
-        // 自然完成：检查是否有排队消息，如果有则注入并继续循环
-        // 否则这些消息会永远卡在队列里（因为 return 后不会再有 step 边界检查）
-        const drained = await drainQueuedInputs('Call 完成后队列检查');
-        if (drained.injected) {
-          consumedSourceRefs.push(...drained.sourceRefs);
-          continue outerLoop;
-        }
-        if (consumedSourceRefs.length > 0) {
-          return { ...stepResult, consumedSourceRefs: [...consumedSourceRefs] };
-        }
-        return stepResult;
-      }
-
-      // ========== Step 级别队列检查 ==========
-      // 在每个 step 结束后检查是否有排队消息，如果有则全部注入并继续循环
-      const stepDrained = await drainQueuedInputs('Step 级别队列');
-      if (stepDrained.injected) {
-        consumedSourceRefs.push(...stepDrained.sourceRefs);
-        continue outerLoop;
-      }
-    }
-
-    // 未完成处理（max_steps 或 interrupted）
-    if (!completed) {
-      // 区分中断 vs 最大步数：中断时 signal.aborted 为 true
-      if (signal?.aborted) {
-        finishReason = 'cancelled';
-      } else {
-        finishReason = 'limit_reached';
-      }
-
-      const partialResult = context.getAll()[context.getAll().length - 1]?.content || '';
-
-      // 触发中断钩子
-      const interruptResult = await this.executeHookFn(
-        'onInterrupt',
-        () => this.onInterruptFn({
-          reason: signal?.aborted ? 'cancelled' : 'limit_reached',
-          step: this.agent._currentStep,
-          context,
-        }),
-        { input, step: this.agent._currentStep }
-      );
-
-      finalResponse = interruptResult as string ?? partialResult;
-    }
-
-    // 标记 Call 结束
-    this.agent.endCallUsage(callIndex);
-
-    return {
-      finalResponse,
-      completed,
-      turns: this.agent._currentStep + 1,
-      finishReason,
-      ...(error ? { error } : {}),
-      ...(providerStopReason !== undefined ? { model: { providerStopReason } } : {}),
-      ...(consumedSourceRefs.length > 0 ? { consumedSourceRefs: [...consumedSourceRefs] } : {}),
+          const decisionResult = await this.hooksRegistry.executeDecision(
+            CoreLifecycle.StepFinish,
+            stepFinishDecisionCtx,
+          );
+          return normalizeDecision(decisionResult) as Decision;
+        },
+      },
+      continuation: {
+        kind: 'peek',
+        peek: () => (agent.peekContinuationRequest ? agent.peekContinuationRequest() : null),
+      },
+      modelControl: {
+        kind: 'hot-swap',
+        swapLLM: (llm) => {
+          agent.llm = llm;
+        },
+        setLLM: (llm, meta) => {
+          agent.setLLM(llm, meta);
+        },
+        getLLMMeta: () => agent.getLLMMeta(),
+        hasModelResolver: () => agent.hasModelResolver(),
+        setModel: (presetName, opts) => agent.setModel(presetName, opts),
+        requestModel: async ({ signal: requestSignal }) => {
+          return await runWithLogScope(
+            { lifecycle: 'LLM', namespace: 'agent.llm', tags: ['llm'] },
+            async () => {
+              const requestMessages = context.getAll();
+              const requestTools = agent.tools.getAll();
+              return await requestModelWithAuthRecovery(
+                () => withObservedModelRequest(() =>
+                  agent.llm.chat(
+                    requestMessages,
+                    requestTools,
+                    requestSignal ? { signal: requestSignal } : undefined,
+                  ) as Promise<LLMResponse>),
+                {
+                  getLLMMeta: () => agent.getLLMMeta(),
+                  hasModelResolver: () => agent.hasModelResolver(),
+                  setModel: (presetName, opts) => agent.setModel(presetName, opts),
+                },
+              );
+            },
+          );
+        },
+      },
+      observation: {
+        enterStep: (step) => {
+          agent._currentStep = step;
+        },
+        recordUsage: ({ callIndex: turn, step, usage, model, timing }) => {
+          agent.recordUsage(turn, step, usage, model, timing);
+        },
+        endCallUsage: (turn) => {
+          agent.endCallUsage(turn);
+        },
+        publishContext: pushContext,
+        recordLegitimateEmpty: ({ callIndex: turn }) => {
+          this.pushToDebug(
+            [
+              ...context.getAll(),
+              { role: 'assistant', content: '[Info: LLM returned empty response with end_turn]', turn },
+            ],
+            true,
+            [...context.getTimestamps(), Date.now()],
+          );
+        },
+      },
+      budget: {
+        maxSteps: agent.maxTurns,
+        pendingWakeupCount: () => agent.collectPendingWakeups().length,
+      },
+      transcript: {
+        lastAssistantContent: () => {
+          const last = context.getAll().filter(m => m.role === 'assistant' && m.content).pop();
+          return last === undefined ? undefined : last.content;
+        },
+        lastMessageContent: () => {
+          const messages = context.getAll();
+          const last = messages[messages.length - 1];
+          return last === undefined ? '' : (last.content || '');
+        },
+      },
     };
   }
 
@@ -941,7 +685,7 @@ export class ReActLoopRunner {
    * 检查是否有待唤醒的后台工作（ADR-0019 pending-work 申报）
    *
    * 只填决策上下文事实，不改各 return 路径的 finishReason；
-   * suspended 盖戳集中在 agent.ts 的 call 出口单点。
+   * suspended 盖戳由内核收口统一处理。
    */
   private checkPendingWakeups(): boolean {
     return this.agent.collectPendingWakeups().length > 0;

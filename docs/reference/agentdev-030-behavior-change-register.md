@@ -1,7 +1,7 @@
 # AgentDev 0.3.0 行为变化登记册
 
 - 适用范围：AgentDev Core、官方运行包和 Core 公共契约直接影响的宿主适配
-- 状态：WO-01 至 WO-09 已实现并完成既定范围验收；WO-10/11 的旧消息块与全局过滤验收已被 V8 替代。WO-14/15 已实现不可变正文、Session 内只追加、代间编排及真实宿主请求闭环，BC-009 标为 `verified`；Claw 产品接入未开始。物理后端 seam 保持不变。
+- 状态：WO-01 至 WO-09 已实现并完成既定范围验收；WO-10/11 的旧消息块与全局过滤验收已被 V8 替代。WO-14/15 已实现不可变正文、Session 内只追加、代间编排及真实宿主请求闭环，BC-009 标为 `verified`；Claw 产品接入已落地（详见 AgentDevClaw-0.3.0 ADR-0079 与运行手册）。物理后端 seam 保持不变。
 - 上位依据：AgentDevClaw-0.3.0 ADR-0079；本仓库 ADR-0002
 
 ## 使用规则
@@ -141,7 +141,7 @@
 - **依据**：[ThreadHost 观测面对标计划](../plans/2026-12-28-agentdev-030-thread-observation-alignment-plan.md)；[缺口调查](../investigations/2026-12-28-agentdev-030-thread-observation-gap.md)；ADR-0079 D12。
 - **状态**：verified
 - **验证证据**：WO-17（O1，`62d1672`）、WO-18（O2，`6cae0a8`）、WO-19（O3，`83931f1`）、WO-20（O4，`ad2b02c`）；WO-20 用同一确定性场景驱动旧 Agent 与 ThreadHost，场景 1–7 归一化后一致、8–9 新侧通过，已知差异（`llm.requesting` 额外投递、`steps` 口径、模型失败错误码、失败工具 error 文案、`model.providerStopReason` 超集）记录在 [WO-20 验收报告](agentdev-030-wo20-acceptance-report.md)。
-- **后续入口**：Claw 侧仍需把 observer 接入 UI/SSE/用量通道（Claw 接入计划 C3/C5）；TurnAuthority 撤销模型未引入。WO-21 起 `TurnInterrupted` 也可由 `ThreadHost.interrupt(cause)` 触发并透传 `cause` 与 outcome `interruptedBy`（见 [WO-21 验收报告](agentdev-030-wo21-acceptance-report.md)）。
+- **后续入口**：Claw 已接入 observer（`server/thread-owned/runtime.js` 的 `createRuntimeObserverBridge` 桥接 UI 进度 / usage / turn 事件 / 通知桥；见 Claw 运行手册 §2.4、§2.8）；TurnAuthority 撤销模型未引入。WO-21 起 `TurnInterrupted` 也可由 `ThreadHost.interrupt(cause)` 触发并透传 `cause` 与 outcome `interruptedBy`（见 [WO-21 验收报告](agentdev-030-wo21-acceptance-report.md)）。
 
 ### BC-011：ThreadHost 常驻 Session 过渡、受控上下文写入、能力面与后台投递注入
 
@@ -163,7 +163,7 @@
 - **原因**：归档需支持恢复与审计删除，但旧 generation、旧候选和已消费输入不能在恢复路径被悄悄复活或重复消费；事实账本不能靠物理布局或 catalog 双写伪造生命周期。
 - **依据**：AgentDevClaw-0.3.0 `docs/plans/2026-12-29-coder-thread-owned-c1.md` §4；ADR-0002、ADR-0079 D6/D8；INV-003、INV-009、INV-020。
 - **验证证据**：`thread-lifecycle-contract.test.ts` 固定回归覆盖归档门控、取消归档无执行权直到新代、旧代 fence、取消归档后软删、删除后拒绝一切与删除同键重放、失败接续重试与消费计数；`projection-properties.test.ts` / `store-properties.test.ts` 生成式序列加入取消归档/删除/新代恢复；`event-contract` / `runtime-contract` / `succession-contract` / `store-contract` 快照 v5、根代际 6 与摘要重算更新；TLA `EventProjection` 增补归档边界/删除终态与故障对照，`RuntimeRecovery` 增补归档/取消归档/软删与新代边界，`ThreadSuccession` 增补 `NoDoubleConsume`/`RetrySafe`；详细命令结果见[Thread-Owned 事件与存储契约](agentdev-030-thread-owned-event-contract.md)。
-- **状态**：implemented（Core 契约、存储、模型与定向测试已落地；Claw 路由/前端接入尚未实施）
+- **状态**：implemented（Core 契约、存储、模型与定向测试已落地；Claw 路由 / UI（W19-A 一步删除）/ CLI 与 `coder_shell` `unarchive` 已接入，跨仓证据见 AgentDevClaw-0.3.0 行为变化登记册与运行手册 §2.7）
 
 ### BC-013：`BackgroundAccess.pendingWakeups()` 按当前工作作用域申报挂起
 
@@ -175,6 +175,34 @@
 - **依据**：ADR-0019、ADR-0031、ADR-0066 决策 4；Claw ADR-0063 §40；W14 设计报告（`ledger/reports/ticket-W14-design-wakeup-scope.md`）。
 - **状态**：implemented
 - **验证证据**：`packages/core/test/background-access.test.ts` 新增「工作作用域（workScope）与 pending 申报」（动态 `getWorkScope` 切换 / 当前无作用域全集 / 无 `getWorkScope` 不过滤 / 真实 Agent 他作用域不 suspended 且切回恢复）；`packages/shell-feature/test/turn-suspension.test.ts` 新增跨作用域挂起用例（修前红、修后绿）；`@agentdevjs/core` typecheck 与 `npm run build` 全量构建通过；详见 W15 实施报告。
+
+### BC-014：`turnKind:'resume'` 续作输入不落消息块，恢复不补空 user 块
+
+- **影响层**：Core ThreadHost / 输入消费与恢复
+- **影响对象**：宿主平台（Claw）自动续作链、transcript / 引用数据面、恢复路径
+- **旧行为**：所有 `input.accepted` 消费都有对应 `input:<id>` 输入块；空文本续作在恢复时会补出空 user 消息。
+- **新行为**（`8c6a436`）：`ThreadHost.runInputScoped` 对 `turnKind:'resume'` 输入只记 `input.consumed`，**不提交 `input:<id>` 消息块**（对齐旧 `Agent` `kind:'resume'` 路径）；`recoverPendingInputs` / 恢复路径对 `accepted.turnKind === 'resume'` 跳过，不补块；`input.consumed` 仍按常规记录消费与权威校验。
+- **原因**：可重试 API 错误自动续作（框架内部空文本输入）不应在对话 / transcript 留下空用户消息，也不应在恢复时被重新补块。
+- **依据**：[Session 编排契约](agentdev-030-session-arrangement.md)（消费配套正文引用的例外说明）、W28 / FD-005b、Claw D-12（Claw BC-018）
+- **验证证据**：`packages/core/test/thread-owned/wo28-host-resume-input.test.ts`（171 行，覆盖 resume 不落块与恢复不补块）；`implemented`，未做全量性质 / 故障验证。
+- **状态**：implemented
+
+### BC-015：ThreadHost opt-in 步边界注入 pending 输入
+
+- **影响层**：Core ThreadHost / 事件契约 / 输入消费
+- **影响对象**：宿主平台（Claw 开启）、Feature 作者、`input.consumed` 读取方与投影校验
+- **旧行为**：一次 `runInput` 只消费一条输入，其余 pending 留待后续 `runInput`；`outcome` 无注入消费字段。
+- **新行为**（`be18e81`）：
+  - `ThreadHostOptions.injectPendingInputs`（默认关闭）开启后，在工具步 / 继续步边界与成功收尾前消费其余 pending 输入并注入当前回合：user → user 消息、reminder → 带 source 的 system 消息、resume → 消费即弃；不产生独立 turn / outcome，使排队输入在下一次模型请求可见（对齐旧 `react-loop` drain 语义）。
+  - `ThreadHostRunOptions.injectPendingInputs` 可对单次 `runInput` 覆盖宿主级开关（仅影响这一次）。
+  - `ThreadHostOptions.shouldInjectPendingInput` 可选过滤候选（返回 false 保持 pending；缺省接受所有候选）。
+  - `input.consumed` payload 新增可选 `consumedByInputId`：非空、不能等于自身、必须指向已接纳输入（投影校验纳入 `payloadSignature`）。
+  - `ThreadHostCallOutcome` 新增 `consumedInputIds`（按注入顺序，含 resume）与 `consumedSourceRefs`（按注入顺序，resume 不进）。
+  - 默认关闭保持旧契约「一次 `runInput` 只消费一条输入」。
+- **原因**：旧版忙时追加输入 / 后台 reminder 在下一模型请求即时可见；账本作为队列权威需记录消费归属。
+- **依据**：[ThreadHost 常驻 Session 契约](agentdev-030-host-resident-session-contract.md) §6.1、[事件与存储契约](agentdev-030-thread-owned-event-contract.md)「输入身份与消费归属」、W24 / W29 / FD-005a、Claw D-11（Claw BC-017）
+- **验证证据**：`packages/core/test/thread-owned/wo29-host-inject-pending.test.ts`（585 行，8 项；W37 复核在父提交 `8c6a436` 复跑 6 红 / 2 绿证明测试对缺失实现报错）；`implemented`，W37 登记 R-1 / R-3 / R-4 / R-5 等组合与边界缺口（见 Claw BC-017 与 W37 报告），未标 verified。
+- **状态**：implemented
 
 ## 维护记录
 
@@ -199,3 +227,5 @@
 | 2026-12-29 | ThreadHost 常驻 Session 过渡/受控上下文写入/只读新基座预览/能力面/metadata 互斥/窄查询与 Shell 后台投递注入；新增 BC-011 与契约文档 | [ThreadHost 常驻 Session 契约](agentdev-030-host-resident-session-contract.md) |
 | 2026-12-29 | 增补 Thread 归档后门控、`thread.unarchived` / `thread.deleted` 事实、取消归档无执行权直到新代、软删不可复活与失败接续重试不重复消费；投影快照 v5、根代际 6、TLA 模型与测试同步；新增 BC-012 | [Thread-Owned 事件与存储契约](agentdev-030-thread-owned-event-contract.md)、`thread-lifecycle-contract.test.ts` |
 | 2026-12-30 | W15（W14 方案 B 框架侧）：`BackgroundAccess.pendingWakeups()` 在当前 `getWorkScope()` 有定义时只申报同作用域工作，`CallOutcome.suspended` 不被其它作用域残留后台触发；补 core / shell-feature 跨作用域用例并重建 dist；新增 BC-013（未标 verified） | `packages/core/test/background-access.test.ts`、`packages/shell-feature/test/turn-suspension.test.ts`、`ledger/reports/ticket-W14-design-wakeup-scope.md` |
+| 2026-12-30 | `8c6a436` `turnKind:'resume'` 显式续作语义（不落 input 块、恢复不补空 user 块）；新增 BC-014，同步 `agentdev-030-session-arrangement.md` 消费块例外 | `packages/core/test/thread-owned/wo28-host-resume-input.test.ts`、W28 / FD-005b |
+| 2026-12-30 | `be18e81` ThreadHost opt-in 步边界注入 pending 输入（`injectPendingInputs` / `shouldInjectPendingInput`、`consumedByInputId`、`consumedInputIds` / `consumedSourceRefs`）；新增 BC-015，同步事件契约与常驻 Session 契约 §6.1 / §8 / §11 | `packages/core/test/thread-owned/wo29-host-inject-pending.test.ts`、W29 / W37 |

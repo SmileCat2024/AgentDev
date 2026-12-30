@@ -40,7 +40,7 @@ WO-01 的类型与纯函数位于 `packages/core/src/core/thread-owned/`，不�
 |---|---|---|
 | `thread.created` | `{ initialSessionId, generation }` | 必须位于 position 1；建立 Thread 初始 head、generation 与 authority |
 | `input.accepted` | `{ inputId }` | 追加待处理输入；同一 inputId 不得重复接纳；接续交接期间仍可接纳 |
-| `input.consumed` | `{ inputId, sessionId }` | 仅可在未冻结且 `sessionId` 等于当前 head 时消费待处理输入；旧 Session 或冻结期拒绝 |
+| `input.consumed` | `{ inputId, sessionId, consumedByInputId? }` | 仅可在未冻结且 `sessionId` 等于当前 head 时消费待处理输入；旧 Session 或冻结期拒绝。可选 `consumedByInputId` 记录步边界注入时消费该输入的当前回合 primary input（非空、不能等于 `inputId`、必须指向已接纳输入；纳入 payloadSignature / 投影校验） |
 | `succession.requested` | `{ successionId, candidateSessionId }` | 冻结旧 head 的新决策，记录候选身份，进入准备阶段；`successionId` 在 Thread 内一次性使用，已用 ID 新键重用（含不同候选）返回 `succession_id_conflict`；不改变 head、generation 或 Inbox |
 | `session.successor.prepared` | `{ successionId, candidateSessionId }` | 仅匹配当前候选且处于准备阶段时进入 prepared；仍不改变 head |
 | `session.successor.ready` | `{ successionId, candidateSessionId }` | 仅匹配当前候选时进入 ready；仍不改变 head |
@@ -192,7 +192,7 @@ WO-02 的 `ThreadEventStore` 方法：`commit(request)`、`readCommittedPrefix(t
 - **RuntimeGeneration 事件**：WO-03 只在 `thread.created` 记录初始 generation；恢复换代的事实形状、authority 撤销/重授与 fence 规则在 [WO-04 契约](agentdev-030-runtime-tool-contract.md) 中定义。
 - **幂等键作用域**：当前按 Thread 作用域唯一，独立 Thread 复用同一 key/eventId 互不影响；若宿主需要全局幂等键，必须先裁决再改契约。
 - **幂等内容**：当前比较 `kind + cause + 规范化 payload`，不包含 `expectedPosition` 与 `eventId`。这保证重试在后续提交或归档后仍被识别为 duplicate；若未来需要把 eventId 纳入幂等身份，必须修订契约。重复提交 `thread.head.advanced` 返回 duplicate，不重复写历史。
-- **输入身份与消费归属**：`input.accepted` 的 `inputId` 在 Thread 内一次性使用（pending 或 consumed 后都不得再次接纳），重复接纳返回 `input_conflict`；`input.consumed` 必须声明 `sessionId` 且等于当前 head 且在非冻结期执行，旧 Session 消费返回 `session_not_authority`。
+- **输入身份与消费归属**：`input.accepted` 的 `inputId` 在 Thread 内一次性使用（pending 或 consumed 后都不得再次接纳），重复接纳返回 `input_conflict`；`input.consumed` 必须声明 `sessionId` 且等于当前 head 且在非冻结期执行，旧 Session 消费返回 `session_not_authority`。`input.consumed` 可选带 `consumedByInputId`：必须是非空字符串、不等于自身 `inputId`、且指向已接纳输入；用于标记步边界注入时「被哪个 primary input 消费」（框架 BC-015，`be18e81`）。
 - **失败原因文本与重试**：`succession.failed.reason` 为诊断值，不参与状态判定；失败候选不进入历史，可在新 `successionId` 下重试，旧 `successionId` 已耗尽不可重用。`settleSuccessionAfterReopen` 支持固定 `successionId` 防止旧收口影响后次尝试，收口本身也不释放 ID。
 
 ## 3. 验证证据与未覆盖边界

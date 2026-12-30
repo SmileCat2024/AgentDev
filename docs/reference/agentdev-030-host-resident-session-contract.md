@@ -172,6 +172,24 @@ async previewBaseContext(options?): Promise<ThreadHostBaseContextPreview>
 - `BackgroundAccess.pendingWakeups()` 作用域规则（BC-013）：登记时经 `scopedWakeup.getWorkScope()` 捕获 `workScope`；当前 `getWorkScope()` 有定义时只申报同作用域工作（`CallOutcome.suspended` 与 `pendingWakeups` 不被其它执行作用域的残留后台触发），未配置 `getWorkScope` 或当前作用域为 `undefined` 时保持全集；
 - 不存在 Viewer 成功/失败后的静默降级：宿主未注入时后台通知保留未送达并显式报错留痕。
 
+## 6.1 步边界注入（`injectPendingInputs`）与 `turnKind:'resume'` 语义
+
+### 6.1.1 步边界注入（框架 BC-015，`be18e81`）
+
+- **开关**：`ThreadHostOptions.injectPendingInputs?: boolean`（默认 `false`，保持「一次 `runInput` 只消费一条输入」的旧契约）；`ThreadHostRunOptions.injectPendingInputs?: boolean` 可对单次 `runInput` 覆盖宿主级开关。Claw 生产装配显式开启（D-11）。
+- **注入时机**：启用后，一次 `runInput` 在工具步 / 继续步边界与成功收尾前消费其余 pending 输入并注入当前回合，使其在下一次模型请求可见（对齐旧 `react-loop` drain 语义）；取消 / 中断不注入；注入项经 `PreCallStart` 逐项准入（比旧版严格，W24 / W37-R4 有意差异）。不产生独立 turn / outcome。
+- **输入形态**：user → user 消息；reminder → 带 `source` 的 system 消息；resume → 消费即弃（不落消息、不进 `consumedSourceRefs`）。
+- **过滤谓词**：`ThreadHostOptions.shouldInjectPendingInput?: (input: { inputId, text, turnKind, metadata? }) => boolean`；返回 `false` 的 pending 输入本轮不注入、保持 pending；缺省接受所有候选（Claw 用于按执行作用域拒绝跨作用域唤醒串入当前工单轮）。
+- **账本与结果**：注入输入先 `input.consumed` 再 `block.committed(input:<id>)`；`input.consumed` 可选 `consumedByInputId`（非空、不能等于自身、必须指向已接纳输入；见事件契约）。`ThreadHostCallOutcome` 新增 `consumedInputIds`（按注入顺序，含 resume）与 `consumedSourceRefs`（按注入顺序，resume 不进）。
+- **已知边界（W37 复核，尚未修复）**：错误完成 / 截断 / 空响应耗尽路径不 drain（最小可行版边界，非旧版全量语义，W37-R3）；已 `input.consumed` 但块提交被拒（接续冻结窗口）时 `stopped` 返回值未被消费方读取（W37-R5）；Claw 侧 R-1 / R-2 见 Claw 行为变化登记册 BC-017。
+
+### 6.1.2 `turnKind:'resume'` 语义（框架 BC-014，`8c6a436`）
+
+- `ThreadHost.runInputScoped` 对 `turnKind:'resume'` 的输入只记 `input.consumed`，**不提交 `input:<id>` 消息块**（对齐旧 `Agent` `kind:'resume'` 路径）。
+- `recoverPendingInputs` / 恢复路径对已接纳的 `turnKind:'resume'` 输入跳过，不补空 user 块。
+- 续作输入仍受常规权威与冻结校验（`session_not_authority` / `succession_active` 等）；`input.consumed` 正常记录消费。
+- Claw 侧 D-12 自动续作以 `inputId: resume:<rootInputId>:<n>` 提交此类输入并透传链式 metadata（见 Claw 运行手册 §2.8、Claw BC-018）。
+
 ## 7. 新增错误码（`ThreadHostErrorCode`）
 
 - `host_busy`：并发执行/并发过渡/过渡中预览或调用能力；
@@ -183,7 +201,7 @@ async previewBaseContext(options?): Promise<ThreadHostBaseContextPreview>
 
 - 值：`THREAD_INPUT_ACTIVATIONS_METADATA_KEY`、`ContextWriteDeniedError`；
 - 类型：`ThreadHostSessionBinding`、`ThreadHostSessionBoundHandler`、`ThreadHostTransitionSessionOptions`、`ThreadHostTransitionSessionResult`、`ThreadHostBaseContextPreviewOptions`、`ThreadHostBaseContextPreview`、`ThreadHostBaseContribution`、`ThreadHostToolRenderSnapshot`、`ThreadHostToolSnapshotEntry`、`ThreadHostTemplateEntry`、`ThreadHostTemplateSnapshot`；
-- `ThreadHostInputOptions` / `ThreadHostRunOptions` 新增 `activations?: readonly string[]`；`ThreadHostOptions` 新增 `deliverWakeup?`、`onSessionBound?`；`FeatureInitContext` 新增 `deliverWakeup?`。
+- `ThreadHostInputOptions` / `ThreadHostRunOptions` 新增 `activations?: readonly string[]`；`ThreadHostRunOptions` 另新增 `injectPendingInputs?: boolean`（单次覆盖）；`ThreadHostOptions` 新增 `deliverWakeup?`、`onSessionBound?`、`injectPendingInputs?`（默认关闭）、`shouldInjectPendingInput?`；`ThreadHostCallOutcome` 新增 `consumedInputIds?` / `consumedSourceRefs?`；`InputConsumedPayload` 新增可选 `consumedByInputId?`；`FeatureInitContext` 新增 `deliverWakeup?`。
 
 ## 9. 不做 / 边界
 
@@ -202,6 +220,7 @@ async previewBaseContext(options?): Promise<ThreadHostBaseContextPreview>
 4. 能力面：`await host.getCapabilitySnapshot({ entryPoint: 'slash' })`、`await host.invokeCapability(ref, args, 'slash'|'feature')`、`await host.dispatchTurnActivations(refs)`。
 5. 工具模板/观测：`host.getToolSnapshot()`、`host.getTemplateSnapshot()`、`host.getHookSnapshot()`、`host.getHookInspectorSnapshot()`、`host.getOverviewSnapshot()`、`host.getObservationScope()`。
 6. Shell 后台投递：旧路径仍可用 `ShellFeature({ deliver })` 或由 ThreadHost 通过 `ThreadHostOptions.deliverWakeup`（→ `FeatureInitContext.deliverWakeup`）注入；ThreadHost 未注入时提供明确拒绝 handler，Shell 永不回退 Viewer HTTP。
+7. 步边界注入与 resume：宿主可选 `ThreadHostOptions.injectPendingInputs`（默认关闭，Claw 开启）与 `shouldInjectPendingInput`；`ThreadHostRunOptions.injectPendingInputs` 单次覆盖；`turnKind:'resume'` 输入只消费不落消息块（见 §6.1）。
 
 ## 11. 验证证据
 
@@ -213,4 +232,6 @@ async previewBaseContext(options?): Promise<ThreadHostBaseContextPreview>
 - `npm run build -w @agentdevjs/core`、`npm run build -w @agentdevjs/shell-feature`：构建成功（含 DTS）。
 - `npx tsc --noEmit -p packages/shell-feature/tsconfig.json`：退出码 0。
 - `npx eslint` 变更源文件无 error/warning；`git diff --check` 通过。
+- BC-014（`8c6a436`）：新增 `packages/core/test/thread-owned/wo28-host-resume-input.test.ts`（`turnKind:'resume'` 不落 input 块、恢复不补空 user 块）。
+- BC-015（`be18e81`）：新增 `packages/core/test/thread-owned/wo29-host-inject-pending.test.ts`（8 项，覆盖默认关闭、user / reminder / resume 注入、取消不注入、过滤谓词、`consumedByInputId` / `consumedInputIds` / `consumedSourceRefs`）；W37 复核在父提交 `8c6a436` 复跑该测试得到 6 红 / 2 绿（证明测试有效性），`npx vitest run test/thread-owned` 52 文件 / 265 项通过。
 - 未执行：全量 `core` 所有工作区测试、TLA/TLC 复跑、真实浏览器/Claw 宿主联调（本工单只改本仓 core/shell-feature 与契约/测试）。

@@ -34,7 +34,9 @@ import {
   type LLMResponse,
   type Message,
   type Notification,
+  type PreCallStartContext,
   type SessionEvent,
+  type StepFinishDecisionContext,
   type ThreadEventStore,
   type ThreadHost,
   type ThreadHostCallOutcome,
@@ -302,6 +304,13 @@ export async function createHostSession(input: {
   readonly agentId?: string;
   readonly maxSteps?: number;
   readonly observer?: ThreadHostObserver;
+  readonly injectPendingInputs?: boolean;
+  readonly shouldInjectPendingInput?: (input: {
+    readonly inputId: string;
+    readonly text: string;
+    readonly turnKind: string;
+    readonly metadata?: Record<string, unknown>;
+  }) => boolean;
 }): Promise<HostSession> {
   const recorded: HostRecorded = { notifications: [], sessionEvents: [], statuses: [] };
   const observer = input.observer ?? createRecordingObserver(recorded);
@@ -314,6 +323,12 @@ export async function createHostSession(input: {
     llm: input.llm,
     ...(input.agentId !== undefined ? { agentId: input.agentId } : {}),
     ...(input.maxSteps !== undefined ? { maxSteps: input.maxSteps } : {}),
+    ...(input.injectPendingInputs !== undefined
+      ? { injectPendingInputs: input.injectPendingInputs }
+      : {}),
+    ...(input.shouldInjectPendingInput !== undefined
+      ? { shouldInjectPendingInput: input.shouldInjectPendingInput }
+      : {}),
     ...(observer ? { observer } : {}),
     config: { name: 'wo20-host' },
   });
@@ -732,4 +747,438 @@ export function stripManagedSegmentCloseSnapshots(sequence: readonly unknown[]):
     }
   }
   return { kept, closeSnapshots };
+}
+
+// ========== 步边界注入 / 收敛差分扩展 ==========
+
+export interface LegacyQueuedInputItem {
+  readonly text: string;
+  readonly kind?: 'user' | 'reminder' | 'resume';
+  readonly source?: string;
+  readonly sourceRef?: string;
+  readonly metadata?: Record<string, unknown>;
+}
+
+export interface LegacyQueueDriver {
+  enqueue(item: LegacyQueuedInputItem): void;
+  readonly pending: number;
+  readonly requests: string[];
+  restore(): void;
+}
+
+/**
+ * 模拟旧侧 ViewerWorker 队列 HTTP 面：旧 react-loop 经由
+ * `fetch(.../dequeue-input)` 逐项拉取排队输入。空队列返回 `{ input: null }`。
+ */
+export function installLegacyQueuedInputFetch(): LegacyQueueDriver {
+  const mailbox: LegacyQueuedInputItem[] = [];
+  const requests: string[] = [];
+  vi.stubGlobal('fetch', async (url: unknown) => {
+    const target = String(url);
+    requests.push(target);
+    if (target.includes('/command-input/ack')) {
+      return { ok: true, status: 200, json: async () => ({ acknowledged: true }) };
+    }
+    if (target.includes('/dequeue-input') || target.includes('/command-input/claim')) {
+      const next = mailbox.shift();
+      return {
+        ok: true,
+        status: next ? 200 : 204,
+        json: async () => ({
+          input: next
+            ? {
+                text: next.text,
+                ...(next.kind !== undefined ? { kind: next.kind } : {}),
+                ...(next.source !== undefined ? { source: next.source } : {}),
+                ...(next.sourceRef !== undefined ? { sourceRef: next.sourceRef } : {}),
+                ...(next.metadata !== undefined ? { metadata: next.metadata } : {}),
+              }
+            : null,
+          remaining: mailbox.length,
+        }),
+      };
+    }
+    throw new Error(`unexpected fetch: ${target}`);
+  });
+  return {
+    enqueue(item) {
+      mailbox.push(item);
+    },
+    get pending() {
+      return mailbox.length;
+    },
+    requests,
+    restore() {
+      vi.unstubAllGlobals();
+    },
+  };
+}
+
+/**
+ * 循环收敛差分场景 Feature：提供可配置工具、PreCallStart / StepStart /
+ * StepFinish 探针与可回滚状态（用于矩阵 #23 rollback 差异）。
+ */
+export class LoopParityFeature implements AgentFeature {
+  readonly name: string;
+  readonly description = 'WO-20 loop convergence parity feature';
+
+  static hooks: HookDeclarations = {
+    admitCall: { lifecycle: CoreLifecycle.PreCallStart, kind: 'guard' },
+    observeStepStart: { lifecycle: CoreLifecycle.StepStart, kind: 'observe' },
+    guardStepFinish: { lifecycle: CoreLifecycle.StepFinish, kind: 'guard' },
+  };
+
+  preCallInputs: string[] = [];
+  stepFinishContexts: Array<{
+    step: number;
+    callIndex: number;
+    toolCallsCount: number;
+    hasActiveSubAgents?: boolean;
+    hasPendingMessages?: boolean;
+    hasPendingWakeups?: boolean;
+    waitCalled?: boolean;
+  }> = [];
+  stepStartCount = 0;
+  toolExecutions = 0;
+  stateCounter = 0;
+  rollbackCounts = { before: 0, after: 0 };
+
+  constructor(
+    private readonly options: {
+      readonly name?: string;
+      readonly tools?: Tool[];
+      readonly admit?: (ctx: PreCallStartContext) => DecisionResult;
+      readonly onStepStart?: (ctx: { readonly step: number; readonly callIndex: number }) => void;
+      readonly stepFinish?: (ctx: StepFinishDecisionContext) => DecisionResult;
+    } = {},
+  ) {
+    this.name = options.name ?? 'wo20-loop';
+  }
+
+  getTools(): Tool[] {
+    return this.options.tools ?? [];
+  }
+
+  admitCall(ctx: PreCallStartContext): DecisionResult {
+    this.preCallInputs.push(ctx.input);
+    return this.options.admit?.(ctx) ?? Decision.Continue;
+  }
+
+  observeStepStart(ctx: { readonly step: number; readonly callIndex: number }): void {
+    this.stepStartCount += 1;
+    this.options.onStepStart?.(ctx);
+  }
+
+  guardStepFinish(ctx: StepFinishDecisionContext): DecisionResult {
+    this.stepFinishContexts.push({
+      step: ctx.step,
+      callIndex: ctx.callIndex,
+      toolCallsCount: ctx.toolCallsCount,
+      hasActiveSubAgents: ctx.hasActiveSubAgents,
+      hasPendingMessages: ctx.hasPendingMessages,
+      hasPendingWakeups: ctx.hasPendingWakeups,
+      waitCalled: ctx.waitCalled,
+    });
+    return this.options.stepFinish?.(ctx) ?? Decision.Continue;
+  }
+
+  captureState(): unknown {
+    return { stateCounter: this.stateCounter, toolExecutions: this.toolExecutions };
+  }
+
+  restoreState(snapshot: unknown): void {
+    if (snapshot && typeof snapshot === 'object') {
+      const record = snapshot as { stateCounter?: unknown; toolExecutions?: unknown };
+      if (typeof record.stateCounter === 'number') this.stateCounter = record.stateCounter;
+      if (typeof record.toolExecutions === 'number') this.toolExecutions = record.toolExecutions;
+    }
+  }
+
+  beforeRollback(): void {
+    this.rollbackCounts.before += 1;
+  }
+
+  afterRollback(): void {
+    this.rollbackCounts.after += 1;
+  }
+
+  getPackageInfo() {
+    return null;
+  }
+}
+
+export type ParitySide = 'legacy' | 'host';
+
+export interface ParityInjectionItem {
+  readonly text: string;
+  readonly kind?: 'user' | 'reminder' | 'resume';
+  readonly source?: string;
+  readonly sourceRef?: string;
+  readonly inputId?: string;
+  readonly metadata?: Record<string, unknown>;
+}
+
+export interface ParitySideContext {
+  readonly side: ParitySide;
+  inject(item: ParityInjectionItem): Promise<void>;
+  cancel(): void;
+  host?: HostSession;
+  legacySession?: LegacySession;
+  queue: LegacyQueueDriver;
+}
+
+export interface ParityScenarioSpec<TFeature extends AgentFeature = AgentFeature> {
+  readonly name: string;
+  readonly prompt: string;
+  readonly maxSteps?: number;
+  readonly legacyCallOptions?: {
+    readonly source?: string;
+    readonly sourceRef?: string;
+    readonly kind?: string;
+  };
+  readonly hostRunOptions?: ThreadHostRunOptions;
+  readonly hostAssemble?: {
+    readonly injectPendingInputs?: boolean;
+    readonly shouldInjectPendingInput?: (input: {
+      readonly inputId: string;
+      readonly text: string;
+      readonly turnKind: string;
+      readonly metadata?: Record<string, unknown>;
+    }) => boolean;
+  };
+  readonly usesAbortSignal?: boolean;
+  readonly makeFeature: (side: ParitySide, ctx: ParitySideContext) => TFeature;
+  readonly makeLlm: (side: ParitySide, ctx: ParitySideContext) => LLMClient;
+  readonly setupLegacy?: (session: LegacySession, ctx: ParitySideContext) => void | Promise<void>;
+  readonly setupHost?: (session: HostSession, ctx: ParitySideContext) => void | Promise<void>;
+  readonly inspectLegacy?: (
+    session: LegacySession,
+    ctx: ParitySideContext,
+    outcome: CallOutcome | undefined,
+  ) => void;
+  readonly inspectHost?: (
+    session: HostSession,
+    ctx: ParitySideContext,
+    outcome: ThreadHostCallOutcome | undefined,
+  ) => void;
+}
+
+export interface ParityScenarioSideResult<TOutcome, TFeature extends AgentFeature = AgentFeature> {
+  readonly outcome?: TOutcome;
+  readonly error?: unknown;
+  readonly feature: TFeature;
+  readonly llm: LLMClient;
+  readonly sessionEvents: SessionEvent[];
+  readonly notifications: Notification[];
+  readonly pendingInputIds?: string[];
+  readonly queue: LegacyQueueDriver;
+}
+
+export interface ParityScenarioResult<TFeature extends AgentFeature = AgentFeature> {
+  readonly legacy: ParityScenarioSideResult<CallOutcome, TFeature>;
+  readonly host: ParityScenarioSideResult<ThreadHostCallOutcome, TFeature>;
+}
+
+/**
+ * 同一场景脚本分别驱动旧 Agent（`LegacyParityAgent`，队列经 fetch 替身）与
+ * ThreadHost（`assembleThreadHost`，队列经 `acceptInput`），返回两侧原始观测。
+ */
+export async function runParityScenario<TFeature extends AgentFeature>(
+  spec: ParityScenarioSpec<TFeature>,
+): Promise<ParityScenarioResult<TFeature>> {
+  const queue = installLegacyQueuedInputFetch();
+  let legacySession: LegacySession | undefined;
+  const legacyCtx: ParitySideContext = {
+    side: 'legacy',
+    queue,
+    async inject(item) {
+      queue.enqueue({
+        text: item.text,
+        ...(item.kind !== undefined ? { kind: item.kind } : {}),
+        ...(item.source !== undefined ? { source: item.source } : {}),
+        ...(item.sourceRef !== undefined ? { sourceRef: item.sourceRef } : {}),
+        ...(item.metadata !== undefined ? { metadata: item.metadata } : {}),
+      });
+    },
+    cancel() {
+      legacySession?.agent.interrupt();
+    },
+  };
+  const legacyFeature = spec.makeFeature('legacy', legacyCtx);
+  const legacyLlm = spec.makeLlm('legacy', legacyCtx);
+  legacySession = await createLegacySession({
+    feature: legacyFeature,
+    llm: legacyLlm,
+    maxTurns: spec.maxSteps,
+  });
+  legacyCtx.legacySession = legacySession;
+  let legacyOutcome: CallOutcome | undefined;
+  let legacyError: unknown;
+  try {
+    await spec.setupLegacy?.(legacySession, legacyCtx);
+    legacyOutcome = await legacySession.call(spec.prompt, spec.legacyCallOptions);
+    spec.inspectLegacy?.(legacySession, legacyCtx, legacyOutcome);
+  } catch (error) {
+    legacyError = error;
+  } finally {
+    try {
+      await legacySession.finish();
+    } finally {
+      queue.restore();
+    }
+  }
+  const legacyEvents = [...legacySession.recorded.sessionEvents];
+  const legacyNotifications = [...legacySession.recorded.notifications];
+
+  const env = await createHostEnv();
+  let hostSession: HostSession | undefined;
+  const controller = spec.usesAbortSignal ? new AbortController() : undefined;
+  let hostSeq = 0;
+  const hostCtx: ParitySideContext = {
+    side: 'host',
+    queue,
+    async inject(item) {
+      if (!hostSession) throw new Error('host session is not ready');
+      const metadata: Record<string, unknown> = { ...(item.metadata ?? {}) };
+      if (item.sourceRef !== undefined) metadata.sourceRef = item.sourceRef;
+      if (item.source !== undefined) metadata.source = item.source;
+      const inputId = item.inputId ?? `inj-${hostSeq++}`;
+      const accepted = await hostSession.host.acceptInput(item.text, {
+        inputId,
+        ...(item.kind !== undefined ? { turnKind: item.kind } : {}),
+        ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
+      });
+      if (accepted.status !== 'accepted') {
+        throw new Error(`acceptInput rejected: ${accepted.status}`);
+      }
+    },
+    cancel() {
+      controller?.abort();
+    },
+  };
+  const hostFeature = spec.makeFeature('host', hostCtx);
+  const hostLlm = spec.makeLlm('host', hostCtx);
+  let hostOutcome: ThreadHostCallOutcome | undefined;
+  let hostError: unknown;
+  let pendingInputIds: string[] = [];
+  let hostEvents: SessionEvent[] = [];
+  let hostNotifications: Notification[] = [];
+  try {
+    await env.createThread(spec.name);
+    hostSession = await createHostSession({
+      store: env.store,
+      threadId: spec.name,
+      feature: hostFeature,
+      llm: hostLlm,
+      maxSteps: spec.maxSteps,
+      ...(spec.hostAssemble?.injectPendingInputs !== undefined
+        ? { injectPendingInputs: spec.hostAssemble.injectPendingInputs }
+        : {}),
+      ...(spec.hostAssemble?.shouldInjectPendingInput !== undefined
+        ? { shouldInjectPendingInput: spec.hostAssemble.shouldInjectPendingInput }
+        : {}),
+    });
+    hostCtx.host = hostSession;
+    try {
+      await spec.setupHost?.(hostSession, hostCtx);
+      const runOptions: ThreadHostRunOptions = {
+        ...(spec.hostRunOptions ?? {}),
+        ...(controller ? { signal: controller.signal } : {}),
+      };
+      hostOutcome = await hostSession.run(spec.prompt, runOptions);
+      spec.inspectHost?.(hostSession, hostCtx, hostOutcome);
+    } catch (error) {
+      hostError = error;
+    }
+    const projection = await env.store.readProjection(spec.name);
+    pendingInputIds = [...projection.pendingInputIds];
+    hostEvents = [...hostSession.observation.sessionEvents];
+    hostNotifications = [...hostSession.observation.notifications];
+  } finally {
+    try {
+      if (hostSession) await hostSession.dispose();
+    } finally {
+      await env.cleanup();
+    }
+  }
+
+  return {
+    legacy: {
+      outcome: legacyOutcome,
+      ...(legacyError !== undefined ? { error: legacyError } : {}),
+      feature: legacyFeature,
+      llm: legacyLlm,
+      sessionEvents: legacyEvents,
+      notifications: legacyNotifications,
+      queue,
+    },
+    host: {
+      outcome: hostOutcome,
+      ...(hostError !== undefined ? { error: hostError } : {}),
+      feature: hostFeature,
+      llm: hostLlm,
+      sessionEvents: hostEvents,
+      notifications: hostNotifications,
+      pendingInputIds,
+      queue,
+    },
+  };
+}
+
+/** 归一化消息外形（忽略 turn / 时间戳等环境字段；tool 消息只保留 callId）。 */
+export function messageOutline(messages: readonly Message[]): string[] {
+  return messages.map((message) => {
+    if (message.role === 'tool') {
+      return `tool:${String(message.toolCallId ?? '')}`;
+    }
+    const content =
+      typeof message.content === 'string' ? message.content : JSON.stringify(message.content);
+    const source = (message as { readonly source?: unknown }).source;
+    const toolCalls =
+      Array.isArray(message.toolCalls) && message.toolCalls.length > 0
+        ? ` toolCalls=[${message.toolCalls.map((call) => call.name).join(',')}]`
+        : '';
+    return `${message.role}${typeof source === 'string' && source.length > 0 ? `@${source}` : ''}:${content}${toolCalls}`;
+  });
+}
+
+/** 取 ScriptedLLM 记录的全部请求的归一化外形序列（步序列视图）。 */
+export function requestOutlines(llm: LLMClient): string[][] {
+  const requests = (llm as { readonly requests?: Message[][] }).requests ?? [];
+  return requests.map((messages) => messageOutline(messages));
+}
+
+/** 首次出现指定正文的模型请求下标；未出现返回 -1。 */
+export function firstRequestIndexContaining(llm: LLMClient, text: string): number {
+  const requests = (llm as { readonly requests?: Message[][] }).requests ?? [];
+  return requests.findIndex((messages) => messages.some((message) => message.content === text));
+}
+
+/** 提取两侧可对齐 outcome 字段（model 与 error 词表差异单独断言）。 */
+export function comparableOutcomeFields(
+  outcome:
+    | {
+        readonly status?: unknown;
+        readonly reason?: unknown;
+        readonly response?: unknown;
+        readonly steps?: unknown;
+        readonly consumedSourceRefs?: readonly string[];
+        readonly pendingWakeups?: readonly unknown[];
+        readonly interruptedBy?: unknown;
+      }
+    | null
+    | undefined,
+): Record<string, unknown> | null {
+  if (!outcome) return null;
+  return {
+    status: outcome.status,
+    reason: outcome.reason,
+    response: outcome.response,
+    steps: outcome.steps,
+    ...(outcome.consumedSourceRefs !== undefined
+      ? { consumedSourceRefs: [...outcome.consumedSourceRefs] }
+      : {}),
+    ...(outcome.pendingWakeups !== undefined ? { pendingWakeups: outcome.pendingWakeups } : {}),
+    ...(outcome.interruptedBy !== undefined ? { interruptedBy: outcome.interruptedBy } : {}),
+  };
 }

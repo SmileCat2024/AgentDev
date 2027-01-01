@@ -6,7 +6,7 @@
  * - 声明：包名/版本、Feature 名、依赖、Hook 静态声明、工具、模板、状态能力；
  * - 装配：静态预检（依赖图 / policy 唯一性 / manifest / 工具重名提示）、
  *   宏装配身份摘要；
- * - 状态：是否实现 captureState / restoreState；
+ * - 状态：是否同时实现 captureState / restoreState（可恢复状态契约）；
  * - 错误边界：结构化错误码，不吞掉装配与初始化失败。
  *
  * 本模块不依赖 0.2.x `AgentSession`、`FileSessionStore` 或 `WorkThread` 持久化路径。
@@ -14,10 +14,11 @@
 
 import { createHash } from 'node:crypto';
 
-import type {
-  AgentFeature,
-  FeatureManifestDefinition,
-  PackageInfo,
+import {
+  hasRestorableState,
+  type AgentFeature,
+  type FeatureManifestDefinition,
+  type PackageInfo,
 } from '../feature.js';
 import { readInjectDeclarations, resolveFeatureOrder } from '../feature-graph.js';
 import { preflightAssembly, type PreflightIssue } from '../feature-preflight.js';
@@ -202,7 +203,7 @@ export function describeOfficialFeature(
     dependencies: Object.freeze(readInjectDeclarations(feature)),
     hooks: Object.freeze(hooks),
     tools: Object.freeze(registeredTools),
-    stateful: typeof feature.captureState === 'function',
+    stateful: hasRestorableState(feature),
     contextInjectors: Object.freeze(contextInjectors),
     templateNames: Object.freeze(templateNames),
     manifest,

@@ -100,3 +100,66 @@ describe('declareContinuity onInitiate protection', () => {
     assert.deepEqual(target.captureState().readFiles, ['/x.ts']);
   });
 });
+
+describe('declareContinuity on features without base state contract', () => {
+  it('does not synthesize captureState/restoreState for a stateless base', async () => {
+    class StatelessBase {
+      readonly name = 'stateless-base';
+      async onInitiate(): Promise<void> {}
+    }
+    const Wrapped: any = declareContinuity(StatelessBase as any, {
+      protocol: GENERIC_CONTINUITY_PROTOCOL,
+      importMode: 'replace',
+    });
+
+    const feature: any = new Wrapped();
+    assert.equal(typeof feature.captureState, 'undefined');
+    assert.equal(typeof feature.restoreState, 'undefined');
+    assert.equal(
+      feature.getContinuityDescriptor().protocol,
+      GENERIC_CONTINUITY_PROTOCOL,
+    );
+    // 无基类状态时包装类不得冒充有状态契约；onInitiate 不得调用不存在的 super 方法。
+    await feature.onInitiate({});
+  });
+
+  it('wraps capture-only base captureState without synthesizing restoreState', () => {
+    class CaptureOnlyBase {
+      readonly name = 'capture-only-base';
+      seen = 3;
+      captureState() {
+        return { seen: this.seen };
+      }
+    }
+    const Wrapped: any = declareContinuity(CaptureOnlyBase as any, {
+      protocol: GENERIC_CONTINUITY_PROTOCOL,
+      importMode: 'replace',
+    });
+
+    const feature: any = new Wrapped();
+    const snapshot = feature.captureState();
+    assert.equal(snapshot.seen, 3);
+    assert.equal(snapshot[CONTINUITY_FIELD_KEY].protocol, GENERIC_CONTINUITY_PROTOCOL);
+    assert.equal(typeof feature.restoreState, 'undefined');
+  });
+
+  it('wraps restore-only base restoreState without synthesizing captureState', async () => {
+    class RestoreOnlyBase {
+      readonly name = 'restore-only-base';
+      seen = 0;
+      restoreState(snapshot: any) {
+        this.seen = Number(snapshot?.seen ?? 0);
+      }
+    }
+    const Wrapped: any = declareContinuity(RestoreOnlyBase as any, {
+      protocol: GENERIC_CONTINUITY_PROTOCOL,
+      importMode: 'replace',
+    });
+
+    const feature: any = new Wrapped();
+    assert.equal(typeof feature.captureState, 'undefined');
+    await feature.restoreState({ seen: 7, [CONTINUITY_FIELD_KEY]: { protocol: GENERIC_CONTINUITY_PROTOCOL } });
+    assert.equal(feature.seen, 7);
+    await feature.onInitiate({});
+  });
+});

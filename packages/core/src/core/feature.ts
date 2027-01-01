@@ -112,6 +112,18 @@ export interface RestoreContext {
 }
 
 /**
+ * Feature 是否声明可恢复状态契约。
+ *
+ * 与 legacy checkpoint 语义一致：只有同时实现 captureState 与 restoreState 的
+ * Feature 才是可恢复状态；capture-only / restore-only 不参与状态捕获或恢复。
+ */
+export function hasRestorableState(
+  feature: Pick<AgentFeature, 'captureState' | 'restoreState'> | null | undefined,
+): boolean {
+  return typeof feature?.captureState === 'function' && typeof feature?.restoreState === 'function';
+}
+
+/**
  * Feature 运行时上下文
  */
 export interface FeatureContext {
@@ -363,6 +375,8 @@ export interface AgentFeature {
    *
    * 仅返回显式声明、可序列化的状态。
    * 未返回的字段不会参与 rollback。
+   * 只有与 restoreState 同时实现时才构成可恢复状态契约（capture-only 不参与
+   * 状态捕获、持久化与恢复）。
    */
   captureState?(): FeatureStateSnapshot;
 

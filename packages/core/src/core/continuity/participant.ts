@@ -112,19 +112,28 @@ type AnyFeatureConstructor = new (...args: any[]) => AgentFeature;
  * 包装后的类：
  * - 继承原 feature 的所有行为（工具、hooks、原 captureState/restoreState 语义）
  * - 多出 getContinuityDescriptor() 方法
- * - captureState 在原返回值上叠加 [CONTINUITY_FIELD_KEY] 字段
- * - restoreState 先剥离该字段再调用原 restoreState
+ * - 基类实现 captureState 时，在原返回值上叠加 [CONTINUITY_FIELD_KEY] 字段；
+ *   基类未实现时不合成 captureState（避免调用不存在的 super 方法抛错）
+ * - 基类实现 restoreState 时，先剥离该字段再调用原 restoreState；
+ *   基类未实现时不合成 restoreState
+ * - 基类未声明可恢复状态（没有同时实现 captureState + restoreState）时，
+ *   包装后仍保持无状态契约
  */
 export function declareContinuity<T extends AnyFeatureConstructor>(
   Base: T,
   descriptor: AgentdevContinuityDescriptor,
 ): T {
-  const normalizedDescriptor = validateContinuityDescriptor(descriptor);
-  if (!normalizedDescriptor) {
+  const validated = validateContinuityDescriptor(descriptor);
+  if (!validated) {
     throw new Error('Invalid continuity descriptor: protocol must be a non-empty string and importMode must be replace or merge');
   }
+  const normalizedDescriptor: AgentdevContinuityDescriptor = validated;
 
-  return class ContinuityAware extends Base {
+  const hasBaseCapture = typeof (Base.prototype as { captureState?: unknown }).captureState === 'function';
+  const hasBaseRestore = typeof (Base.prototype as { restoreState?: unknown }).restoreState === 'function';
+  const canReplayState = hasBaseCapture && hasBaseRestore;
+
+  class ContinuityAware extends Base {
     /**
      * 标志位：restoreState 是否被调用过。
      * - restored resume / session load 场景：restoreState 被调用 → true
@@ -152,7 +161,7 @@ export function declareContinuity<T extends AnyFeatureConstructor>(
      * onInitiate 的默认初始化行为。
      */
     async onInitiate(ctx: any): Promise<void> {
-      const wasRestored = this._continuityStateRestored;
+      const wasRestored = canReplayState && this._continuityStateRestored;
       const beforeBuffer = wasRestored ? stripContinuityField(super.captureState!()) : null;
 
       if (typeof super.onInitiate === 'function') {
@@ -182,5 +191,14 @@ export function declareContinuity<T extends AnyFeatureConstructor>(
       }
       await super.restoreState!(snapshot, ctx);
     }
-  };
+  }
+
+  if (!hasBaseCapture) {
+    Reflect.deleteProperty(ContinuityAware.prototype, 'captureState');
+  }
+  if (!hasBaseRestore) {
+    Reflect.deleteProperty(ContinuityAware.prototype, 'restoreState');
+  }
+
+  return ContinuityAware as unknown as T;
 }

@@ -346,7 +346,7 @@ export interface AxSurfaceEntry {
 }
 
 /**
- * 装配的显式状态声明：stateful 列出声明 captureState 的 Feature 名，
+ * 装配的显式状态声明：stateful 列出同时实现 captureState 与 restoreState 的 Feature 名，
  * stateless 表示装配中没有任何有状态 Feature。旧事件缺失该字段仍可读，
  * 但缺失不构成无状态证明。
  */

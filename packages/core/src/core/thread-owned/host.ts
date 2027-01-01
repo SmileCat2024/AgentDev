@@ -4008,7 +4008,10 @@ export class ThreadHost {
      * - user → user 消息块（含 images）；reminder → 带 source 的 system 消息块；
      * - resume → 消费即弃（只记 input.consumed，不落块、不进 consumedSourceRefs）；
      * - 注入不产生新 turn/outcome，consumedInputIds/consumedSourceRefs 随本回合
-     *   终态 outcome 落定；被注入项的 blockId 仍为 `input:<inputId>`。
+     *   终态 outcome 落定；被注入项的 blockId 仍为 `input:<inputId>`；
+     * - 每项消费事实提交后发 inputs.changed(consumed)（与回合开始消费路径同序：
+     *   先提交事实、再通知）；消费端（Claw 前端排队气泡）依赖该通知清理对应
+     *   pending 项，缺帧则气泡滞留。resume 类（消费即弃）走同一循环，同样通知。
      * 必须只在工具结果块全部提交之后调用（工具尾部闭合，块结构校验才通过）。
      */
     const drainPendingInputsIntoCall = async (): Promise<{
@@ -4085,6 +4088,7 @@ export class ThreadHost {
         }
         facts.push(consume.fact);
         consumedInputIds.push(candidate);
+        this.notifyInputsChanged('consumed', candidate);
         // 随注入项流动的能力激活与 metadata（消费入口与 call 边界互斥：注入项
         // 没有 CallStart，BasicAgent 插话路径同源在此派发）。
         if (split.activations !== undefined && split.activations.length > 0) {

@@ -27,9 +27,11 @@ import {
   type DecisionResult,
   type HookDeclarations,
   type LLMResponse,
+  type Notification,
   type PreCallStartContext,
   type ThreadEventStore,
   type ThreadHost,
+  type ThreadHostObserver,
   type Tool,
 } from '../../src/index.js';
 import { createTool } from '../../src/core/tool.js';
@@ -103,6 +105,7 @@ async function assembleHost(
       readonly turnKind: string;
       readonly metadata?: Record<string, unknown>;
     }) => boolean;
+    readonly observer?: ThreadHostObserver;
   } = {},
 ): Promise<ThreadHost> {
   return assembleThreadHost({
@@ -118,6 +121,7 @@ async function assembleHost(
     ...(options.shouldInjectPendingInput !== undefined
       ? { shouldInjectPendingInput: options.shouldInjectPendingInput }
       : {}),
+    ...(options.observer !== undefined ? { observer: options.observer } : {}),
     config: { name: 'wo29-inject-pending' },
   });
 }
@@ -213,6 +217,84 @@ describe('WO-29 ThreadHost step-boundary pending input injection', () => {
       expect(facts.block('input:u2')!.position).toBeGreaterThan(toolCommit!.position);
       const projection = await store.readProjection(threadId);
       expect(projection.pendingInputIds).not.toContain('u2');
+    } finally {
+      await host.dispose();
+    }
+  });
+
+  it('步边界注入消费发出 inputs.changed(consumed) 通知，顺序在注入事实提交之后、下一次 llm.requesting 之前', async () => {
+    const root = await freshRoot();
+    const store = openJsonlThreadStore({ rootDir: root });
+    const threadId = 'wo29-inject-inputs-changed';
+    await createThread(store, { threadId, sessionId: 's0', generation: 1 });
+
+    let host!: ThreadHost;
+    const tools: Tool[] = [
+      createTool({
+        name: 'followup_tool',
+        description: 'accepts a user follow-up while running',
+        execute: async () => {
+          const accepted = await host.acceptInput('顺便把 X 也改了', {
+            inputId: 'u2',
+            metadata: { sourceRef: 'req-2' },
+          });
+          expect(accepted.status).toBe('accepted');
+          // 通知节流窗口 100ms（state 类）：等过窗口，保证第二步 llm.requesting
+          // 不被节流丢弃，才能断言注入消费帧先于它到达。
+          await new Promise((resolve) => setTimeout(resolve, 120));
+          return 'tool done';
+        },
+      }),
+    ];
+    const llm = new RecordingLLM([
+      toolCallStep([{ id: 'tc-1', name: 'followup_tool', arguments: {} }]),
+      finalStep('all done'),
+    ]);
+    const feature = new InjectFeature('wo29-inject-inputs-changed', { tools });
+    const notifications: Notification[] = [];
+    host = await assembleHost(store, threadId, feature, llm, {
+      injectPendingInputs: true,
+      observer: {
+        onNotification: (notification) => {
+          notifications.push(notification);
+        },
+      },
+    });
+
+    try {
+      await host.acceptInput('开始任务', { inputId: 'u1' });
+      const outcome = await host.runInput('u1');
+      expect(outcome.status, JSON.stringify(outcome.error)).toBe('completed');
+      expect(outcome.consumedInputIds).toEqual(['u2']);
+
+      // 账本输入集合变化：accepted 与 consumed 成对；注入消费（u2）与回合开始消费（u1）
+      // 同序发帧，前端排队气泡据此清理。
+      const changes = notifications
+        .filter((notification) => notification.type === 'inputs.changed')
+        .map((notification) => notification.data);
+      expect(changes).toEqual([
+        { change: 'accepted', inputId: 'u1' },
+        { change: 'consumed', inputId: 'u1' },
+        { change: 'accepted', inputId: 'u2' },
+        { change: 'consumed', inputId: 'u2' },
+      ]);
+
+      const consumedU2Index = notifications.findIndex(
+        (notification) =>
+          notification.type === 'inputs.changed'
+          && (notification.data as { change?: string; inputId?: string }).change === 'consumed'
+          && (notification.data as { inputId?: string }).inputId === 'u2',
+      );
+      const requestingIndexes = notifications
+        .map((notification, index) => (notification.type === 'llm.requesting' ? index : -1))
+        .filter((index) => index >= 0);
+      const callFinishIndex = notifications.findIndex(
+        (notification) => notification.type === 'call.finish',
+      );
+      expect(consumedU2Index).toBeGreaterThanOrEqual(0);
+      expect(requestingIndexes).toHaveLength(2);
+      expect(consumedU2Index).toBeLessThan(requestingIndexes[1]!);
+      expect(callFinishIndex).toBeGreaterThan(consumedU2Index);
     } finally {
       await host.dispose();
     }
@@ -657,7 +739,15 @@ describe('WO-29 ThreadHost step-boundary pending input injection', () => {
       finalStep('done'),
     ]);
     const feature = new InjectFeature('wo29-resume', { tools });
-    host = await assembleHost(store, threadId, feature, llm, { injectPendingInputs: true });
+    const notifications: Notification[] = [];
+    host = await assembleHost(store, threadId, feature, llm, {
+      injectPendingInputs: true,
+      observer: {
+        onNotification: (notification) => {
+          notifications.push(notification);
+        },
+      },
+    });
 
     try {
       await host.acceptInput('开始任务', { inputId: 'u1' });
@@ -666,6 +756,19 @@ describe('WO-29 ThreadHost step-boundary pending input injection', () => {
       expect(outcome.status, JSON.stringify(outcome.error)).toBe('completed');
       expect(outcome.consumedInputIds).toEqual(['r-busy', 'u3']);
       expect(outcome.consumedSourceRefs).toEqual(['req-3']);
+      // resume 类（消费即弃）走同一注入循环，同样发 inputs.changed(consumed) 帧。
+      expect(
+        notifications
+          .filter((notification) => notification.type === 'inputs.changed')
+          .map((notification) => notification.data),
+      ).toEqual([
+        { change: 'accepted', inputId: 'u1' },
+        { change: 'consumed', inputId: 'u1' },
+        { change: 'accepted', inputId: 'r-busy' },
+        { change: 'accepted', inputId: 'u3' },
+        { change: 'consumed', inputId: 'r-busy' },
+        { change: 'consumed', inputId: 'u3' },
+      ]);
       const prefix = await store.readCommittedPrefix(threadId);
       expect(factsOf(prefix).consumed('r-busy')).toHaveLength(1);
       expect(factsOf(prefix).block('input:r-busy')).toBeUndefined();

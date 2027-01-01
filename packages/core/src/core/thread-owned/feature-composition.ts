@@ -19,6 +19,7 @@ import {
   ThreadOwnedValidationError,
   cloneJsonValue,
   compositionRevisionDigest,
+  featureStateKey,
   resolveFeatureStateView,
   scanCommittedPrefix,
 } from './contract.js';
@@ -124,9 +125,11 @@ function scanState(prefix: readonly EventEnvelope[]): {
   return { state: scan.state, threadId: scan.threadId };
 }
 
-/** Feature 状态版本与当前视图读取面：从已提交事实前缀重建，值快照按读取克隆。 */
-export function projectFeatureStates(prefix: readonly EventEnvelope[]): FeatureStateProjection {
-  const { state, threadId } = scanState(prefix);
+function projectFeatureStatesFromState(
+  state: ThreadEventFoldState,
+  threadId: ThreadId,
+  through: number,
+): FeatureStateProjection {
   const versions: FeatureStateVersionProjection[] = state.featureStateVersions.map((version) =>
     Object.freeze({
       featureId: version.featureId,
@@ -152,10 +155,16 @@ export function projectFeatureStates(prefix: readonly EventEnvelope[]): FeatureS
     });
   return Object.freeze({
     threadId,
-    through: prefix.length,
+    through,
     versions: Object.freeze(versions),
     views: Object.freeze(views),
   });
+}
+
+/** Feature 状态版本与当前视图读取面：从已提交事实前缀重建，值快照按读取克隆。 */
+export function projectFeatureStates(prefix: readonly EventEnvelope[]): FeatureStateProjection {
+  const { state, threadId } = scanState(prefix);
+  return projectFeatureStatesFromState(state, threadId, prefix.length);
 }
 
 /** 装配历史与候选读取面：有效 revision 与候选分开，历史保留全部已提交 revision。 */
@@ -289,6 +298,42 @@ export type FeatureStateCaptureResult =
       readonly fact: EventEnvelope;
       readonly version: FeatureStateVersionProjection;
       readonly view: FeatureStateView;
+      readonly projection: FeatureStateProjection;
+    }
+  | ThreadEventRejection;
+
+export interface FeatureStateCaptureBatchEntry {
+  readonly featureId: string;
+  readonly scope: string;
+  readonly restoreReason?: string;
+  /** 仅在判定该条目需要捕获/比对内容时调用，跳过条目不会触发 Feature 回调。 */
+  readonly captureState: () => unknown;
+}
+
+export interface FeatureStateCaptureBatchEntryOutcome {
+  readonly featureId: string;
+  readonly scope: string;
+  readonly status: 'captured' | 'duplicate' | 'unchanged' | 'skipped';
+  readonly reason?: string;
+  readonly fact?: EventEnvelope;
+}
+
+export interface FeatureStateCaptureBatchOptions {
+  /** 自动捕获（before-decision）：对不连续视图按既有规则跳过。 */
+  readonly automatic?: boolean;
+  /** Session 交接连续过渡时允许对 context_changed 视图以新来源重新捕获。 */
+  readonly allowSessionTransition?: boolean;
+  /** 同来源、同内容且视图 live 时复用已有版本，不新增事实。 */
+  readonly dedupeUnchanged?: boolean;
+  /** 只为实际提交的事实生成 meta。 */
+  readonly nextMeta: () => RuntimeFactMeta;
+}
+
+export type FeatureStateCaptureBatchResult =
+  | {
+      readonly status: 'completed';
+      readonly entries: readonly FeatureStateCaptureBatchEntryOutcome[];
+      readonly facts: readonly EventEnvelope[];
       readonly projection: FeatureStateProjection;
     }
   | ThreadEventRejection;
@@ -492,6 +537,14 @@ function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
+/** 已规范化 JSON 值的内容等价比较（cloneJsonValue 已对对象键排序）。 */
+function sameJsonSnapshot(left: unknown, right: unknown): boolean {
+  const normalizedLeft = cloneJsonValue(left);
+  const normalizedRight = cloneJsonValue(right);
+  if (!normalizedLeft.ok || !normalizedRight.ok) return false;
+  return JSON.stringify(normalizedLeft.value) === JSON.stringify(normalizedRight.value);
+}
+
 /**
  * 绑定 (Thread, Session, Runtime generation) 的 Feature 状态 / 装配 / 决策 / Hook
  * 可调用控制器。所有写请求都带当前世代与会话 fence，旧代请求不会追加事实。
@@ -596,6 +649,181 @@ export class ThreadFeatureComposition {
       view,
       projection,
     };
+  }
+
+  /**
+   * 批量捕获同一批 Feature 状态：一次 loadAuthorized 复用已验证 prefix/state，
+   * 自动模式下可按既有视图连续性规则跳过、同来源同内容去重复用旧版本；
+   * 状态变化或跨 Session 来源变化时仍追加新版本事实。损坏账本显式失败。
+   */
+  async captureFeatureStates(
+    entries: readonly FeatureStateCaptureBatchEntry[],
+    options: FeatureStateCaptureBatchOptions,
+  ): Promise<FeatureStateCaptureBatchResult> {
+    const loaded = await this.loadAuthorized();
+    if (!loaded.ok) return loaded.rejection;
+    const { prefix, state } = loaded;
+    const automatic = options.automatic === true;
+    const dedupeUnchanged = options.dedupeUnchanged === true;
+    const allowSessionTransition = options.allowSessionTransition === true;
+    const latestByKey = new Map<
+      string,
+      {
+        version: number;
+        parentVersion: number | null;
+        source: FeatureStateSource;
+        snapshot: unknown;
+      }
+    >();
+    for (const version of state.featureStateVersions) {
+      latestByKey.set(featureStateKey(version.featureId, version.scope), {
+        version: version.version,
+        parentVersion: version.parentVersion,
+        source: { sessionId: version.source.sessionId, generation: version.source.generation },
+        snapshot: version.snapshot,
+      });
+    }
+
+    type Planned =
+      | {
+          readonly kind: 'skipped';
+          readonly entry: FeatureStateCaptureBatchEntry;
+          readonly reason: string;
+        }
+      | {
+          readonly kind: 'pending';
+          readonly entry: FeatureStateCaptureBatchEntry;
+          readonly key: string;
+          readonly view: FeatureStateView | undefined;
+        }
+      | {
+          readonly kind: 'ready';
+          readonly entry: FeatureStateCaptureBatchEntry;
+          readonly key: string;
+          readonly view: FeatureStateView | undefined;
+          readonly snapshot: unknown;
+        };
+    const planned: Planned[] = [];
+    for (const entry of entries) {
+      const key = featureStateKey(entry.featureId, entry.scope);
+      const latest = latestByKey.get(key);
+      const viewFold = state.featureStateViews.get(key);
+      const view = viewFold === undefined ? undefined : resolveFeatureStateView(state, viewFold);
+      if (
+        automatic
+        && latest !== undefined
+        && view !== undefined
+        && (view.status === 'unproven'
+          || view.status === 'migration_failed'
+          || view.status === 'stateless')
+      ) {
+        const continuousTransition =
+          allowSessionTransition && view.status === 'unproven' && view.reason === 'context_changed';
+        if (!continuousTransition) {
+          planned.push({
+            kind: 'skipped',
+            entry,
+            reason: view.status === 'unproven' ? view.detail ?? view.reason : view.status,
+          });
+          continue;
+        }
+      }
+      planned.push({ kind: 'pending', entry, key, view });
+    }
+
+    // 先完成全部需要捕获条目的状态读取与值校验，再开始提交，避免无效快照造成半批写入。
+    const resolved: Planned[] = [];
+    for (const item of planned) {
+      if (item.kind !== 'pending') {
+        resolved.push(item);
+        continue;
+      }
+      const snapshot = cloneJsonValue(item.entry.captureState());
+      if (!snapshot.ok) {
+        return rejected(
+          'invalid_event',
+          `feature "${item.entry.featureId}" state snapshot is invalid: ${snapshot.message}`,
+        );
+      }
+      resolved.push({ ...item, kind: 'ready', snapshot: snapshot.value });
+    }
+
+    const facts: EventEnvelope[] = [];
+    const outcomes: FeatureStateCaptureBatchEntryOutcome[] = [];
+    for (const item of resolved) {
+      if (item.kind === 'skipped') {
+        outcomes.push({
+          featureId: item.entry.featureId,
+          scope: item.entry.scope,
+          status: 'skipped',
+          reason: item.reason,
+        });
+        continue;
+      }
+      if (item.kind !== 'ready') continue;
+      const latest = latestByKey.get(item.key);
+      if (
+        automatic
+        && dedupeUnchanged
+        && latest !== undefined
+        && item.view?.status === 'live'
+        && latest.source.sessionId === this.sessionId
+        && latest.source.generation === this.generation
+        && sameJsonSnapshot(latest.snapshot, item.snapshot)
+      ) {
+        outcomes.push({
+          featureId: item.entry.featureId,
+          scope: item.entry.scope,
+          status: 'unchanged',
+        });
+        continue;
+      }
+      const version = latest === undefined ? 1 : latest.version + 1;
+      const parentVersion = latest === undefined ? null : latest.version;
+      const source = { sessionId: this.sessionId, generation: this.generation };
+      const meta = options.nextMeta();
+      const result = await this.store.commit({
+        threadId: this.threadId,
+        expectedPosition: prefix.length + 1 + facts.length,
+        expectedGeneration: this.generation,
+        idempotencyKey: meta.idempotencyKey,
+        eventId: meta.eventId,
+        cause: meta.cause,
+        kind: 'feature.state.captured',
+        payload: {
+          featureId: item.entry.featureId,
+          scope: item.entry.scope,
+          version,
+          parentVersion,
+          source,
+          restoreReason: item.entry.restoreReason ?? 'captured',
+          snapshot: item.snapshot,
+        },
+      } as ThreadEventCommitRequest);
+      if (result.status === 'rejected') return result;
+      if (result.status === 'committed') {
+        facts.push(result.fact);
+        latestByKey.set(item.key, { version, parentVersion, source, snapshot: item.snapshot });
+        outcomes.push({
+          featureId: item.entry.featureId,
+          scope: item.entry.scope,
+          status: 'captured',
+          fact: result.fact,
+        });
+      } else {
+        outcomes.push({
+          featureId: item.entry.featureId,
+          scope: item.entry.scope,
+          status: 'duplicate',
+          fact: result.fact,
+        });
+      }
+    }
+    const projection =
+      facts.length === 0
+        ? projectFeatureStatesFromState(state, this.threadId, prefix.length)
+        : projectFeatureStates([...prefix, ...facts]);
+    return { status: 'completed', entries: outcomes, facts, projection };
   }
 
   /**

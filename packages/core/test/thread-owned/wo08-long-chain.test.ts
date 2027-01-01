@@ -432,7 +432,6 @@ describe('WO-08 V6 long-chain acceptance', () => {
       expect(manual.map((entry) => entry.featureId).sort()).toEqual([
         'broken-probe',
         'counter',
-        'stateless-probe',
       ]);
       expect(manual.every((entry) => entry.status === 'live')).toBe(true);
     } finally {
@@ -455,7 +454,10 @@ describe('WO-08 V6 long-chain acceptance', () => {
     await expectCommitted(await runtime.advanceHead('succ-64-1', 's1', meta('v64-succ-advance')));
 
     const afterSuccession = await store.readFeatureStates(threadId);
-    expect(afterSuccession.views).toHaveLength(3);
+    expect(afterSuccession.views).toHaveLength(2);
+    expect(
+      afterSuccession.views.find((view) => view.featureId === 'stateless-probe'),
+    ).toBeUndefined();
     for (const view of afterSuccession.views) {
       expect(view).toMatchObject({
         status: 'unproven',
@@ -550,11 +552,8 @@ describe('WO-08 V6 long-chain acceptance', () => {
         version: latest.version,
       });
       expect(counter2.count).toBe(1);
-      expect(byFeature.get('stateless-probe')).toMatchObject({
-        status: 'stateless',
-        version: null,
-        detail: 'feature declares no restoreState',
-      });
+      // capture-only 不是可恢复状态：不产生捕获版本，恢复也不伪造 restored/proven。
+      expect(byFeature.get('stateless-probe')).toBeUndefined();
       expect(byFeature.get('broken-probe')).toMatchObject({
         status: 'migration_failed',
         version: null,
@@ -570,7 +569,7 @@ describe('WO-08 V6 long-chain acceptance', () => {
       });
       expect(
         viewAfterRestore.views.find((view) => view.featureId === 'stateless-probe'),
-      ).toMatchObject({ status: 'stateless', version: null, source: null });
+      ).toBeUndefined();
       expect(
         viewAfterRestore.views.find((view) => view.featureId === 'broken-probe'),
       ).toMatchObject({ status: 'migration_failed', version: null, source: null });
@@ -623,7 +622,7 @@ describe('WO-08 V6 long-chain acceptance', () => {
       const restored3 = await host3.restoreFeatureStates('runtime-recovery');
       const map3 = new Map(restored3.map((entry) => [entry.featureId, entry]));
       expect(map3.get('counter')).toMatchObject({ status: 'restored' });
-      expect(map3.get('stateless-probe')).toMatchObject({ status: 'stateless' });
+      expect(map3.get('stateless-probe')).toBeUndefined();
       expect(map3.get('broken-probe')).toMatchObject({ status: 'migration_failed' });
       const views3 = await store.readFeatureStates(threadId);
       const counterView3 = views3.views.find((view) => view.featureId === 'counter')!;
@@ -1214,7 +1213,7 @@ describe('WO-08 V6 long-chain acceptance', () => {
         projectThreadBranch(branchPrefixAfterCall).sourcePrefixDigest,
       ).toBe(expectedDigest);
 
-      // 分支在根恢复后继续追加事实、推进状态版本，根前缀不因分支操作改变。
+      // 分支在根恢复后继续运行：状态未变化时 before-decision 不追加新版本，根前缀不因分支操作改变。
       const rootPrefixLenNow = (await store.readCommittedPrefix(rootThread)).length;
       const branchContinue = await branchHost.runCall('branch continues');
       expect(branchContinue.status, JSON.stringify(branchContinue.error)).toBe('completed');
@@ -1224,7 +1223,7 @@ describe('WO-08 V6 long-chain acceptance', () => {
       const branchVersionsAfter = branchStatesAfter.versions.filter(
         (version) => version.featureId === 'counter' && version.scope === 'scope-shared',
       );
-      expect(branchVersionsAfter).toHaveLength(3);
+      expect(branchVersionsAfter).toHaveLength(2);
       expect(branchVersionsAfter.every((version) => version.source.sessionId === 'b0')).toBe(true);
       expect(
         branchStatesAfter.views.find(

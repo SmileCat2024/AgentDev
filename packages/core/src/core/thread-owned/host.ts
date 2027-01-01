@@ -20,6 +20,7 @@ import { join, relative, sep } from 'node:path';
 
 import {
   getPackageInfoFromSource,
+  hasRestorableState,
   type AgentFeature,
   type ContextInjector,
   type FeatureContext,
@@ -3521,9 +3522,10 @@ export class ThreadHost {
   ): Promise<ThreadHostFeatureStateCaptureResult[]> {
     this.ensureNotDisposed();
     const captured = await this.captureFeatureStatesInternal(reason);
-    const projection = await this.store.readFeatureStates(this.threadId);
+    if (captured.projection === null) return [];
+    const projection = captured.projection;
     return this.orderedFeatures
-      .filter((feature) => typeof feature.captureState === 'function')
+      .filter((feature) => hasRestorableState(feature))
       .map((feature) => {
         const view = projection.views.find(
           (candidate) =>
@@ -3553,13 +3555,13 @@ export class ThreadHost {
     const selected = new Set(
       options.featureIds ??
         this.orderedFeatures
-          .filter((feature) => typeof feature.captureState === 'function')
+          .filter((feature) => hasRestorableState(feature))
           .map((feature) => feature.name),
     );
     const results: ThreadHostRestoreFeatureStateResult[] = [];
     for (const feature of this.orderedFeatures) {
       if (!selected.has(feature.name)) continue;
-      if (typeof feature.captureState !== 'function') {
+      if (!hasRestorableState(feature)) {
         results.push({
           featureId: feature.name,
           scope: this.featureStateScope,
@@ -3609,6 +3611,7 @@ export class ThreadHost {
           source: target.source,
           adapter: {
             restore: async (request) => {
+              // 双重检查：可恢复判定已在入口过滤，缺失 restoreState 绝不伪造 proven。
               if (typeof feature.restoreState !== 'function') {
                 return { status: 'stateless', reason: 'feature declares no restoreState' };
               }
@@ -4136,7 +4139,7 @@ export class ThreadHost {
       if (captured.refs.length === 0 && !captured.statelessAssembly) {
         throw new ThreadHostError(
           'decision_state_unavailable',
-          'cannot record a model decision without a continuous feature state view; assemble at least one Feature that implements captureState',
+          'cannot record a model decision without a continuous feature state view; assemble at least one Feature that implements captureState and restoreState',
           { stage: 'decision' },
         );
       }
@@ -5585,74 +5588,52 @@ export class ThreadHost {
   // ========== 内部：Feature 状态 ==========
 
   private async captureFeatureStatesInternal(reason: string): Promise<{
-    readonly facts: EventEnvelope[];
+    readonly facts: readonly EventEnvelope[];
     readonly refs: FeatureStateVersionRef[];
     readonly statelessAssembly: boolean;
+    readonly projection: FeatureStateProjection | null;
   }> {
-    const stateful = this.orderedFeatures.filter(
-      (feature) => typeof feature.captureState === 'function',
-    );
-    const facts: EventEnvelope[] = [];
-    const capturedFeatureIds: string[] = [];
-    const automatic = reason.startsWith('before-decision');
-    const before = automatic ? await this.composition.featureStates() : null;
-    for (const feature of stateful) {
-      if (before) {
-        const versions = before.versions.filter(
-          (version) =>
-            version.featureId === feature.name && version.scope === this.featureStateScope,
-        );
-        const view = before.views.find(
-          (candidate) =>
-            candidate.featureId === feature.name && candidate.scope === this.featureStateScope,
-        );
-        if (
-          versions.length > 0 &&
-          view !== undefined &&
-          (view.status === 'unproven' ||
-            view.status === 'migration_failed' ||
-            view.status === 'stateless')
-        ) {
-          // 正常 Session 接续不重建 Feature 实例，业务内存连续，但前一代 live 视图
-          // 因 head 改变按契约派生为 unproven(context_changed)；此时允许下一次
-          // 自动捕获在新 Session 下显式记录新的状态版本。其它 unproven/恢复
-          // 失败仍不得把缺失的连续性伪装成 live，必须由宿主显式收敛。
-          const continuousTransition = this.sessionTransitionContinuity
-            && view.status === 'unproven'
-            && view.reason === 'context_changed';
-          if (!continuousTransition) continue;
-        }
-      }
-      let state: unknown;
-      try {
-        state = feature.captureState!();
-      } catch (error) {
-        throw new ThreadHostError(
-          'state_capture_failed',
-          `feature "${feature.name}" captureState failed: ${errorMessage(error)}`,
-          { feature: feature.name },
-        );
-      }
-      const result = await this.composition.captureFeatureState(
-        {
-          featureId: feature.name,
-          scope: this.featureStateScope,
-          state,
-          restoreReason: reason,
-        },
-        this.nextMeta('feature.capture'),
-      );
-      if (result.status === 'rejected') {
-        throw new ThreadHostError(
-          'state_capture_failed',
-          `feature "${feature.name}" state capture rejected: ${result.message}`,
-          { feature: feature.name, reason: result.reason },
-        );
-      }
-      facts.push(result.fact);
-      capturedFeatureIds.push(feature.name);
+    const stateful = this.orderedFeatures.filter((feature) => hasRestorableState(feature));
+    if (stateful.length === 0) {
+      return { facts: [], refs: [], statelessAssembly: true, projection: null };
     }
-    const projection = await this.composition.featureStates();
+    const automatic = reason.startsWith('before-decision');
+    // 正常 Session 接续不重建 Feature 实例，业务内存连续，但前一代 live 视图
+    // 因 head 改变按契约派生为 unproven(context_changed)；此时允许下一次
+    // 自动捕获在新 Session 下显式记录新的状态版本。其它 unproven/恢复
+    // 失败仍不得把缺失的连续性伪装成 live，必须由宿主显式收敛。
+    const result = await this.composition.captureFeatureStates(
+      stateful.map((feature) => ({
+        featureId: feature.name,
+        scope: this.featureStateScope,
+        restoreReason: reason,
+        captureState: () => {
+          try {
+            return feature.captureState!();
+          } catch (error) {
+            throw new ThreadHostError(
+              'state_capture_failed',
+              `feature "${feature.name}" captureState failed: ${errorMessage(error)}`,
+              { feature: feature.name },
+            );
+          }
+        },
+      })),
+      {
+        automatic,
+        allowSessionTransition: this.sessionTransitionContinuity,
+        dedupeUnchanged: automatic,
+        nextMeta: () => this.nextMeta('feature.capture'),
+      },
+    );
+    if (result.status === 'rejected') {
+      throw new ThreadHostError(
+        'state_capture_failed',
+        `feature state capture rejected: ${result.message}`,
+        { reason: result.reason },
+      );
+    }
+    const { facts, projection } = result;
     const statefulNames = new Set(stateful.map((feature) => feature.name));
     const refs: FeatureStateVersionRef[] = [];
     for (const view of projection.views) {
@@ -5670,15 +5651,20 @@ export class ThreadHost {
         version: view.version,
       });
     }
+    const capturedFeatureIds = facts
+      .map((fact) => (fact.payload as { readonly featureId?: string }).featureId)
+      .filter((featureId): featureId is string => typeof featureId === 'string');
     // 账本状态快照已落定：以通知信号告知观察面本次捕获了哪些 feature，
-    // 订阅方据此重读投影（一次捕获多个 feature 只发一条）。
-    this.deliverObserverNotification({
-      type: 'feature.state.captured',
-      category: 'event',
-      timestamp: Date.now(),
-      data: { featureIds: capturedFeatureIds, reason },
-    });
-    return { facts, refs, statelessAssembly: stateful.length === 0 };
+    // 订阅方据此重读投影（一次捕获多个 feature 只发一条；同内容去重不产生事实时不发）。
+    if (capturedFeatureIds.length > 0) {
+      this.deliverObserverNotification({
+        type: 'feature.state.captured',
+        category: 'event',
+        timestamp: Date.now(),
+        data: { featureIds: capturedFeatureIds, reason },
+      });
+    }
+    return { facts, refs, statelessAssembly: false, projection };
   }
 
   // ========== 内部：观察面投递 ==========

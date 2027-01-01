@@ -529,8 +529,10 @@ describe('WO-07 ThreadHost model / tool / hook / state chain', () => {
       expect(toolOutcomes.calls.every((call) => call.status === 'delivered')).toBe(true);
 
       const states = projectFeatureStates(prefix);
-      expect(states.versions.filter((version) => version.featureId === 'output-guard')).toHaveLength(4);
-      expect(states.versions.filter((version) => version.featureId === 'example-feature')).toHaveLength(4);
+      // 4 个 step 的 before-decision 捕获对未变化状态不追加新版本：
+      // output-guard 仅在一次真实截断后变化（初始 + 截断后 = 2）；example-feature 全程内容不变（1）。
+      expect(states.versions.filter((version) => version.featureId === 'output-guard')).toHaveLength(2);
+      expect(states.versions.filter((version) => version.featureId === 'example-feature')).toHaveLength(1);
       expect(states.views.every((view) => view.status === 'live')).toBe(true);
 
       const toolMessages = host.getMessages().filter((message) => message.role === 'tool');

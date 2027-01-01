@@ -248,6 +248,10 @@ describe('WO-17 ThreadHost observation (O1)', () => {
         .map(({ notification }) => notification.type)
         .filter((type) => type !== 'llm.request-settled');
       expect(types).toEqual([
+        // 账本输入集合变化：接受（input.accepted）与消费（input.consumed）各一帧，
+        // 均在首个 LLM 请求开始（call.start）之前成立。
+        'inputs.changed',
+        'inputs.changed',
         'call.start',
         'feature.state.captured',
         'llm.requesting',
@@ -258,6 +262,10 @@ describe('WO-17 ThreadHost observation (O1)', () => {
         'llm.complete',
         'call.finish',
         'execution.finish',
+        // legacy pushOverviewSnapshot 的对应物：call 结束（endCall 后）推一次
+        // overview 快照给观察者；在 finishCallObservation（call.finish /
+        // execution.finish）之后。
+        'overview.updated',
       ]);
 
       const charCounts = observed.notifications

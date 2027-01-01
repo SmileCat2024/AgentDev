@@ -1424,6 +1424,52 @@ export class ThreadHost {
     return this.usageStats;
   }
 
+  /**
+   * 与 BasicAgent.pushOverviewSnapshot 同义：legacy 把 buildOverviewSnapshot()
+   * 推到 DebugHub.updateAgentOverview，ViewerWorker 据此按请求推 overview 帧；
+   * thread-owned 的观察者是宿主 runtime，由它把这份 overview 快照转成 usage IPC。
+   * getOverviewSnapshot() 与 buildOverviewSnapshot() 同一算法，这里不另造形状。
+   * category 为 event：不经状态节流（丢一帧即丢一次用量更新）。
+   */
+  private pushOverviewSnapshot(): void {
+    try {
+      this.deliverObserverNotification({
+        type: 'overview.updated',
+        category: 'event',
+        timestamp: Date.now(),
+        data: this.getOverviewSnapshot(),
+      });
+    } catch (error) {
+      this.logger.warn('overview snapshot notification failed', {
+        message: errorMessage(error),
+      });
+    }
+  }
+
+  /**
+   * 账本 pending 输入集合变化（input.accepted / input.consumed 成立）的通知。
+   * legacy 的队列在 ViewerWorker，有独立 queued-inputs 事件驱动前端快照刷新；
+   * thread-owned 的队列就是账本事实，host 是唯一事实源。通知只带变化种类与
+   * inputId，pending 集合以投影为准（前端收帧后重拉 /threads），不在通知里复制状态。
+   * category 为 event：接受与消费可能在同一轮内相继发生，两帧都要到达。
+   */
+  private notifyInputsChanged(change: 'accepted' | 'consumed', inputId: string): void {
+    try {
+      this.deliverObserverNotification({
+        type: 'inputs.changed',
+        category: 'event',
+        timestamp: Date.now(),
+        data: { change, inputId },
+      });
+    } catch (error) {
+      this.logger.warn('inputs changed notification failed', {
+        change,
+        inputId,
+        message: errorMessage(error),
+      });
+    }
+  }
+
   /** 最近一次经 runInput 落定的 outcome（与 BasicAgent 同名查询口）。 */
   getLastCallOutcome(): ThreadHostCallOutcome | null {
     return this.lastCallOutcome ? { ...this.lastCallOutcome } : null;
@@ -2188,6 +2234,7 @@ export class ThreadHost {
             message: `input "${inputId}" duplicate fact has different content`,
           };
         }
+        this.notifyInputsChanged('accepted', inputId);
         return {
           status: 'accepted',
           inputId,
@@ -2771,6 +2818,9 @@ export class ThreadHost {
         observe,
       );
       this.usageStats.endCall(callIndex);
+      // legacy 的 endCallUsage = endCall + pushOverviewSnapshot；thread-owned 的 loop
+      // 直接调 endCall，call 结束的 overview 快照在这里推。
+      this.pushOverviewSnapshot();
       this.lastCallOutcome = outcome;
       return outcome;
     } finally {
@@ -2962,6 +3012,7 @@ export class ThreadHost {
         );
       }
       facts.push(consume.fact);
+      this.notifyInputsChanged('consumed', inputId);
       // turnKind:'resume'：续作输入只记 input.consumed，不提交 input:<id> 消息块
       // （对 kind:'resume' 不追加消息）；否则空文本会变成模型可见的合成空 user 消息。
       if (turnKind !== 'resume') {
@@ -4410,6 +4461,7 @@ export class ThreadHost {
         },
         recordUsage: ({ callIndex: turn, step, usage, model, timing }) => {
           this.usageStats.record(turn, step, usage, model, timing);
+          this.pushOverviewSnapshot();
         },
         endCallUsage: (turn) => {
           this.usageStats.endCall(turn);

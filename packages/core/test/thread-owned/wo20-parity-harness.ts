@@ -714,15 +714,21 @@ export function normalizeExecutionStatus(
 
 /**
  * 通知对照前剥离 ThreadHost 驱动 observe 流独有、BasicAgent 驱动 DebugHub 通道
- * 不接收的通知：请求生命周期（llm.requesting / llm.request-settled）与
- * 账本状态捕获信号（feature.state.captured）。
+ * 不接收的通知：请求生命周期（llm.requesting / llm.request-settled）、
+ * 账本状态捕获信号（feature.state.captured）、overview 快照推送
+ * （overview.updated：legacy pushOverviewSnapshot 走 DebugHub.updateAgentOverview，
+ * 不经 emitNotification，BasicAgent 驱动侧的 observer 序列里天然没有），以及
+ * 账本输入集合变化（inputs.changed：legacy 的待处理输入队列在 ViewerWorker，
+ * 由独立的 queued-inputs 事件驱动前端刷新，不经 observer 通知）。
  */
 export function stripRequestLifecycleNotifications(sequence: readonly unknown[]): unknown[] {
   return sequence.filter((entry) => {
     const type = (entry as { type?: string }).type;
     return type !== 'llm.requesting'
       && type !== 'llm.request-settled'
-      && type !== 'feature.state.captured';
+      && type !== 'feature.state.captured'
+      && type !== 'overview.updated'
+      && type !== 'inputs.changed';
   });
 }
 

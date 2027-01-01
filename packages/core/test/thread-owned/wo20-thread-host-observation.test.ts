@@ -1,9 +1,11 @@
 /**
- * WO-20：ThreadHost 观测面对等性验证（O4），ThreadHost 驱动专用场景 8–9。
+ * WO-20：ThreadHost 观测面对等性验证（O4），ThreadHost 驱动专用场景 8–10。
  *
  * - 场景 8：observer 回调抛错隔离 —— 本轮结果、账本事实与用量不受影响；
  * - 场景 9：接续（succession）与 Runtime 换代（recovery）后 observer scope 带
- *   对应 sessionId / generation；退位 Session host 保持只读（authority 拒绝且无回调）。
+ *   对应 sessionId / generation；退位 Session host 保持只读（authority 拒绝且无回调）；
+ * - 场景 10：每次 LLM 请求记录后（以及 call 结束时）observer 收到一帧 overview.updated，
+ *   usageStats 为当时累计值（对齐 legacy recordUsage / endCallUsage → pushOverviewSnapshot）。
  */
 
 import { afterAll, describe, expect, it } from 'vitest';
@@ -49,7 +51,7 @@ function scopeSnapshot(recorded: HostRecorded): {
   };
 }
 
-describe('WO-20 ThreadHost-only scenarios (8-9)', () => {
+describe('WO-20 ThreadHost-only scenarios (8-10)', () => {
   it('scenario 8: observer callback failures are isolated from result, ledger and usage', async () => {
     const env = await createHostEnv();
     envs.push(env);
@@ -316,6 +318,101 @@ describe('WO-20 ThreadHost-only scenarios (8-9)', () => {
       expect(started).toMatchObject({ type: 'turn.started', turn: 0 });
     } finally {
       await host2.dispose();
+    }
+  });
+
+  it('scenario 10: observer receives one overview.updated per recorded LLM request plus one at call end', async () => {
+    // 与 legacy BasicAgent 对齐：recordUsage / endCallUsage 之后各 pushOverviewSnapshot()
+    // 一次，ViewerWorker 据此按请求推 overview 帧。迁移时 host 只记录不推送，前端用量
+    // 整轮结束才更新一次；现在观察者必须在每次请求记录后拿到当时的 overview 快照。
+    const env = await createHostEnv();
+    envs.push(env);
+    const threadId = 'wo20-s10-overview-per-request';
+    await env.createThread(threadId);
+    const session = await createHostSession({
+      store: env.store,
+      threadId,
+      feature: new ParityFeature(),
+      llm: new ScriptedLLM([
+        () => ({
+          content: '',
+          toolCalls: [{ id: 'call-echo-s10', name: 'echo', arguments: { text: 'hi' } }],
+          usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+          stopReason: 'tool_calls',
+        }),
+        () => ({
+          content: 'ok after tool',
+          usage: { inputTokens: 5, outputTokens: 2, totalTokens: 7 },
+          stopReason: 'end_turn',
+        }),
+      ]),
+    });
+    type OverviewPush = {
+      usageStats: { totalRequests: number; totalUsage: { inputTokens: number; outputTokens: number; totalTokens: number } };
+      context: { messageCount: number };
+    };
+    const overviewPushes = (): OverviewPush[] => session.observation.notifications
+      .filter((notification) => notification.type === 'overview.updated')
+      .map((notification) => notification.data as OverviewPush);
+    try {
+      // 空闲时不推送：快照只在用量事实变化时发出
+      expect(overviewPushes()).toHaveLength(0);
+
+      const outcome = await session.run('hello');
+      expect(outcome.status, JSON.stringify(outcome.error)).toBe('completed');
+
+      const pushes = overviewPushes();
+      // 两次请求记录各推一次 + call 结束推一次；category 为 event，不经状态节流，三帧全部到达
+      expect(pushes.map((push) => push.usageStats.totalRequests)).toEqual([1, 2, 2]);
+      // 最后一次快照是两次请求的累计用量
+      expect(pushes.at(-1)?.usageStats.totalUsage)
+        .toMatchObject({ inputTokens: 6, outputTokens: 3, totalTokens: 9 });
+      // 快照携带当时的上下文消息数，随轮次推进单调不减
+      const messageCounts = pushes.map((push) => push.context.messageCount);
+      expect(messageCounts.every((count) => Number.isInteger(count) && count > 0)).toBe(true);
+      expect(messageCounts).toEqual([...messageCounts].sort((a, b) => a - b));
+    } finally {
+      await session.dispose();
+    }
+  });
+
+  it('scenario 11: observer receives inputs.changed when an input is accepted and again when it is consumed', async () => {
+    // legacy 的队列变化由 ViewerWorker 事件驱动前端刷新暂存气泡；thread-owned 的
+    // 队列就是账本事实，host 是唯一事实源。input.accepted / input.consumed 成立时
+    // 各发一帧 inputs.changed，缺任一帧前端气泡就会滞留到下一次轮询。
+    const env = await createHostEnv();
+    envs.push(env);
+    const threadId = 'wo20-s11-inputs-changed';
+    await env.createThread(threadId);
+    const session = await createHostSession({
+      store: env.store,
+      threadId,
+      feature: new ParityFeature(),
+      llm: new ScriptedLLM([
+        () => ({ content: 'ok', usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 }, stopReason: 'end_turn' }),
+      ]),
+    });
+    type InputsChanged = { change: string; inputId: string };
+    const changes = (): InputsChanged[] => session.observation.notifications
+      .filter((notification) => notification.type === 'inputs.changed')
+      .map((notification) => notification.data as InputsChanged);
+    try {
+      expect(changes()).toHaveLength(0);
+
+      // 暂存路径：runtime 空闲、输入先入账本不被消费——只有 accepted 帧
+      // （对应 service 层 startThreadTurn 直写后 head 冻结 / runtime 未就绪的 Inbox 暂存）
+      const accepted = await session.host.acceptInput('staged', { inputId: 's11-staged' });
+      expect(accepted.status).toBe('accepted');
+      expect(changes()).toEqual([{ change: 'accepted', inputId: 's11-staged' }]);
+
+      // 消费路径（Claw runtime drain 的形态）：runNextInput 取 pendingInputIds[0]
+      // 执行，consumeInput 成立后第二帧，inputId 与暂存的一致
+      const outcome = await session.host.runNextInput();
+      expect(outcome.status, JSON.stringify(outcome.error)).toBe('completed');
+      expect(changes().map((change) => change.change)).toEqual(['accepted', 'consumed']);
+      expect(changes().every((change) => change.inputId === 's11-staged')).toBe(true);
+    } finally {
+      await session.dispose();
     }
   });
 });

@@ -80,6 +80,11 @@ export interface ShellFeatureConfig {
    * 随任务登记盖戳、随通知投递。缺省不携带，行为与现状一致。
    */
   sessionId?: string;
+  /**
+   * 动态会话归属（常驻 ThreadHost：换头后任务登记与通知归属跟随当前 head）。
+   * 优先于静态 sessionId；未提供时行为与现状一致。
+   */
+  getSessionId?: () => string | null | undefined;
 }
 
 interface ResolvedShellConfig {
@@ -138,6 +143,7 @@ export class ShellFeature implements AgentFeature {
   private readonly bindBackgroundTasksToTurn: boolean;
   private backgroundDispositionPrompts = 0;
   private readonly sessionId?: string;
+  private readonly getSessionId?: () => string | null | undefined;
   /** 后台任务登记表（首次 getAsyncTools 时按 agentId::workdir 惰性创建/收养）。 */
   private _registry: BgRegistry | null = null;
   /** 通用后台接入（core，ADR-0031）：每实例一份，pending 申报/待命/通知衔接。 */
@@ -153,6 +159,12 @@ export class ShellFeature implements AgentFeature {
     this.requireBackgroundDisposition = config.requireBackgroundDisposition === true;
     this.bindBackgroundTasksToTurn = config.bindBackgroundTasksToTurn === true;
     this.sessionId = typeof config.sessionId === 'string' && config.sessionId ? config.sessionId : undefined;
+    this.getSessionId = typeof config.getSessionId === 'function' ? config.getSessionId : undefined;
+  }
+
+  /** 当前会话归属：动态 getSessionId 优先，缺省回落静态 sessionId。 */
+  private currentSessionId(): string | undefined {
+    return this.getSessionId?.() ?? this.sessionId;
   }
 
   /** Whether the installed Shell tracks subprocesses at spawn, not at logical settlement. */
@@ -372,9 +384,10 @@ export class ShellFeature implements AgentFeature {
         deliver = createViewerUserTurnDeliver(agentId);
       }
       const scoped = this.scopedWakeup;
+      const sessionId = this.currentSessionId();
       this._access = new BackgroundAccess({
         source: 'shell',
-        ...(this.sessionId ? { sessionId: this.sessionId } : {}),
+        ...(sessionId ? { sessionId } : {}),
         ...(scoped ? { getWorkScope: scoped.getWorkScope } : {}),
         deliver: event => scoped && event.workScope ? scoped.deliver(event) : deliver(event),
         aggregationWindowMs: BG_AGGREGATION_WINDOW_MS,
@@ -397,6 +410,8 @@ export class ShellFeature implements AgentFeature {
     this.viewerDeliveryForbidden = this.injectedDeliver !== undefined
       || typeof ctx.deliverWakeup === 'function';
     const config = this.resolveShellConfig(ctx.featureConfig);
+    // 任务登记时动态解析当前会话归属（常驻 ThreadHost 换头后跟随新 head）。
+    const sessionIdResolver = () => this.currentSessionId();
     const tools: Tool[] = [];
     const backgroundFinishGuidance = this.requireBackgroundDisposition ? BACKGROUND_DISPOSITION_GUIDANCE : undefined;
     const canStandby = this.requireBackgroundDisposition
@@ -427,6 +442,7 @@ export class ShellFeature implements AgentFeature {
           registry,
           access,
           backgroundFinishGuidance,
+          getSessionId: sessionIdResolver,
           getProcessTracker: this.scopedWakeup?.getProcessTracker,
         }));
         // Opt-in 使用匹配门禁的描述，旧描述文件可能会建议直接结束。
@@ -446,6 +462,7 @@ export class ShellFeature implements AgentFeature {
           registry,
           access,
           backgroundFinishGuidance,
+          getSessionId: sessionIdResolver,
           getProcessTracker: this.scopedWakeup?.getProcessTracker,
         };
         tools.push(createBashBgTool(this.bashBgDescription ?? describeBashBg(backgroundFinishGuidance), spawnOpts));
@@ -484,6 +501,7 @@ export class ShellFeature implements AgentFeature {
           registry,
           access,
           backgroundFinishGuidance,
+          getSessionId: sessionIdResolver,
           getProcessTracker: this.scopedWakeup?.getProcessTracker,
         }));
         if (!backgroundToolsAdded) {

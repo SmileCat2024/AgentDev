@@ -122,6 +122,8 @@ export interface BgSpawnOptions {
   /** 非 Bash 后端提供自己的命令到 argv 映射。 */
   buildInvocation?: (command: string, opts: BgSpawnOptions) => BgInvocation;
   getProcessTracker?: () => ((process: { hasExited(): boolean; stop(): void }) => void) | undefined;
+  /** 登记时解析当前会话归属（动态，如常驻 ThreadHost 换头）：优先于接入实例声明的缺省会话。 */
+  getSessionId?: () => string | null | undefined;
 }
 
 export interface BgTaskSnapshot {
@@ -228,6 +230,8 @@ export interface BgRegisterOptions extends BgTaskPace {
   preOutput?: string;
   /** 前台转后台继承：允许低于 BG_MIN_*（模型无法经此路径自定节奏）。 */
   inherited?: boolean;
+  /** 登记时解析当前会话归属（动态）；未提供 / 无值时沿用接入实例的缺省会话。 */
+  getSessionId?: () => string | null | undefined;
 }
 
 export type ForegroundOutcome =
@@ -501,7 +505,14 @@ export class BgRegistry {
     const now = this._now();
     // 登记即向归属 access 申报工作：归属会话在此盖戳捕获（多会话共享表时
     // 不被收养实例改写），终态通知成功投递 / 补取完成后自动释放。
-    const work = opts.access.registerWork({ id, summary: opts.command });
+    // getSessionId（动态）优先于接入实例的缺省会话：常驻 ThreadHost 换头后
+    // 登记的新任务归属新 head，旧 head 只留在登记时已捕获的既有工作上。
+    const sessionId = opts.getSessionId?.();
+    const work = opts.access.registerWork({
+      id,
+      summary: opts.command,
+      ...(sessionId ? { sessionId } : {}),
+    });
     const task: BgTask = {
       id,
       command: opts.command,

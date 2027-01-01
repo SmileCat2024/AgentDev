@@ -166,6 +166,7 @@ export function createBashBgTool(description: string, opts: BgToolOptions): Tool
           workdir: opts.workdir,
           access: opts.access,
           backgroundFinishGuidance: opts.backgroundFinishGuidance,
+          ...(opts.getSessionId ? { getSessionId: opts.getSessionId } : {}),
           intervalMs: Math.round(intervalSec * 1000),
           quietAfterMs: Math.round(quietAfterSec * 1000),
           ...(readyPattern ? { readyPattern } : {}),

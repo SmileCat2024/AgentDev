@@ -135,6 +135,8 @@ export interface PowerShellToolOptions {
   /** PowerShell 超时转后台时使用的任务归属接入。 */
   access?: BackgroundAccess;
   backgroundFinishGuidance?: string;
+  /** 转后台登记时解析当前会话归属（动态）；见 BgRegisterOptions.getSessionId。 */
+  getSessionId?: () => string | null | undefined;
   getProcessTracker?: import('./bg-core.js').BgSpawnOptions['getProcessTracker'];
 }
 
@@ -224,6 +226,7 @@ export function createPowerShellTool(
             workdir,
             access,
             backgroundFinishGuidance: options.backgroundFinishGuidance,
+            ...(options.getSessionId ? { getSessionId: options.getSessionId } : {}),
             intervalMs: effectiveBudgetMs,
             quietAfterMs: effectiveBudgetMs,
             inherited: true,

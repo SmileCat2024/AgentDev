@@ -11,15 +11,18 @@
  * 并尽力修复缓存；提交路径从不读取快照。账本损坏（越序、重复键、跨线程内容等）
  * 显式抛出 ThreadOwnedStoreError，不静默截断或回退到缓存。工具三态读取面不进入
  * 快照缓存，始终从权威前缀重建。
+ *
+ * 进程内 journal/派生投影缓存同样只是加速：以 Adapter 暴露的已提交版本令牌
+ * （JSONL 为 mtime+size）为键，只复用「完整校验通过」的同一版本事实折叠结果；
+ * 版本变化（append、外部改写）、校验失败或 Adapter 无版本语义时都不复用。损坏
+ * 账本在任何读取路径显式失败，不会被缓存掩盖。
  */
 
 import { createHash } from 'crypto';
 
 import {
   ThreadOwnedValidationError,
-  applyCommittedFactToState,
   commitThreadEvent,
-  projectThreadEventFoldState,
   projectToolOutcomes,
   scanCommittedPrefix,
 } from './contract.js';
@@ -179,6 +182,18 @@ export interface ThreadStoreAdapter {
    */
   readCommittedFacts(threadId: ThreadId): Promise<readonly EventEnvelope[]>;
   /**
+   * 已提交事实日志的不透明版本令牌，供逻辑存储的只读缓存判定新鲜度（对应
+   * 旧 WorkThreadStore 的 mtime+size 版本缓存）。只承诺「事实日志变化 ⇒
+   * 令牌变化」；不暴露路径、文件名或任何布局细节。无文件语义（如内存适配器）
+   * 返回 null——逻辑层据此不跨调用缓存该 Thread 的 journal 与派生投影。
+   */
+  committedFactsVersion?(threadId: ThreadId): Promise<string | null>;
+  /**
+   * 投影快照的不透明版本令牌，供逻辑层缓存已验证的恢复结果。只承诺「快照变化 ⇒
+   * 令牌变化」；缺失用固定令牌表达。无文件语义的适配器返回 null（不缓存恢复结果）。
+   */
+  projectionSnapshotVersion?(threadId: ThreadId): Promise<string | null>;
+  /**
    * 原子追加一条事实到其 position 对应位置。返回 true 表示本次发布成为该位置
    * 的唯一事实；返回 false 表示该位置已被其他写者占据（竞争失败，由逻辑层重新
    * 读取并重新判定）。
@@ -210,6 +225,26 @@ interface LoadedJournal {
   readonly facts: readonly EventEnvelope[];
   readonly state: ThreadEventFoldState | null;
   readonly projection: FrameworkControlProjection | null;
+}
+
+/**
+ * 按已提交版本令牌复用的已验证 journal 缓存。
+ *
+ * 只登记完整校验通过（scanCommittedPrefix + Thread 归属）的结果；版本令牌变化、
+ * append、校验失败都会移除条目，下一次读取重新从 Adapter 读取并显式失败。派生
+ * 投影按 key 惰性登记，同样只对已校验的同一事实版本有效。
+ */
+interface JournalCacheEntry {
+  readonly version: string;
+  readonly journal: LoadedJournal;
+  prefixDigest: string | null;
+  readonly derived: Map<string, unknown>;
+  recovery: { readonly snapshotVersion: string; readonly recovery: ThreadProjectionRecovery } | null;
+}
+
+/** 派生投影缓存值的读取副本：值快照读取面必须按读取克隆。 */
+function cloneCachedProjection<T>(value: T): T {
+  return structuredClone(value) as T;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -524,6 +559,7 @@ function normalizeSnapshotPayload(
 export class ThreadEventStore {
   private readonly adapter: ThreadStoreAdapter;
   private readonly commitBarrier: ThreadEventStoreOptions['commitBarrier'];
+  private readonly journalCache = new Map<ThreadId, JournalCacheEntry>();
 
   constructor(options: ThreadEventStoreOptions) {
     const adapter = options?.adapter;
@@ -560,7 +596,7 @@ export class ThreadEventStore {
     let beforePublishCalled = false;
 
     for (;;) {
-      const journal = await this.loadJournalValidated(threadId);
+      const { journal } = await this.loadJournalCached(threadId);
       const result = commitThreadEvent(journal.facts, snapshotRequest);
       if (result.status !== 'committed') {
         return result;
@@ -571,10 +607,21 @@ export class ThreadEventStore {
         await this.callCommitBarrier('before-publish', { threadId, fact: result.fact });
       }
 
-      const published = await this.adapter.appendCommittedFact(threadId, result.fact);
+      let published: boolean;
+      try {
+        published = await this.adapter.appendCommittedFact(threadId, result.fact);
+      } catch (error) {
+        // 追加可能已触碰日志（含失败回滚），无论结果如何旧版本缓存都不再可信。
+        this.journalCache.delete(threadId);
+        throw error;
+      }
       if (!published) {
+        // 竞争失败：其他写者可能已追加事实，必须丢弃缓存并重新读取判定。
+        this.journalCache.delete(threadId);
         continue;
       }
+      // 事实已发布：旧版本缓存立即失效，后续读取按新版本令牌重新校验。
+      this.journalCache.delete(threadId);
 
       await this.callCommitBarrier('after-publish', { threadId, fact: result.fact });
 
@@ -598,8 +645,18 @@ export class ThreadEventStore {
   async readCommittedPrefix(threadId: ThreadId): Promise<readonly EventEnvelope[]> {
     assertThreadId(threadId);
     await this.adapter.ensureStorageReady();
-    const journal = await this.loadJournalValidated(threadId);
+    const { journal } = await this.loadJournalCached(threadId);
     return Object.freeze([...journal.facts]);
+  }
+
+  /**
+   * 已提交事实日志的版本令牌（透传 Adapter）。Adapter 不提供时返回 null，
+   * 调用方据此不得跨请求缓存该 Thread 的派生投影。不读取、不校验事实本身。
+   */
+  async committedFactsVersion(threadId: ThreadId): Promise<string | null> {
+    assertThreadId(threadId);
+    if (typeof this.adapter.committedFactsVersion !== 'function') return null;
+    return await this.adapter.committedFactsVersion(threadId);
   }
 
   /**
@@ -636,65 +693,77 @@ export class ThreadEventStore {
   }
 
   /**
-   * 读取工具三态读取面：始终从已提交事实前缀重建，不读取快照缓存。
-   * 因此不存在“陈旧工具缓存”被当成真相的问题。
+   * 读取工具三态读取面：从已提交事实前缀重建；同一已提交版本复用已验证派生投影，
+   * 不读取快照缓存，因此不存在“陈旧工具缓存”被当成真相的问题。
    */
   async readToolOutcomes(threadId: ThreadId): Promise<ToolOutcomeProjection> {
-    const prefix = await this.readCommittedPrefix(threadId);
-    return projectToolOutcomes(prefix);
+    return await this.readDerivedProjection(threadId, 'tool-outcomes', projectToolOutcomes);
   }
 
-  /** Feature 状态版本与当前视图：始终从已提交事实前缀重建，不读取快照缓存。 */
+  /** Feature 状态版本与当前视图：从已提交事实前缀重建，同版本复用已验证投影。 */
   async readFeatureStates(threadId: ThreadId): Promise<FeatureStateProjection> {
-    const prefix = await this.readCommittedPrefix(threadId);
-    return projectFeatureStates(prefix);
+    return await this.readDerivedProjection(
+      threadId,
+      'feature-states',
+      projectFeatureStates,
+      cloneCachedProjection,
+    );
   }
 
-  /** 装配历史与候选：始终从已提交事实前缀重建，不读取快照缓存。 */
+  /** 装配历史与候选：从已提交事实前缀重建，同版本复用已验证投影。 */
   async readComposition(threadId: ThreadId): Promise<CompositionProjection> {
-    const prefix = await this.readCommittedPrefix(threadId);
-    return projectComposition(prefix);
+    return await this.readDerivedProjection(threadId, 'composition', projectComposition);
   }
 
   /** 模型决策投影：解析决策当时的 CompositionRevision 与 Feature 状态回指。 */
   async readDecisions(threadId: ThreadId): Promise<DecisionProjection> {
-    const prefix = await this.readCommittedPrefix(threadId);
-    return projectDecisions(prefix);
+    return await this.readDerivedProjection(threadId, 'decisions', projectDecisions);
   }
 
-  /** 行为 Hook 结果投影：按目标决策/工具调用关联。 */
+  /** 行为 Hook 结果投影：按目标决策/工具调用关联；detail 按读取克隆。 */
   async readHookEffects(threadId: ThreadId): Promise<HookEffectProjection> {
-    const prefix = await this.readCommittedPrefix(threadId);
-    return projectHookEffects(prefix);
+    return await this.readDerivedProjection(
+      threadId,
+      'hook-effects',
+      projectHookEffects,
+      cloneCachedProjection,
+    );
   }
 
-  /** Binding 读取面：始终从已提交事实前缀重建，不读取快照缓存。 */
+  /** Binding 读取面：从已提交事实前缀重建，同版本复用已验证投影。 */
   async readBindings(threadId: ThreadId): Promise<BindingsProjection> {
-    const prefix = await this.readCommittedPrefix(threadId);
-    return projectBindings(prefix);
+    return await this.readDerivedProjection(threadId, 'bindings', projectBindings);
   }
 
-  /** 分支谱系读取面：从已提交事实前缀重建。 */
+  /** 分支谱系读取面：从已提交事实前缀重建，同版本复用已验证投影。 */
   async readBranchLineage(threadId: ThreadId): Promise<ThreadBranchProjection> {
-    const prefix = await this.readCommittedPrefix(threadId);
-    return projectThreadBranch(prefix);
+    return await this.readDerivedProjection(threadId, 'branch-lineage', projectThreadBranch);
   }
 
-  /** 消息块读取面：全部已提交块与当前可见 surface，始终从已提交前缀重建。 */
+  /** 消息块读取面：全部已提交块与当前可见 surface，同版本复用已验证投影。 */
   async readContextBlocks(threadId: ThreadId): Promise<ContextBlockProjection> {
-    const prefix = await this.readCommittedPrefix(threadId);
-    return projectContextBlocks(prefix);
+    return await this.readDerivedProjection(threadId, 'context-blocks', projectContextBlocks);
   }
 
   /**
-   * Session context surface：从已提交前缀重建，不读取独立缓存。
+   * Session context surface：从已提交前缀重建；默认 head 序列同版本复用已验证投影。
    * 可指定 `sessionId` 读取指定代历史，或指定 `prefix` 读取当时 head 序列。
    */
   async readSessionSurface(
     threadId: ThreadId,
     options: ThreadSessionSurfaceOptions = {},
   ): Promise<SessionContextSurface> {
-    const prefix = await this.readCommittedPrefix(threadId);
+    if (options.prefix === undefined && options.sessionId === undefined) {
+      return await this.readDerivedProjection(
+        threadId,
+        'session-surface',
+        projectSessionSurface,
+      );
+    }
+    assertThreadId(threadId);
+    await this.adapter.ensureStorageReady();
+    const { journal } = await this.loadJournalCached(threadId);
+    const prefix = journal.facts;
     if (options.prefix !== undefined) {
       if (
         typeof options.prefix !== 'number'
@@ -760,12 +829,21 @@ export class ThreadEventStore {
   async recoverProjection(threadId: ThreadId): Promise<ThreadProjectionRecovery> {
     assertThreadId(threadId);
     await this.adapter.ensureStorageReady();
-    const rawFacts = await this.adapter.readCommittedFacts(threadId);
-    if (rawFacts.length === 0) {
+    const { journal, entry } = await this.loadJournalCached(threadId);
+    if (journal.facts.length === 0) {
       throw new ThreadOwnedValidationError(
         'missing_thread',
         `thread "${threadId}" has no committed thread.created fact`,
       );
+    }
+    const snapshotVersion = await this.readSnapshotVersion(threadId);
+    if (
+      entry !== null
+      && snapshotVersion !== null
+      && entry.recovery !== null
+      && entry.recovery.snapshotVersion === snapshotVersion
+    ) {
+      return { ...entry.recovery.recovery };
     }
 
     const snapshotLoad = await this.adapter.readProjectionSnapshot(threadId);
@@ -775,56 +853,24 @@ export class ThreadEventStore {
 
     if (snapshotLoad.status === 'valid') {
       const snapshot = normalizeSnapshotPayload(snapshotLoad.snapshot, threadId);
-      if (snapshot !== null && snapshot.through <= rawFacts.length) {
-        const prefixFacts = rawFacts.slice(0, snapshot.through);
-        if (prefixDigestOfFacts(prefixFacts) === snapshot.prefixDigest) {
-          // 快照摘要自洽还不够：用权威前缀事实独立折叠一份状态做对照。
-          // 代价是每次快照读取仍要解析并折叠前缀（不做无验证加速）。
-          const prefixScan = scanCommittedPrefix(prefixFacts);
-          if (!prefixScan.ok) {
-            throw new ThreadOwnedStoreError(
-              'corrupted_ledger',
-              `thread "${threadId}" ledger prefix is invalid: ${prefixScan.message}`,
-              { threadId, reason: prefixScan.reason },
-            );
+      if (snapshot !== null && snapshot.through <= journal.facts.length) {
+        const snapshotMatches = this.snapshotMatchesValidatedJournal(
+          threadId,
+          journal,
+          entry,
+          snapshot,
+        );
+        if (snapshotMatches && journal.projection !== null && journal.state !== null) {
+          if (journal.facts.length > snapshot.through) {
+            await this.writeSnapshotBestEffort(threadId, journal.facts, journal.state, entry);
           }
-          if (prefixScan.threadId !== threadId) {
-            throw new ThreadOwnedStoreError(
-              'corrupted_ledger',
-              `thread "${threadId}" ledger prefix belongs to thread "${prefixScan.threadId}"`,
-              { threadId, reason: 'thread_mismatch' },
-            );
-          }
-          if (snapshotStateMatches(prefixScan.state, snapshot.state)) {
-            const state = prefixScan.state;
-            for (let index = snapshot.through; index < rawFacts.length; index++) {
-              const applied = applyCommittedFactToState(
-                state,
-                rawFacts[index],
-                index + 1,
-                threadId,
-                `facts[${index}]`,
-              );
-              if (!applied.ok) {
-                throw new ThreadOwnedStoreError(
-                  'corrupted_ledger',
-                  `thread "${threadId}" ledger tail is invalid: ${applied.message}`,
-                  { threadId, reason: applied.reason },
-                );
-              }
-            }
-            const projection = projectThreadEventFoldState(state, rawFacts.length);
-            if (rawFacts.length > snapshot.through) {
-              await this.writeSnapshotBestEffort(threadId, rawFacts, state);
-            }
-            return {
-              threadId,
-              projection,
-              source: 'snapshot-tail',
-              snapshotStatus: 'hit',
-              snapshotThrough: snapshot.through,
-            };
-          }
+          return this.rememberRecovery(threadId, entry, snapshotVersion, {
+            threadId,
+            projection: journal.projection,
+            source: 'snapshot-tail',
+            snapshotStatus: 'hit',
+            snapshotThrough: snapshot.through,
+          });
         }
         snapshotStatus = 'invalid';
       } else {
@@ -832,21 +878,114 @@ export class ThreadEventStore {
       }
     }
 
-    const journal = await this.loadJournalFromRaw(threadId, rawFacts);
-    if (journal.facts.length === 0 || journal.state === null || journal.projection === null) {
+    if (journal.state === null || journal.projection === null) {
       throw new ThreadOwnedValidationError(
         'missing_thread',
         `thread "${threadId}" has no committed thread.created fact`,
       );
     }
-    await this.writeSnapshotBestEffort(threadId, rawFacts, journal.state);
-    return {
+    await this.writeSnapshotBestEffort(threadId, journal.facts, journal.state, entry);
+    return this.rememberRecovery(threadId, entry, snapshotVersion, {
       threadId,
       projection: journal.projection,
       source: 'rebuild',
       snapshotStatus,
       snapshotThrough: null,
-    };
+    });
+  }
+
+  /**
+   * 登记已校验的恢复结果（键含事实版本与快照版本）。快照版本取读取前的令牌：
+   * 若本次读取刚修复/推进了快照文件，新文件版本会改变令牌，下一次调用按新快照
+   * 重新确认 snapshot-tail 命中，而不会把“刚刚 rebuild”的旧结论冒充当前快照状态。
+   */
+  private rememberRecovery(
+    threadId: ThreadId,
+    entry: JournalCacheEntry | null,
+    snapshotVersion: string | null,
+    recovery: ThreadProjectionRecovery,
+  ): ThreadProjectionRecovery {
+    if (
+      entry !== null
+      && snapshotVersion !== null
+      && this.journalCache.get(threadId) === entry
+    ) {
+      entry.recovery = { snapshotVersion, recovery };
+    }
+    return { ...recovery };
+  }
+
+  private async readSnapshotVersion(threadId: ThreadId): Promise<string | null> {
+    if (typeof this.adapter.projectionSnapshotVersion !== 'function') return null;
+    return await this.adapter.projectionSnapshotVersion(threadId);
+  }
+
+  /**
+   * 校验快照覆盖位置与已验证 journal 一致：前缀摘要与折叠状态都要对上。
+   * 覆盖完整前缀时直接对照已验证 journal（同版本复用，不再重扫全量事实）；
+   * 滞后快照才回退为重新校验该前缀并做尾部重放对照。
+   */
+  private snapshotMatchesValidatedJournal(
+    threadId: ThreadId,
+    journal: LoadedJournal,
+    entry: JournalCacheEntry | null,
+    snapshot: ThreadProjectionSnapshot,
+  ): boolean {
+    if (snapshot.through === journal.facts.length) {
+      if (journal.state === null) return false;
+      if (this.prefixDigestOf(journal.facts, entry) !== snapshot.prefixDigest) return false;
+      return snapshotStateMatches(journal.state, snapshot.state);
+    }
+    const prefixFacts = journal.facts.slice(0, snapshot.through);
+    if (prefixDigestOfFacts(prefixFacts) !== snapshot.prefixDigest) return false;
+    // 快照摘要自洽还不够：用权威前缀事实独立折叠一份状态做对照。
+    const prefixScan = scanCommittedPrefix(prefixFacts);
+    if (!prefixScan.ok) {
+      throw new ThreadOwnedStoreError(
+        'corrupted_ledger',
+        `thread "${threadId}" ledger prefix is invalid: ${prefixScan.message}`,
+        { threadId, reason: prefixScan.reason },
+      );
+    }
+    if (prefixScan.threadId !== threadId) {
+      throw new ThreadOwnedStoreError(
+        'corrupted_ledger',
+        `thread "${threadId}" ledger prefix belongs to thread "${prefixScan.threadId}"`,
+        { threadId, reason: 'thread_mismatch' },
+      );
+    }
+    return snapshotStateMatches(prefixScan.state, snapshot.state);
+  }
+
+  private prefixDigestOf(
+    facts: readonly EventEnvelope[],
+    entry: JournalCacheEntry | null,
+  ): string {
+    if (entry === null) return prefixDigestOfFacts(facts);
+    if (entry.prefixDigest === null) {
+      entry.prefixDigest = prefixDigestOfFacts(facts);
+    }
+    return entry.prefixDigest;
+  }
+
+  private async readDerivedProjection<T>(
+    threadId: ThreadId,
+    key: string,
+    compute: (prefix: readonly EventEnvelope[]) => T,
+    copy: (value: T) => T = (value) => value,
+  ): Promise<T> {
+    assertThreadId(threadId);
+    await this.adapter.ensureStorageReady();
+    const { journal, entry } = await this.loadJournalCached(threadId);
+    if (entry === null) return compute(journal.facts);
+    if (entry.derived.has(key)) {
+      return copy(entry.derived.get(key) as T);
+    }
+    const value = compute(journal.facts);
+    if (this.journalCache.get(threadId) === entry) {
+      entry.derived.set(key, value);
+    }
+    return copy(value);
   }
 
   private async callCommitBarrier(
@@ -857,7 +996,53 @@ export class ThreadEventStore {
     await this.commitBarrier(phase, context);
   }
 
-  private async loadJournalValidated(threadId: ThreadId): Promise<LoadedJournal> {
+  /**
+   * 读取已提交事实日志：Adapter 提供版本令牌时按令牌复用已验证 journal，
+   * 令牌变化 / append / 校验失败都会丢弃条目并重新从 Adapter 读取。
+   * 无版本语义（返回 null）时不缓存，保持每次读取都由 Adapter 提供独立值。
+   */
+  private async loadJournalCached(
+    threadId: ThreadId,
+  ): Promise<{ readonly journal: LoadedJournal; readonly entry: JournalCacheEntry | null }> {
+    const version = await this.readFactsVersion(threadId);
+    if (version === null) {
+      this.journalCache.delete(threadId);
+      return { journal: await this.loadJournalValidatedRaw(threadId), entry: null };
+    }
+    const cached = this.journalCache.get(threadId);
+    if (cached !== undefined && cached.version === version) {
+      return { journal: cached.journal, entry: cached };
+    }
+    this.journalCache.delete(threadId);
+    let journal: LoadedJournal;
+    try {
+      journal = await this.loadJournalValidatedRaw(threadId);
+    } catch (error) {
+      // 损坏账本不登记缓存：下次读取仍重新校验并显式失败。
+      this.journalCache.delete(threadId);
+      throw error;
+    }
+    // 读期间可能发生并发追加：只有令牌未变时才把本次内容登记为该版本。
+    if ((await this.readFactsVersion(threadId)) !== version) {
+      return { journal, entry: null };
+    }
+    const entry: JournalCacheEntry = {
+      version,
+      journal,
+      prefixDigest: null,
+      derived: new Map(),
+      recovery: null,
+    };
+    this.journalCache.set(threadId, entry);
+    return { journal, entry };
+  }
+
+  private async readFactsVersion(threadId: ThreadId): Promise<string | null> {
+    if (typeof this.adapter.committedFactsVersion !== 'function') return null;
+    return await this.adapter.committedFactsVersion(threadId);
+  }
+
+  private async loadJournalValidatedRaw(threadId: ThreadId): Promise<LoadedJournal> {
     const rawFacts = await this.adapter.readCommittedFacts(threadId);
     return this.loadJournalFromRaw(threadId, rawFacts);
   }
@@ -867,7 +1052,7 @@ export class ThreadEventStore {
     rawFacts: readonly EventEnvelope[],
   ): LoadedJournal {
     if (rawFacts.length === 0) {
-      return { facts: [], state: null, projection: null };
+      return { facts: Object.freeze([]), state: null, projection: null };
     }
     const scan = scanCommittedPrefix(rawFacts);
     if (!scan.ok) {
@@ -885,7 +1070,7 @@ export class ThreadEventStore {
       );
     }
     return {
-      facts: scan.facts,
+      facts: Object.freeze(scan.facts),
       state: scan.state,
       projection: scan.projection,
     };
@@ -895,12 +1080,15 @@ export class ThreadEventStore {
     threadId: ThreadId,
     facts: readonly EventEnvelope[],
     state: ThreadEventFoldState,
+    entry: JournalCacheEntry | null = null,
   ): Promise<void> {
     try {
-      await this.adapter.writeProjectionSnapshot(
-        threadId,
-        buildProjectionSnapshot(threadId, facts, state),
-      );
+      const snapshot = buildProjectionSnapshot(threadId, facts, state);
+      // 已经为快照算过一次全量前缀摘要，顺手登记给同版本 journal 复用。
+      if (entry !== null && this.journalCache.get(threadId) === entry) {
+        entry.prefixDigest = snapshot.prefixDigest;
+      }
+      await this.adapter.writeProjectionSnapshot(threadId, snapshot);
     } catch {
       // 缓存写入失败不影响权威事实与读取正确性；下次读取会重建。
     }

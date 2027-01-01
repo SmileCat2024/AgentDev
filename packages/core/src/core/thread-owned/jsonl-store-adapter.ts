@@ -34,7 +34,7 @@
  */
 
 import { createHash, randomUUID } from 'crypto';
-import { copyFile, link, mkdir, open, readFile, readdir, rename, unlink, writeFile } from 'fs/promises';
+import { copyFile, link, mkdir, open, readFile, readdir, rename, stat, unlink, writeFile } from 'fs/promises';
 import { createServer } from 'net';
 import { join, resolve } from 'path';
 
@@ -951,6 +951,17 @@ async function appendToEventLog(
   }
 }
 
+/** 文件版本令牌：缺失返回 `'missing'`，其他 stat 失败原样抛出。 */
+async function fileVersionToken(filePath: string): Promise<string> {
+  try {
+    const info = await stat(filePath);
+    return `${info.mtimeMs}:${info.size}`;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') return 'missing';
+    throw error;
+  }
+}
+
 async function atomicWriteFile(tmpDir: string, target: string, content: string): Promise<void> {
   await mkdir(tmpDir, { recursive: true });
   const tmp = join(tmpDir, `.${target.split(/[\\/]/).pop() ?? 'snapshot'}.${process.pid}-${randomUUID()}.tmp`);
@@ -1131,6 +1142,27 @@ export class JsonlThreadStoreAdapter implements ThreadStoreAdapter {
     assertThreadId(threadId);
     const layout = jsonlThreadStoreLayout(this.rootDir, threadId);
     return await readCommittedFactsFromJsonl(threadId, layout);
+  }
+
+  /**
+   * 事件日志只追加，因此 (mtimeMs, size) 是「事实日志变化 ⇒ 令牌变化」的充分版本；
+   * 尚无事件文件的 Thread 返回固定令牌 `'missing'`（空事实集的一种版本）。
+   * 其他 stat 失败原样抛出：不把环境错误伪装成「无变化」而让逻辑层命中陈旧缓存。
+   */
+  async committedFactsVersion(threadId: ThreadId): Promise<string | null> {
+    assertThreadId(threadId);
+    const layout = jsonlThreadStoreLayout(this.rootDir, threadId);
+    return await fileVersionToken(layout.eventsFile);
+  }
+
+  /**
+   * 投影快照文件的不透明版本令牌，用于复用已校验的恢复结果；缺失返回 `'missing'`。
+   * 快照被外部改写、删除或重建都会改变令牌，从而强制逻辑层重新读取并校验。
+   */
+  async projectionSnapshotVersion(threadId: ThreadId): Promise<string | null> {
+    assertThreadId(threadId);
+    const layout = jsonlThreadStoreLayout(this.rootDir, threadId);
+    return await fileVersionToken(layout.snapshotFile);
   }
 
   async appendCommittedFact(threadId: ThreadId, fact: EventEnvelope): Promise<boolean> {

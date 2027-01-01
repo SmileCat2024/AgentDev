@@ -18,6 +18,7 @@ import { fileURLToPath } from 'node:url';
 
 import {
   JsonlThreadStoreAdapter,
+  ThreadEventStore,
   ThreadOwnedStoreError,
   commitThreadEvent,
   openJsonlThreadStore,
@@ -26,7 +27,6 @@ import type {
   EventEnvelope,
   ThreadEventCommitRequest,
   ThreadEventCommitResult,
-  ThreadEventStore,
 } from '../../src/core/thread-owned/index.js';
 import {
   THREAD_A,
@@ -35,6 +35,7 @@ import {
   threadCreated,
 } from './helpers.js';
 import { createFileStoreTestSupport } from './file-store-test-support.js';
+import { MemoryThreadStoreAdapter } from './fixtures/memory-store-adapter.js';
 import { tsxLoaderArgs } from './wo08-helpers.js';
 
 const roots: string[] = [];
@@ -435,5 +436,63 @@ describe('thread-owned JSONL physical adapter (WO-16)', () => {
     ).rejects.toMatchObject({ code: 'unsupported_storage_generation' });
     expect(await support.rootTreeSnapshot()).toEqual(before);
     expect(await support.readRootMarker()).toBe(JSON.stringify({ formatGeneration: 5 }));
+  });
+
+  it('committedFactsVersion and projectionSnapshotVersion: opaque tokens that change with file versions, missing before files exist, null for adapters without file semantics', async () => {
+    const root = await freshRoot();
+    const adapter = new JsonlThreadStoreAdapter({ rootDir: root });
+    const store = openJsonlThreadStore({ rootDir: root });
+
+    // 尚无事件/快照文件：固定令牌 'missing'（空事实集的一种版本），不抛错。
+    expect(await adapter.committedFactsVersion?.(THREAD_A)).toBe('missing');
+    expect(await store.committedFactsVersion(THREAD_A)).toBe('missing');
+    expect(await adapter.projectionSnapshotVersion?.(THREAD_A)).toBe('missing');
+
+    committed(
+      await store.commit(
+        threadCreated({
+          threadId: THREAD_A,
+          expectedPosition: 1,
+          idempotencyKey: 'k-ver-1',
+          eventId: 'e-ver-1',
+          initialSessionId: 's0',
+          generation: 1,
+        }),
+      ),
+    );
+    const afterFirst = await store.committedFactsVersion(THREAD_A);
+    expect(typeof afterFirst).toBe('string');
+    expect(afterFirst).not.toBe('missing');
+    // 不透明：不泄露路径、文件名或布局。
+    expect(afterFirst).not.toMatch(/[/\\]/);
+    expect(afterFirst).not.toContain('events');
+    expect(afterFirst).not.toContain(root);
+    const snapshotAfterFirst = await adapter.projectionSnapshotVersion?.(THREAD_A);
+    expect(typeof snapshotAfterFirst).toBe('string');
+    expect(snapshotAfterFirst).not.toBe('missing');
+    expect(snapshotAfterFirst).not.toMatch(/[/\\]/);
+    expect(snapshotAfterFirst).not.toContain('projection');
+    expect(snapshotAfterFirst).not.toContain(root);
+
+    committed(
+      await store.commit(
+        inputAccepted({
+          threadId: THREAD_A,
+          expectedPosition: 2,
+          idempotencyKey: 'k-ver-2',
+          eventId: 'e-ver-2',
+          cause: 'input',
+          inputId: 'in-ver-2',
+        }),
+      ),
+    );
+    // 事件日志只追加 ⇒ 追加后令牌必变（逻辑层据此判定 journal/派生投影是否陈旧）。
+    expect(await store.committedFactsVersion(THREAD_A)).not.toBe(afterFirst);
+    // 快照随提交重写 ⇒ 快照令牌同样变化（逻辑层据此重新确认恢复结果）。
+    expect(await adapter.projectionSnapshotVersion?.(THREAD_A)).not.toBe(snapshotAfterFirst);
+
+    // 无文件语义的适配器：ThreadEventStore 透传为 null，逻辑层不跨请求缓存。
+    const memoryStore = new ThreadEventStore({ adapter: new MemoryThreadStoreAdapter() });
+    expect(await memoryStore.committedFactsVersion(THREAD_B)).toBeNull();
   });
 });

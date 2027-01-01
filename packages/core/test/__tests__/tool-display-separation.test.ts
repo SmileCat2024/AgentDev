@@ -24,7 +24,7 @@ import { Context } from '../../src/core/context.js';
 import type { ToolExecResult } from '../../src/core/context.js';
 import type { ToolCall } from '../../src/core/types.js';
 import { cloneMessages } from '../../src/core/message.js';
-import { createWriteTool, createEditTool, createGrepTool, createReadTool } from '../../src/features/opencode-basic/tools.js';
+import { createWriteTool, createEditTool, createGrepTool, createReadTool, createReadDedupState } from '../../src/features/opencode-basic/tools.js';
 
 // ---- helpers ----
 
@@ -298,8 +298,9 @@ describe('write tool returns withDisplay', () => {
   });
 
   it('should return withDisplay for overwriting existing file', async () => {
-    const tool = createWriteTool(tmpDir);
-    const readTool = createReadTool(tmpDir);
+    const dedupState = createReadDedupState();
+    const tool = createWriteTool(tmpDir, dedupState);
+    const readTool = createReadTool(tmpDir, dedupState);
     const filePath = join(tmpDir, 'existing.js');
     writeFileSync(filePath, 'old content\n');
 

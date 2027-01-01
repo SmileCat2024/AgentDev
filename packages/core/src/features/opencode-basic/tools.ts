@@ -63,15 +63,29 @@ interface ReadDedupEntry {
   offset: number | undefined;
   limit: number | undefined;
 }
-const readDedupState = new Map<string, ReadDedupEntry>();
 
 /**
- * 序列化 readDedupState（模块级状态），供 feature captureState 导出。
+ * Read 去重状态容器：由 OpencodeBasicFeature 实例持有并显式注入给
+ * read / write / edit / batch_replace 工具，实例之间互不共享。
+ */
+export interface ReadDedupState {
+  entries: Map<string, ReadDedupEntry>;
+}
+
+/**
+ * 创建一个空的 read 去重状态容器。
+ */
+export function createReadDedupState(): ReadDedupState {
+  return { entries: new Map() };
+}
+
+/**
+ * 序列化 read 去重状态，供 feature captureState 导出。
  * 用于会话精简/恢复时保持 edit/write 的"先读后写"校验状态。
  */
-export function serializeReadDedupState(): Record<string, { mtimeMs: number; offset?: number; limit?: number }> {
+export function serializeReadDedupState(state: ReadDedupState): Record<string, { mtimeMs: number; offset?: number; limit?: number }> {
   const serialized: Record<string, { mtimeMs: number; offset?: number; limit?: number }> = {};
-  for (const [filePath, entry] of readDedupState) {
+  for (const [filePath, entry] of state.entries) {
     const snapshot: { mtimeMs: number; offset?: number; limit?: number } = { mtimeMs: entry.mtimeMs };
     // 缺省 offset / limit 不输出键：ThreadHost 状态快照按 JSON 值契约校验，undefined 会被拒绝
     if (typeof entry.offset === 'number' && Number.isFinite(entry.offset)) {
@@ -86,17 +100,17 @@ export function serializeReadDedupState(): Record<string, { mtimeMs: number; off
 }
 
 /**
- * 反序列化 readDedupState，供 feature restoreState 恢复。
+ * 反序列化 read 去重状态，供 feature restoreState 恢复。
  * 先清空再填充，避免残留状态。
  */
-export function deserializeReadDedupState(data: unknown): void {
-  readDedupState.clear();
+export function deserializeReadDedupState(state: ReadDedupState, data: unknown): void {
+  state.entries.clear();
   if (!data || typeof data !== 'object') return;
   for (const [key, value] of Object.entries(data as Record<string, unknown>)) {
     if (!value || typeof value !== 'object') continue;
     const entry = value as { mtimeMs?: unknown; offset?: unknown; limit?: unknown };
     if (typeof entry.mtimeMs !== 'number') continue;
-    readDedupState.set(key, {
+    state.entries.set(key, {
       mtimeMs: entry.mtimeMs,
       offset: typeof entry.offset === 'number' ? entry.offset : undefined,
       limit: typeof entry.limit === 'number' ? entry.limit : undefined,
@@ -430,7 +444,10 @@ async function isBinaryFile(filepath: string): Promise<boolean> {
 /**
  * 文件读取工具
  */
-export function createReadTool(workspaceDir: string = DEFAULT_WORKSPACE_DIR) {
+export function createReadTool(
+  workspaceDir: string = DEFAULT_WORKSPACE_DIR,
+  readDedupState: ReadDedupState = createReadDedupState(),
+) {
   return createTool({
   name: 'read',
   description: 'Read a file from the local filesystem. Can read files with offset/limit for pagination, and can also read directory contents. For large files, use offset and limit parameters to read in chunks.',
@@ -587,7 +604,7 @@ export function createReadTool(workspaceDir: string = DEFAULT_WORKSPACE_DIR) {
     // 更新去重状态
     try {
       const mtimeMs = (await stat(resolvedFilePath)).mtimeMs;
-      readDedupState.set(resolvedFilePath, { mtimeMs, offset, limit: limitParam });
+      readDedupState.entries.set(resolvedFilePath, { mtimeMs, offset, limit: limitParam });
     } catch {
       // stat 失败，跳过去重状态更新
     }
@@ -617,7 +634,10 @@ export const readTool = createReadTool();
 /**
  * 文件写入工具
  */
-export function createWriteTool(workspaceDir: string = DEFAULT_WORKSPACE_DIR) {
+export function createWriteTool(
+  workspaceDir: string = DEFAULT_WORKSPACE_DIR,
+  readDedupState: ReadDedupState = createReadDedupState(),
+) {
   return createTool({
   name: 'write',
   description: 'Write content to a file. Creates new files or overwrites existing files. THIS TOOL WILL OVERWRITE THE EXISTING FILE IF it exists. Only use this tool when explicitly requested to do so. Always prefer editing existing files using the edit tool when the file already exists.',
@@ -670,7 +690,7 @@ export function createWriteTool(workspaceDir: string = DEFAULT_WORKSPACE_DIR) {
     let contentOld = '';
     if (exists) {
       // Read-before-write 校验：必须先读才能写
-      const dedupEntry = readDedupState.get(resolvedFilePath);
+      const dedupEntry = readDedupState.entries.get(resolvedFilePath);
       if (!dedupEntry) {
         throw new Error(
           `File has not been read yet. Read it first before writing to it: ${resolvedFilePath}`
@@ -703,7 +723,7 @@ export function createWriteTool(workspaceDir: string = DEFAULT_WORKSPACE_DIR) {
     // 更新 read 去重状态（offset=undefined 表示由 Write 设置，非 Read 产生）
     try {
       const mtimeMs = (await stat(resolvedFilePath)).mtimeMs;
-      readDedupState.set(resolvedFilePath, { mtimeMs, offset: undefined, limit: undefined });
+      readDedupState.entries.set(resolvedFilePath, { mtimeMs, offset: undefined, limit: undefined });
     } catch {
       // ignore
     }
@@ -1234,7 +1254,10 @@ function replace(
 /**
  * 文件编辑工具
  */
-export function createEditTool(workspaceDir: string = DEFAULT_WORKSPACE_DIR) {
+export function createEditTool(
+  workspaceDir: string = DEFAULT_WORKSPACE_DIR,
+  readDedupState: ReadDedupState = createReadDedupState(),
+) {
   return createTool({
   name: 'edit',
   description: 'Make exact string replacements in a file. Uses multiple intelligent matching strategies including block anchor matching, whitespace normalization, and indentation flexibility. Always provides a diff preview of changes.',
@@ -1386,7 +1409,7 @@ export function createEditTool(workspaceDir: string = DEFAULT_WORKSPACE_DIR) {
     // 更新 read 去重状态（offset=undefined 表示由 Edit 设置，非 Read 产生）
     try {
       const mtimeMs = (await stat(resolvedFilePath)).mtimeMs;
-      readDedupState.set(resolvedFilePath, { mtimeMs, offset: undefined, limit: undefined });
+      readDedupState.entries.set(resolvedFilePath, { mtimeMs, offset: undefined, limit: undefined });
     } catch {
       // ignore
     }
@@ -1455,7 +1478,10 @@ function unescapeLiteralEscapes(s: string): string {
  * 字面匹配为默认，正则需显式 regex: true；无读前置守卫；
  * 返回逐文件命中数与 diff 摘要，变更对模型与审计流同时可见。
  */
-export function createBatchReplaceTool(workspaceDir: string = DEFAULT_WORKSPACE_DIR) {
+export function createBatchReplaceTool(
+  workspaceDir: string = DEFAULT_WORKSPACE_DIR,
+  readDedupState: ReadDedupState = createReadDedupState(),
+) {
   return createTool({
   name: 'batch_replace',
   render: 'batch_replace',
@@ -1622,7 +1648,7 @@ export function createBatchReplaceTool(workspaceDir: string = DEFAULT_WORKSPACE_
       // 与 write 工具一致：写后刷新读取状态，避免后续 write 的 staleness 误拒
       try {
         const mtimeMs = (await stat(file)).mtimeMs;
-        readDedupState.set(file, { mtimeMs, offset: undefined, limit: undefined });
+        readDedupState.entries.set(file, { mtimeMs, offset: undefined, limit: undefined });
       } catch {
         // ignore
       }

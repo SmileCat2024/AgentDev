@@ -34,6 +34,7 @@ import {
   createGrepTool,
   tryNamedPathArg,
   resolveWorkspacePath,
+  createReadDedupState,
   serializeReadDedupState,
   deserializeReadDedupState,
 } from './tools.js';
@@ -61,6 +62,11 @@ export class OpencodeBasicFeature implements AgentFeature {
    * 在整个 Session 生命周期中保持，用于验证 write 操作
    */
   private readFiles = new Set<string>();
+
+  /**
+   * 本实例私有的 read 去重状态，注入给 read/write/edit/batch_replace 工具
+   */
+  private readonly readDedupState = createReadDedupState();
 
   /**
    * 缓存包信息
@@ -108,6 +114,7 @@ export class OpencodeBasicFeature implements AgentFeature {
    */
   async onInitiate(ctx: FeatureInitContext): Promise<void> {
     this.readFiles.clear();
+    this.readDedupState.entries.clear();
     this.logger = ctx.logger;
     this.logger?.info('OpencodeBasic read history initialized', {
       feature: 'opencode-basic',
@@ -118,14 +125,14 @@ export class OpencodeBasicFeature implements AgentFeature {
   captureState(): FeatureStateSnapshot {
     return {
       readFiles: Array.from(this.readFiles),
-      readDedupState: serializeReadDedupState(),
+      readDedupState: serializeReadDedupState(this.readDedupState),
     };
   }
 
   restoreState(snapshot: FeatureStateSnapshot): void {
     const state = snapshot as { readFiles?: string[]; readDedupState?: unknown };
     this.readFiles = new Set(state.readFiles ?? []);
-    deserializeReadDedupState(state.readDedupState);
+    deserializeReadDedupState(this.readDedupState, state.readDedupState);
   }
 
   /**
@@ -220,10 +227,10 @@ export class OpencodeBasicFeature implements AgentFeature {
    */
   getTools() {
     return [
-      createReadTool(this.workspaceDir),
-      createWriteTool(this.workspaceDir),
-      createEditTool(this.workspaceDir),
-      createBatchReplaceTool(this.workspaceDir),
+      createReadTool(this.workspaceDir, this.readDedupState),
+      createWriteTool(this.workspaceDir, this.readDedupState),
+      createEditTool(this.workspaceDir, this.readDedupState),
+      createBatchReplaceTool(this.workspaceDir, this.readDedupState),
       createLsTool(this.workspaceDir),
       createGlobTool(this.workspaceDir),
       createGrepTool(this.workspaceDir),
